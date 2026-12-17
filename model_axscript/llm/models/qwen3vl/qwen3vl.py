@@ -41,6 +41,8 @@ with an explicit error.
 
 from __future__ import annotations
 
+import dataclasses
+
 from dataclasses import asdict, dataclass, field, replace
 
 import numpy as np
@@ -51,9 +53,10 @@ import torch.nn.functional as F
 from ...checkpoint import load_hf_safetensors
 from ...modules import RMSNorm
 from ...quant import ActivationObserver, QuantLinear, RangeObserver
-from ...quant import quantize_model as _quantize_model
+from ...vlm_quant import VlmQuantRecipe, calibrate_and_quantize
 from ...quant import record_lut_ranges as _record_lut_ranges
 from ..architecture import LLMArchitecture, register_architecture
+from ..hf_rope import rope_parameters
 from ..dino.reference import DinoBlock, DinoBlockConfig, QuantLayerNorm
 from ..dino.reference import smoothquant_groups as _vision_block_groups
 from ..qwen3.qwen3 import Qwen3Config, Qwen3DecoderLayer
@@ -282,10 +285,12 @@ class Qwen3VLConfig:
     @classmethod
     def from_hf_dict(cls, cfg: dict, *, grid_h: int, grid_w: int) -> "Qwen3VLConfig":
         text_cfg = dict(cfg["text_config"])
-        rope_scaling = text_cfg.get("rope_scaling") or {}
-        if not rope_scaling.get("mrope_interleaved", True):
+        # Either RoPE spelling (see ``hf_rope``): the MRoPE layout sits in rope_scaling in the
+        # flat one and in rope_parameters in the nested one.
+        rope = rope_parameters(text_cfg)
+        if "mrope_interleaved" in rope and rope["mrope_interleaved"] is not True:
             raise NotImplementedError("only interleaved MRoPE (Qwen3-VL) is supported")
-        if text_cfg.get("num_experts"):
+        if text_cfg.get("num_experts") not in (None, 0):
             raise NotImplementedError(
                 "MoE decoders (Qwen3-VL-30B-A3B / 235B-A22B) need expert routing in the "
                 "layer kernel; only the dense variants (2B, 8B) are supported"
@@ -301,7 +306,7 @@ class Qwen3VLConfig:
             head_dim=text_cfg["head_dim"],
             max_position_embeddings=text_cfg["max_position_embeddings"],
             rms_norm_eps=text_cfg["rms_norm_eps"],
-            rope_theta=text_cfg["rope_theta"],
+            rope_theta=rope["rope_theta"],
             tie_word_embeddings=bool(cfg.get("tie_word_embeddings", False)),
         )
         return cls(
@@ -313,7 +318,7 @@ class Qwen3VLConfig:
             video_token_id=cfg.get("video_token_id", 151656),
             vision_start_token_id=cfg.get("vision_start_token_id", 151652),
             vision_end_token_id=cfg.get("vision_end_token_id", 151653),
-            mrope_section=tuple(rope_scaling.get("mrope_section", (24, 20, 20))),
+            mrope_section=tuple(rope.get("mrope_section", (24, 20, 20))),
         )
 
 
@@ -357,6 +362,9 @@ def vision_rope_cos_sin(cfg: Qwen3VLVisionConfig) -> tuple[torch.Tensor, torch.T
     return emb.cos(), emb.sin()
 
 
+# Follows Qwen3VLVisionModel.fast_pos_embed_interpolate in Hugging Face transformers
+# (src/transformers/models/qwen3_vl/modeling_qwen3_vl.py), Copyright 2025 The Qwen Team and
+# The HuggingFace Inc. team, Apache License 2.0. See licenses/LICENSE-transformers.txt.
 def interpolated_pos_embed(cfg: Qwen3VLVisionConfig, pos_embed_weight: torch.Tensor):
     """Bilinearly resample the learned (48x48) position grid onto this patch grid.
 
@@ -424,6 +432,9 @@ def join_vision_rows(vision_mask: torch.Tensor, parts) -> torch.Tensor:
     return joint
 
 
+# Follows Qwen3VLModel.get_rope_index in Hugging Face transformers
+# (src/transformers/models/qwen3_vl/modeling_qwen3_vl.py), Copyright 2025 The Qwen Team and
+# The HuggingFace Inc. team, Apache License 2.0. See licenses/LICENSE-transformers.txt.
 def mrope_position_ids(
     input_ids,
     cfg: Qwen3VLConfig,
@@ -990,18 +1001,22 @@ def smoothquant_groups(model: Qwen3VLForConditionalGeneration) -> list[list[Quan
 
 
 def quantize_model(model, calibration, *, smooth_alpha=0.8, qk_alpha=0.5) -> None:
-    """Calibrate + enable W8A8 over the whole VLM in one pass.
-
-    One joint pass matters here: the decoder's activation scales must see the
-    image embeddings the vision tower actually produces, not text-only stats.
-    """
-    _quantize_model(
+    """Calibrate + enable W8A8 over the whole VLM through the shared step
+    (`vlm_quant.calibrate_and_quantize`) with this family's `QUANT_RECIPE`; ``smooth_alpha`` /
+    ``qk_alpha`` None turn that smoothing off. The LUT ranges are the caller's to record."""
+    calibrate_and_quantize(
         model,
         calibration,
-        groups=smoothquant_groups(model),
-        smooth_alpha=smooth_alpha,
-        qk_alpha=qk_alpha,
+        dataclasses.replace(QUANT_RECIPE, smooth_alpha=smooth_alpha, qk_alpha=qk_alpha),
+        luts=None,
     )
+
+
+#: How this family quantizes, for the shared `vlm_quant.calibrate_and_quantize` step: min/max
+#: observers throughout, SmoothQuant at 0.8 and QK smoothing at 0.5.
+QUANT_RECIPE = VlmQuantRecipe(
+    groups=smoothquant_groups, architecture="qwen3vl", smooth_alpha=0.8, qk_alpha=0.5
+)
 
 
 class Qwen3VLArchitecture(LLMArchitecture):
@@ -1026,7 +1041,16 @@ class Qwen3VLArchitecture(LLMArchitecture):
         """
         return Qwen3VLForConditionalGeneration.from_pretrained(repo_id, **kwargs)
 
-    def quantize(self, model, calibration, *, smooth_alpha=0.8, qk_alpha=0.5):
+    def quantize(
+        self,
+        model,
+        calibration,
+        *,
+        smooth_alpha=0.8,
+        qk_alpha=0.5,
+        hessian_device=None,
+        hessian_dtype="float32",
+    ):
         quantize_model(model, calibration, smooth_alpha=smooth_alpha, qk_alpha=qk_alpha)
 
     def record_lut_ranges(self, model, calibration):

@@ -105,23 +105,45 @@ def _make_reference_lm(repo_id: str, context_len: int, args):
     Passing the tokenizer object (rather than letting HFLM call AutoTokenizer) both applies the same
     chat template the device uses -- so the comparison is apples-to-apples -- and dodges LFM2.5's
     AutoTokenizer failure (tokenizer_class=TokenizersBackend). max_length is pinned to the artifact's
-    context_len so rolling/truncation windows match the device (see make_hflm).
+    context_len so rolling/truncation windows match the device (see make_hflm). evalsuite's HFLM,
+    as on the device leg, so a prompt cut to fit keeps its BOS on both legs.
     """
-    from lm_eval.models.huggingface import HFLM
+    from axelera.evalsuite.benchmarks.lm_eval_local import HFLM
 
     from ..generate import load_tokenizer
 
     tokenizer = load_tokenizer(repo_id)
     if args.no_think:
         _apply_no_think(tokenizer)
-    return HFLM(
-        pretrained=repo_id,
+    kw = dict(
         tokenizer=tokenizer,
         dtype=args.ref_dtype,
         device=args.ref_device,
         batch_size=args.batch_size,
         max_length=context_len,
     )
+    try:
+        return HFLM(pretrained=repo_id, **kw)
+    except (KeyError, ValueError):
+        # transformers does not ship every architecture we implement (Qwen3.5 raises
+        # "does not recognize this architecture"), and HFLM resolves the repo id through
+        # AutoConfig. Hand it a PRELOADED model from this tree instead -- the same module
+        # the calibration path uses, with quantization left off so it is a genuine fp
+        # reference. regression.build_fp does the same for the same reason.
+        import torch
+
+        from ..models.architecture import get_architecture
+        from .regression import _architecture_for
+
+        model = (
+            get_architecture(_architecture_for(repo_id))
+            .load_pretrained(repo_id, dtype=getattr(torch, args.ref_dtype), device=args.ref_device)
+            .eval()
+        )
+        # HFLM reads .device off the model; this tree's modules are plain nn.Modules, not
+        # HF PreTrainedModels, so they do not carry one.
+        model.device = torch.device(args.ref_device)
+        return HFLM(pretrained=model, **kw)
 
 
 def _reference_worker(repo_id: str, context_len: int, tasks: list[str], cfg: dict, out_path: str):

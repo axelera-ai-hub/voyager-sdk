@@ -22,9 +22,9 @@ identical quant scales on identical (query, key, value, mask) inputs.
 
 THIS TOOL RUNS IN THE COMPILER CHECKOUT ONLY, same as layer_benchmark.py: it
 reaches ``utils.compile_and_run`` (via ``measure_module``), which lives beside
-the ALTO integration tests and is not part of the model tree. Run it there:
+the ALTO integration tests and is not part of the model tree. Run it there, with
+the checkout's build environment active:
 
-    source build-Release/workspace/chroot/bin/axelera-activate.sh
     cd host/tvm/axelera_compiler
     PYTHONPATH="$PWD:$PYTHONPATH" python -m tests.integration.alto.llm.ops._bench_sdpa_flash \\
         --seq-len 128 --ctx-lens 512 1024 2048 4096

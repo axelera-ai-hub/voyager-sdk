@@ -103,7 +103,8 @@ def build_lm(
 
         lm = make_hflm(artifact_dir, repo_id, num_sub_devices=num_sub_devices)
     elif backend == "ref":
-        from lm_eval.models.huggingface import HFLM
+        # evalsuite's HFLM, as make_hflm uses: a prompt cut to fit keeps its BOS on both backends.
+        from axelera.evalsuite.benchmarks.lm_eval_local import HFLM
 
         # device="cpu" + dtype float32: the full-precision reference, same context budget as the device.
         lm = HFLM(
@@ -210,7 +211,7 @@ def _print_table(results: dict, backends: list) -> None:
             {
                 m
                 for b in backends
-                for m in results.get(b, {}).get(task, {})
+                for m in ((results.get(b) or {}).get(task) or {})
                 if m.endswith(",none") and isinstance(results[b][task][m], (int, float))
             }
         )
@@ -219,7 +220,7 @@ def _print_table(results: dict, backends: list) -> None:
         for m in metrics:
             row = "  {:<28}".format(m.replace(",none", ""))
             for b in backends:
-                v = results.get(b, {}).get(task, {}).get(m)
+                v = ((results.get(b) or {}).get(task) or {}).get(m)
                 row += f"{v:>14.4f}" if isinstance(v, (int, float)) else f"{'-':>14}"
             print(row)
 

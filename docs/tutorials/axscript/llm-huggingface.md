@@ -1,19 +1,20 @@
 ---
-title: "Serve an AxScript LLM through HuggingFace, or Your Own Front End"
+title: "Serve an AxScript LLM through Hugging Face, or Your Own Front End"
 description: Load a compiled AxScript LLM or VLM with AutoModelForCausalLM.from_pretrained, generate with the sampling parameters you already use, or drive the same engine from a front end of your own.
 ---
-# Serve an AxScript LLM through HuggingFace, or Your Own Front End
+# Serve an AxScript LLM through Hugging Face, or Your Own Front End
 
 > [!WARNING]
 > **Experimental.**
 > LLM support is in early access, and the set of supported architectures and context lengths
-> will change. Run `python -m model_axscript.llm list` to see which cards your install carries.
+> will change. Run `python -m model_axscript.llm list` (text) or `python -m model_axscript.vlm
+> list` (vision-language) to see which cards your install carries.
 
-A compiled AxScript artifact is a HuggingFace model directory. You load it with the Auto
+A compiled AxScript artifact is a Hugging Face model directory. You load it with the Auto
 classes, generate with the parameters you already pass, and stream tokens with the streamers
 you already use. Nothing about the call is Axelera-specific except the path.
 
-**HuggingFace is a plugin here, not the interface.** The engine underneath takes token ids in and
+**Hugging Face is a plugin here, not the interface.** The engine underneath takes token ids in and
 returns logits, on numpy, and it names no adapter and branches on none. `transformers` reaches it
 through ONE adapter file, `llm/huggingface.py`, and a second front end is added BESIDE that one
 rather than by changing anything below it: an OpenAI-shaped endpoint, another serving framework,
@@ -23,20 +24,13 @@ change, the boundary has already been crossed and that is the defect.
 would call.
 
 > [!IMPORTANT]
-> **This page is the text and vision-language families.** A vision card has no HuggingFace
+> **This page is the text and vision-language families.** A vision card has no Hugging Face
 > serving adapter: nothing registers an Auto class for it, and its output is a tensor its own
-> `run` reports rather than generated tokens. Vision does use HuggingFace, but on the other side
+> `run` reports rather than generated tokens. Vision does use Hugging Face, but on the other side
 > of the build, as one place a card's WEIGHTS can come from, which is
 > [Build an AxScript Model from Your Own Weights](custom-weights.md). To run a vision
 > card, use [Compile and Run an AxScript Model](quickstart.md), which is also where to
 > start if you have not built an artifact yet: this page begins from one that already exists.
-
-> [!NOTE]
-> **Two LLM paths, and which page to read.**
-> This page is the **AxScript** path: hand-authored device kernels, the whole decoder and its
-> KV cache on the AIPU. [Compile and Run an LLM](../llm-compile-and-run.md) is the
-> **axelera-transformers** path, which compiles through AxMO and the graph compiler. They
-> present the same HuggingFace API. Use the page that matches the artifact you have.
 
 ---
 
@@ -46,12 +40,12 @@ The AxScript LLM path needs PyTorch, `transformers` and `safetensors` on top of 
 It is a build-and-run toolkit, not part of the minimal runtime install.
 
 ```bash
-pip install "torch>=2.8" "transformers>=4.57,<4.58" safetensors
+pip install "torch>=2.8" "transformers>=5.7,<5.8" safetensors
 ```
 
-The version window is not cosmetic: the published accuracy numbers were measured on 4.57.x,
-and the tokenizer fallback this tree carries exists for checkpoints that version cannot load
-on its own.
+The window is the one `axelera_llm` pins. The Hugging Face adapter refuses the generation
+contract transformers used before 5.7, so an older transformers loads the model and then fails
+at `generate`.
 
 **Building and running need different things**, which matters if you deploy somewhere smaller
 than you build:
@@ -60,18 +54,19 @@ than you build:
 |---|---|---|---|
 | **build** (quantize and compile) | required | **required**: the reference model, the calibration observers and SmoothQuant are all torch | **required**: the tokenizer, and the chat templates the calibration mix uses |
 | **eval** (score an artifact) | required | **required**: the fp32 reference leg is a torch module, and the device leg is a torch `PreTrainedModel` | required |
-| **run** (generate from a built artifact) | required | optional, and worth having | only if you use the HuggingFace API on this page |
+| **run** (generate from a built artifact) | required | optional, and worth having | the tokenizer only, which needs no torch |
 
 On the run path torch is an accelerator rather than a dependency. The host lm_head uses its
 fp16 CPU gemv when torch is installed (about 14 ms per step against about 29 ms for the fp32
 alternative, argmax-identical) and falls back to numpy when it is not, so a machine without
-torch runs slower rather than not at all.
+torch runs slower rather than not at all. To run without torch, use `CompiledCausalLM`
+([Run it without torch](#run-it-without-torch)); `AutoModelForCausalLM` below is a torch module.
 
 ---
 
 ## How it fits together
 
-HuggingFace is a **plugin over the engine**, not the engine itself:
+Hugging Face is a **plugin over the engine**, not the engine itself:
 
 ```
    your script / notebook / pipeline          a future OpenAI-style endpoint, another
@@ -88,8 +83,9 @@ HuggingFace is a **plugin over the engine**, not the engine itself:
 ```
 
 The figure shows the text path. A vision-language model has an adapter of its own
-(`models/qwen3vl/`, `models/smolvlm2/`, `models/lfm2vl/`), presenting the same HuggingFace API
-over the same engine.
+(`models/qwen3vl/`, `models/smolvlm2/`, `models/lfm2vl/`, `models/lfm3vl/`,
+`models/ministral3/`),
+presenting the same Hugging Face API over the same engine.
 
 Two things follow, and both matter to you.
 
@@ -98,7 +94,7 @@ gap in the adapter. One KV cache on the accelerator is why beam search and batch
 rather than run, and no version of the adapter changes that.
 
 And the adapter is **replaceable**. The engine names no adapter and branches on no adapter, so
-if the HuggingFace API is not the interface you want, you write a second adapter beside ours
+if the Hugging Face API is not the interface you want, you write a second adapter beside ours
 rather than forking the engine. See "Writing your own front end" below.
 
 ---
@@ -106,7 +102,7 @@ rather than forking the engine. See "Writing your own front end" below.
 ## Build an artifact
 
 ```bash
-python -m model_axscript.llm list                       # every tag, and where it lives
+python -m model_axscript.llm list                       # every text tag, and where it lives
 python -m model_axscript.llm build qwen3-0.6b           # compile; artifact -> build/qwen3-0.6b/axscript
 python -m model_axscript.llm build qwen3-0.6b --seq-len 2048
 ```
@@ -155,13 +151,13 @@ and the engine is meant to load on a machine that has none.
 Every family has the same call, on the module that carries its adapter, so moving between a
 text model and a vision-language one does not mean learning a second spelling.
 
-On a host with more than one Metis part, name the one to run on. The default is
-`$AXELERA_METIS_DEVICE`, and then the first part, so two processes would otherwise land on the
-same one:
+On a host with more than one Axelera AI device, name the one to run on. The default is
+`$AXELERA_METIS_DEVICE`, and then the first device, so two processes would otherwise land on
+the same one:
 
 ```python
 model = AutoModelForCausalLM.from_pretrained(
-    "build/qwen3-0.6b/axscript", device=1        # or a name: "metis-0:2d:0"
+    "build/qwen3-0.6b/axscript", device=1        # or a name: "metis-0-2d-0"
 )
 ```
 
@@ -211,6 +207,34 @@ python -m model_axscript.llm run       qwen3-0.6b --interactive     # multi-turn
 python -m model_axscript.llm benchmark qwen3-0.6b                   # time to first token, tok/s
 ```
 
+### Run it without torch
+
+`AutoModelForCausalLM` builds a torch module, so it needs torch installed. `CompiledCausalLM`
+is not a transformers class. It is this tree's stand-in for `AutoModelForCausalLM` plus
+`generate`: `from_pretrained` and `generate` take transformers' argument names, defaults and
+return shape, so code written against transformers' `generate` ports by changing the class,
+but no transformers code runs. It drives the AxScript engine directly, so a host with
+`numpy`, `axelera.runtime` and the tokenizer is enough:
+
+```python
+from model_axscript.llm.compiled_lm import CompiledCausalLM
+from transformers import AutoTokenizer
+
+tokenizer = AutoTokenizer.from_pretrained("build/qwen3-0.6b/axscript")
+inputs = tokenizer("The capital of France is", return_tensors="np")
+with CompiledCausalLM.from_pretrained("build/qwen3-0.6b/axscript", device=0) as model:
+    ids = model.generate(**inputs, max_new_tokens=32, do_sample=True, temperature=0.7, top_p=0.9)
+print(tokenizer.decode(ids[0, inputs["input_ids"].shape[1] :], skip_special_tokens=True))
+```
+
+It takes `max_new_tokens`, `max_length`, `do_sample`, `temperature`, `top_p`, `top_k`,
+`eos_token_id` and `attention_mask`, with the artifact's `generation_config.json` and then
+transformers' own values as defaults (greedy, 20 new tokens). As in transformers, the output
+ends with the stop token when generation stopped on one. Any other argument, such as
+`repetition_penalty` or `streamer`, raises `TypeError`, and an artifact whose
+`generation_config.json` sets a key it cannot honor is refused at `from_pretrained`, naming
+the key: use `AutoModelForCausalLM` for those.
+
 ### A vision-language model
 
 Same shape, through the image-text-to-text Auto class. The vision tower is compiled for one
@@ -241,13 +265,14 @@ print(processor.batch_decode(ids[:, inputs["input_ids"].shape[1] :], skip_specia
 ## Your own weights
 
 `python -m model_axscript.llm build <tag> --weights <dir-or-id>` builds a card from your
-fine-tune of the architecture it implements, and it is the same flag at the vision door. The
-walkthrough is one page for all three families:
+fine-tune of the architecture it implements, and it is the same flag at the vision and vlm
+doors. The walkthrough is one page for all three families:
 [Build an AxScript Model from Your Own Weights](custom-weights.md).
 
 `--weights` is a BUILD parameter. Once an artifact exists, the checkpoint it was built from is
-recorded in its `metadata.json`, and a later `run`, `benchmark` or `eval` reads it from there,
-so the Auto classes load your tokenizer from the artifact without you naming it again.
+recorded in its `metadata.json`. A later `run`, `benchmark` or `eval` takes the same
+`--weights` to find that artifact's directory and tokenizes with the recorded checkpoint, and
+the Auto classes load your tokenizer from the artifact without you naming it again.
 
 ---
 
@@ -281,8 +306,8 @@ primitives, and yours can call the same ones:
 
 | Primitive | What it does |
 |---|---|
-| `Implementation.ingest_prompt(runtime, host_params, prompt, context_len, chunk_len)` | seeds the device cache with a prompt; returns the hidden state, the row holding the last real token, and the position the next token is written at |
-| `Implementation.decode_step(runtime, host_params, token_id, position, context_len)` | one token in, next-token logits out |
+| `Implementation.ingest_prompt(runtime, host_params, layout, context_len, chunk_len)` | seeds the device cache with the prompts in a `BatchLayout`; returns the hidden state, the row holding the last real token, and the slot the next token is written at |
+| `Implementation.decode_step(runtime, host_params, token_ids, slot, layout, context_len)` | one token per row in, next-token logits out |
 | `Implementation.compute_logits(hidden, host_params, position=-1)` | the host lm_head at one position |
 | `Implementation.compute_logits_seq(hidden, host_params)` | the host lm_head at every position, for teacher-forced scoring |
 
@@ -290,19 +315,19 @@ primitives, and yours can call the same ones:
 `model_axscript.shared.runtime` loads the artifact and reserves the cores the build spans. Read `model_axscript/llm/huggingface.py` as the worked example: it is one file,
 and the two methods that matter are `forward` and `prepare_inputs_for_generation`.
 
-Two things your adapter owns, because the engine deliberately does not:
+Two things your adapter decides:
 
-* **Sampling.** The engine carries a greedy choice and nothing more. `transformers` brings its
-  own samplers, and so would any other framework, so growing the engine's would give it a
-  dependency on one front end in behaviour if not in imports.
+* **Sampling.** The engine's sampler covers greedy, temperature, top-p and top-k, which is what
+  `CompiledCausalLM` uses. A front end over a library that samples, such as `transformers`, uses
+  that library's samplers instead.
 * **The write cursor.** The device holds the cache but the host tracks where the next token
-  goes. Our adapter takes that from HuggingFace's `cache_position`; yours tracks it however it
-  likes, as long as it advances one position per decoded token.
+  goes. Our adapter tracks it on the host, from what the prefill reported writing; yours tracks
+  it however it likes, as long as it advances one position per decoded token.
 
 > [!NOTE]
 > A front end needs neither `transformers` nor torch: the engine imports without either. Torch is
-> still worth installing on the run host, because the host lm_head uses its fp16 gemv when it is
-> present (about 14 ms per step against about 29 ms for the numpy fp32 fallback).
+> still worth installing on the run host, for the fp16 gemv described under
+> [Prerequisites](#prerequisites).
 
 ---
 
@@ -322,7 +347,7 @@ plausible answer from the wrong distribution:
 | a prompt longer than the compiled context | `ValueError` naming the compiled length |
 | `model.save_pretrained(...)` | `NotImplementedError`: the model IS the artifact directory, so copy it |
 
-`past_key_values` comes back as `None`. HuggingFace only threads it through, and this cache
+`past_key_values` comes back as `None`. Hugging Face only threads it through, and this cache
 never leaves the device.
 
 One consequence worth planning around rather than discovering: **each `generate()` call
@@ -334,7 +359,7 @@ multi-turn conversation pays for its history every turn.
 ## Scoring it
 
 Accuracy goes through the zoo's own evaluation driver, so a number here is comparable with a
-number taken for any other model. It needs `pip install "axelera-zoo[llm-eval]"`:
+number taken for any other model. It needs `pip install "axelera-zoo[llm]"`:
 
 ```bash
 python -m model_axscript.llm eval qwen3-0.6b --tasks wikitext

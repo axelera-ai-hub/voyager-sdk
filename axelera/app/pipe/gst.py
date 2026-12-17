@@ -222,6 +222,9 @@ class GstStream:
 
     def stop(self):
         if self._handlers:
+            if (pipeline := self.pipeline) and (agg := pipeline.get_by_name(AGGREGATE_NAME)):
+                # The feeders end the stream with EOS; stop it rewinding a looping pipeline
+                agg.set_property("loop", False)
             self._stop_event.set()
             for t in self._handlers.values():
                 t.join()
@@ -487,7 +490,9 @@ def _resolve_lib(lib: str, search_dirs: list[Path]) -> Path | None:
 def _find_missing_gst_plugins(gst_plugins: list[str]) -> list[str]:
     """Find any GStreamer elements that do not have a valid Gst factory."""
     if not Gst.is_initialized():
-        Gst.init(None)
+        # `[]`, not `None`: with the pinned PyGObject 3.50 the GStreamer 1.28 bindings
+        # (Ubuntu 26.04) reject None for the argv argument.
+        Gst.init([])
     return [name for name in gst_plugins if Gst.ElementFactory.find(name) is None]
 
 

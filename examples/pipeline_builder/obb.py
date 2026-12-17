@@ -5,8 +5,8 @@
 Detects objects with rotation using YOLO11n-obb model trained on DOTA dataset
 (15 classes: plane, ship, vehicle, etc.).
 
-Usage:
-    rt-demo.py obb data/P0019_0_2304.png --no-display --save-dir rtout
+Run:
+    python obb.py aerial.png --display none
 
 Usage:
     python obb.py PATH [--display opencv|console|none|auto] [--no-wait]

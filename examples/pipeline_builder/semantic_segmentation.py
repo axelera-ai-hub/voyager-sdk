@@ -4,14 +4,13 @@
 
 Ultralytics YOLO26n-sem trained on Cityscapes (19 classes), compiled at
 1024x1024. This export reduces the class axis in-graph, so the .axm emits a
-(1, H, W) uint8 class map, which decode_semantic_segmentation() squeezes to
-(H, W) rather than argmaxing; given an export that ends at (1, 19, H, W)
-per-class logits it argmaxes over the class axis instead.
-ax_semantic_segmentation() wraps either for palette rendering.
+(1, H, W) uint8 class map, which ax_semantic_segmentation() wraps for palette
+rendering as it is. An export that ends at (1, 19, H, W) per-class logits takes
+op.argmax(axis=1) before it.
 
 Preprocessing follows the Ultralytics convention (RGB, resize to 1024x1024,
 HWC->CHW scaled to [0, 1] via to_tensor); the model has no inline
-normalization. Swap the model path, resize dims, and num_classes for other
+normalization. Swap the model path and resize dims for other
 semantic-segmentation models.
 
 Usage:
@@ -40,7 +39,6 @@ def main(args):
             op.resize(width=1024, height=1024),
             op.to_tensor(),
             op.load(f'{MODEL_DIR}/yolo26n-sem.axm'),
-            op.decode_semantic_segmentation(num_classes=19),
             op.ax_semantic_segmentation(),
         )
 

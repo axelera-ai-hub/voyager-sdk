@@ -69,7 +69,9 @@ def _compute_tile_size(
 ):
     mem_per_unit = inner_n_count * D_blocks * (_vec_bytes(input_dtype) + _vec_bytes(output_dtype))
     fixed_overhead = num_consts * PWORD * 4 + extra_l1_bytes
-    l1_budget = MEMORY_SIZES[generation][MemoryScope.L1] - fixed_overhead
+    l1_budget = (
+        int(MEMORY_SIZES[generation][MemoryScope.L1] * _SINGLE_DISPATCH_RATIO) - fixed_overhead
+    )
     if mem_per_unit <= 0 or l1_budget <= 0:
         raise ValueError(
             f"dpu_reduce: invalid memory budget (mem_per_unit={mem_per_unit}, "
@@ -386,23 +388,23 @@ class LayerNormDPUReduce(ScriptOp):
                                     x_buf, A.cast(input_stream.pop(), "float18x64"), (k,)
                                 )
 
-                            A.buffer_store(sum_x, x_buf[0], (0,))
-                            A.buffer_store(sum_sq, x_buf[0] * x_buf[0], (0,))
+                            A.buffer_store(sum_x, x_buf[0])
+                            A.buffer_store(sum_sq, x_buf[0] * x_buf[0])
                             if D_blocks > 1:
                                 with A.unroll(1, D_blocks) as k:
-                                    A.buffer_store(sum_x, sum_x[0] + x_buf[k], (0,))
-                                    A.buffer_store(sq_tmp, x_buf[k] * x_buf[k], (0,))
-                                    A.buffer_store(sum_sq, sum_sq[0] + sq_tmp[0], (0,))
+                                    A.buffer_store(sum_x, sum_x + x_buf[k])
+                                    A.buffer_store(sq_tmp, x_buf[k] * x_buf[k])
+                                    A.buffer_store(sum_sq, sum_sq + sq_tmp)
 
                             # add-tree over the 64 lanes -> scalar totals (broadcast to all lanes).
-                            A.buffer_store(sum_x, A.dpu.ops.add_reduce(sum_x[0]), (0,))
-                            A.buffer_store(sum_sq, A.dpu.ops.add_reduce(sum_sq[0]), (0,))
+                            A.buffer_store(sum_x, A.dpu.ops.add_reduce(sum_x))
+                            A.buffer_store(sum_sq, A.dpu.ops.add_reduce(sum_sq))
 
                             # mean = sum_x/D ; var = sum_sq/D - mean^2 + eps
-                            A.buffer_store(mean, sum_x[0] * one_over_d_reg[0], (0,))
-                            A.buffer_store(var, sum_sq[0] * one_over_d_reg[0], (0,))  # E[x^2]
-                            A.buffer_store(mean_sq, mean[0] * mean[0], (0,))
-                            A.buffer_store(var, var[0] - mean_sq[0], (0,))
+                            A.buffer_store(mean, sum_x * one_over_d_reg[0], (0,))
+                            A.buffer_store(var, sum_sq * one_over_d_reg[0], (0,))  # E[x^2]
+                            A.buffer_store(mean_sq, mean[0] * mean[0])
+                            A.buffer_store(var, var[0] - mean_sq, (0,))
                             A.buffer_store(var, var[0] + eps_reg[0], (0,))
 
                             invsqrt_dst = invsqrt_pre if newton_const is not None else inv_std
@@ -419,35 +421,29 @@ class LayerNormDPUReduce(ScriptOp):
                                 (0,),
                             )
                             if newton_const is not None:
-                                A.buffer_store(newton_tmp, invsqrt_pre[0] * invsqrt_pre[0], (0,))
-                                A.buffer_store(newton_tmp, var[0] * newton_tmp[0], (0,))
-                                A.buffer_store(newton_tmp, newton_regs[0] - newton_tmp[0], (0,))
-                                A.buffer_store(invsqrt_pre, invsqrt_pre[0] * newton_tmp[0], (0,))
+                                A.buffer_store(newton_tmp, invsqrt_pre[0] * invsqrt_pre[0])
+                                A.buffer_store(newton_tmp, var[0] * newton_tmp)
+                                A.buffer_store(newton_tmp, newton_regs[0] - newton_tmp)
+                                A.buffer_store(invsqrt_pre, invsqrt_pre[0] * newton_tmp, (0,))
                                 A.buffer_store(inv_std, invsqrt_pre[0] * newton_regs[1], (0,))
 
                             # out[k] = (x - mean) * inv_std * weight[k] + bias[k], optional quant.
                             with A.unroll(0, D_blocks) as k:
-                                A.buffer_store(out_tmp, x_buf[k] - mean[0], (0,))
-                                A.buffer_store(out_tmp, out_tmp[0] * inv_std[0], (0,))
+                                A.buffer_store(out_tmp, x_buf[k] - mean[0])
+                                A.buffer_store(out_tmp, out_tmp * inv_std[0])
                                 if has_weight:
-                                    A.buffer_store(out_tmp, out_tmp[0] * weight_regs[k], (0,))
+                                    A.buffer_store(out_tmp, out_tmp * weight_regs[k])
                                 if has_bias:
                                     A.buffer_store(
-                                        bias_tmp, A.cast(bias_stream.pop(), "float18x64"), (0,)
+                                        bias_tmp, A.cast(bias_stream.pop(), "float18x64")
                                     )
-                                    A.buffer_store(out_tmp, out_tmp[0] + bias_tmp[0], (0,))
+                                    A.buffer_store(out_tmp, out_tmp + bias_tmp)
                                 if has_quant:
-                                    A.buffer_store(
-                                        qs_tmp, A.cast(qp_stream.pop(), "float18x64"), (0,)
-                                    )
-                                    A.buffer_store(
-                                        qz_tmp, A.cast(qp_stream.pop(), "float18x64"), (0,)
-                                    )
-                                    A.buffer_store(out_tmp, out_tmp[0] * qs_tmp[0], (0,))
-                                    A.buffer_store(out_tmp, out_tmp[0] + qz_tmp[0], (0,))
-                                A.stream_push(
-                                    output_stream, A.cast(out_tmp[0], output_buffer.dtype)
-                                )
+                                    A.buffer_store(qs_tmp, A.cast(qp_stream.pop(), "float18x64"))
+                                    A.buffer_store(qz_tmp, A.cast(qp_stream.pop(), "float18x64"))
+                                    A.buffer_store(out_tmp, out_tmp * qs_tmp)
+                                    A.buffer_store(out_tmp, out_tmp + qz_tmp)
+                                A.stream_push(output_stream, A.cast(out_tmp, output_buffer.dtype))
 
                     with A.grid(*n_grid_extents) as n_loop_vars:
                         n_loop_vars = to_tuple(n_loop_vars)

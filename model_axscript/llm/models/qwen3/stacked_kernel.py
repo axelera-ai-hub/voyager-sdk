@@ -13,26 +13,30 @@ from ..multicore_layer import PWORD
 
 #: Rows of each SDPA LUT buffer (``sdpa_exp_lut``, ``sdpa_inv_lut``).
 SDPA_LUT_ROWS = 2
+#: Reciprocal LUT rows of the per-token down_proj quantize (``down_row_consts``).
+DOWN_ROW_LUTS = 2
 
 
 def default_layers_per_kernel(num_layers: int) -> int:
-    """Layers per decode kernel for the fused multicore schedule: 4, or the largest smaller
-    divisor of the layer count (a call must run whole groups)."""
+    """Layers per decode kernel for multicore Europa decode (the fused schedule, and the
+    segment-per-op body at batch > 1): 4, or the largest smaller divisor of the layer count
+    (a call must run whole groups)."""
     return next(n for n in (4, 3, 2, 1) if num_layers % n == 0)
 
 
 def shared_params(d) -> tuple:
     """The five inputs a kernel declares once: (name, shape, dtype, scope expression)."""
+    b = d.batch_size
     return (
-        ("seq_pos", (1,), "uint64x64", "A.DDR"),
-        ("hidden_states", (1, d.seq_len, d.hidden_dim_pw), "float32x64", "A.DDR"),
-        ("residual_in", (1, d.seq_len, d.hidden_dim_pw), "float32x64", "A.DDR"),
-        ("rope_trig", (1, d.seq_len, d.head_dim_pw), "float32x64", "A.DDR"),
-        ("attn_mask", (1, 1, d.seq_len, d.context_len // PWORD), "int8x64", "A.DDR"),
+        ("seq_pos", (-(-b // PWORD),), "uint64x64", "A.DDR"),
+        ("hidden_states", (b, d.seq_len, d.hidden_dim_pw), "float32x64", "A.DDR"),
+        ("residual_in", (b, d.seq_len, d.hidden_dim_pw), "float32x64", "A.DDR"),
+        ("rope_trig", (b, d.seq_len, d.head_dim_pw), "float32x64", "A.DDR"),
+        ("attn_mask", (b, 1, d.seq_len, d.kv_span // PWORD), "int8x64", "A.DDR"),
     )
 
 
-def layer_params(d, *, sdpa_packed_rows=None) -> tuple:
+def layer_params(d, *, sdpa_packed_rows=None, sandwich=False, per_token_down_proj=False) -> tuple:
     """Every per-layer buffer of the kernel signature, in declaration order, the DDR1 shards
     last (the runtime binds inputs pool-grouped). Each weight's lower K half is the DDR
     shard, the upper the ``<name>1`` shard in DDR1, so both regions stream at once;
@@ -40,7 +44,7 @@ def layer_params(d, *, sdpa_packed_rows=None) -> tuple:
     qkv_k_lo, o_k_lo = d.hidden_dim // 2, d.q_out_dim // 2
     gate_up_k_lo, down_k_lo = d.hidden_dim // 2, d.intermediate_dim // 2
     qkv_out_dim_pw = d.q_out_dim_pw + 2 * d.kv_out_dim_pw
-    cache = (1, d.num_kv_heads, d.context_len, d.head_dim_pw)
+    cache = (d.batch_size, d.num_kv_heads, d.context_len, d.head_dim_pw)
     params = (
         # [inv-sqrt LUT rows, 1/D, eps] in one buffer: see pack_norm_consts.
         ("rms1_consts", (4,), "float32x64", "A.DDR"),
@@ -74,6 +78,22 @@ def layer_params(d, *, sdpa_packed_rows=None) -> tuple:
         ("mlp_dq_params", (1, 1, 6 * d.intermediate_dim_pw), "float32x64", "A.DDR"),
         ("down_proj_w", (d.hidden_dim_pw, down_k_lo), "int8x64", "A.DDR"),
         ("down_dq_params", (1, 1, 2 * d.hidden_dim_pw), "float32x64", "A.DDR"),
+        # The per-row quantize's reciprocal LUT rows, Newton constant and K (row_quantize).
+        *(
+            (("down_row_consts", (DOWN_ROW_LUTS + 3,), "float32x64", "A.DDR"),)
+            if per_token_down_proj
+            else ()
+        ),
+        *(
+            (
+                ("pa_consts", (4,), "float32x64", "A.DDR"),
+                ("pa_affine", (2 * d.hidden_dim_pw,), "float32x64", "A.DDR"),
+                ("pf_consts", (4,), "float32x64", "A.DDR"),
+                ("pf_affine", (2 * d.hidden_dim_pw,), "float32x64", "A.DDR"),
+            )
+            if sandwich
+            else ()
+        ),
         (
             "gate_up_proj_w1",
             (2 * d.intermediate_dim_pw, d.hidden_dim - gate_up_k_lo),
@@ -91,7 +111,7 @@ def layer_params(d, *, sdpa_packed_rows=None) -> tuple:
     return params
 
 
-def grouped_module(n, layer, shared, layer_params, env, chain=False):
+def grouped_module(n, layer, shared, layer_params, env, chain=False, input_names=None):
     """The IRModule of ``n`` decoder layers in one kernel.
 
     ``layer(hidden_states, residual_in, seq_pos, attn_mask, rope_trig, **per_layer)`` traces
@@ -105,7 +125,10 @@ def grouped_module(n, layer, shared, layer_params, env, chain=False):
     from tvm.script.parser import parse
     from tvm.script.parser.core.entry import _default_globals
 
+    names = input_names or {}
+
     def decl(name, shape, dtype, scope):
+        name = names.get(name, name)
         return f"        {name}: A.Buffer({tuple(shape)!r}, {dtype!r}, scope={scope}),\n"
 
     def kwargs(tag):
@@ -126,7 +149,8 @@ def grouped_module(n, layer, shared, layer_params, env, chain=False):
         spine = ["hidden_states", "residual_in"] if j == 0 else [prev, prev]
         chained = chain and j < n - 1
         targets = [f"layer_out{t}"] + ([f"q5{t1}", f"k5{t1}", f"v5{t1}"] if chained else [])
-        src += f"        {', '.join(targets)} = _layer({', '.join(spine)}, seq_pos, attn_mask, rope_trig,\n"
+        common = ", ".join(names.get(x, x) for x in ("seq_pos", "attn_mask", "rope_trig"))
+        src += f"        {', '.join(targets)} = _layer({', '.join(spine)}, {common},\n"
         src += kwargs(t)
         if chained:
             src += f"            next_layer=dict(\n{kwargs(t1)}            ),\n"

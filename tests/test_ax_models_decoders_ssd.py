@@ -1,4 +1,6 @@
 # Copyright Axelera AI, 2025
+import gc
+
 import pytest
 
 from ax_models.decoders import ssd
@@ -29,3 +31,10 @@ def test_label_filter_formats(input, expected):
         label_filter=input,
     )
     assert decoder.label_filter == expected
+
+
+@pytest.mark.filterwarnings('error::pytest.PytestUnraisableExceptionWarning')
+def test_decoder_rejected_in_post_init_is_destroyed_cleanly():
+    with pytest.raises(ValueError, match='Unknown box format'):
+        ssd.DecodeSsdMobilenet(box_format='bad', normalized_coord=False)
+    gc.collect()

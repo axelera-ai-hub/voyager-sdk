@@ -102,7 +102,7 @@ if __name__ == '__main__':
     stream = create_inference_stream(
         network="yolov8n-output-tensor",
         sources=[
-            str(config.env.framework / "media/traffic1_1080p.mp4"),
+            str(config.env.framework / "media/h265/traffic1_1080p.mp4"),
         ],
     )
     try:

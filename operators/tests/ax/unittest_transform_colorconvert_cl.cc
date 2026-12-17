@@ -1,8 +1,6 @@
 // Copyright Axelera AI, 2024
 #include "unittest_ax_common.h"
 
-extern bool has_opencl_platform();
-
 namespace
 {
 struct format_params {
@@ -55,7 +53,7 @@ INSTANTIATE_TEST_SUITE_P(ColorConvertTestSuite, PassthroughFixture,
 
 TEST_P(PassthroughFixture, can_passthrough)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   auto format = GetParam();
@@ -118,7 +116,7 @@ TEST_P(PassthroughFixture, can_passthrough)
 
 TEST(Conversions1, rgb2bgr)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -149,7 +147,7 @@ TEST(Conversions1, rgb2bgr)
 
 TEST(Conversions1, rgba2bgra)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -191,7 +189,7 @@ TEST(Conversions1, rgba2bgra)
 
 TEST(Conversions, bgr2rgb)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -228,7 +226,7 @@ TEST(Conversions, bgr2rgb)
 
 TEST(Conversions, bgra2rgba)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -261,7 +259,7 @@ TEST(Conversions, bgra2rgba)
 
 TEST(Conversions, bgra2rgb)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -302,7 +300,7 @@ TEST(Conversions, bgra2rgb)
 
 TEST(Conversions, bgra2bgr)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -344,7 +342,7 @@ TEST(Conversions, bgra2bgr)
 
 TEST(Conversion, yuyv2rgb)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -383,7 +381,7 @@ TEST(Conversion, yuyv2rgb)
 
 TEST(Conversion, i4202rgba)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -426,7 +424,7 @@ TEST(Conversion, i4202rgba)
 
 TEST(Conversion, nv12torgb)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -467,7 +465,7 @@ TEST(Conversion, nv12torgb)
 
 TEST(Conversion, nv16torgb)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -509,7 +507,7 @@ TEST(Conversion, nv16torgb)
 // Test for RGB to GRAY conversion
 TEST(Conversion, rgb2gray)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -549,7 +547,7 @@ TEST(Conversion, rgb2gray)
 // Test for grayscale passthrough from YUV formats (NV12/NV16/I420)
 TEST(Conversion, yuv2gray_passthrough)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -623,7 +621,7 @@ TEST(Conversion, yuv2gray_passthrough)
 
 TEST(Conversion, i4202rgb_clockwise)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -668,7 +666,7 @@ TEST(Conversion, i4202rgb_clockwise)
 
 TEST(ConversionsFlip, rgb_clockwise)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -692,7 +690,7 @@ TEST(ConversionsFlip, rgb_clockwise)
 
 TEST(ConversionsFlip, rgba_clockwise)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -717,7 +715,7 @@ TEST(ConversionsFlip, rgba_clockwise)
 
 TEST(ConversionsFlip, bgr_counterclockwise)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -751,7 +749,7 @@ TEST(ConversionsFlip, bgr_counterclockwise)
 
 TEST(ConversionsFlip, bgra_counterclockwise)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -785,7 +783,7 @@ TEST(ConversionsFlip, bgra_counterclockwise)
 
 TEST(Conversion, i4202rgb_counterclockwise)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -830,7 +828,7 @@ TEST(Conversion, i4202rgb_counterclockwise)
 
 TEST(Conversion, i4202rgb_upper_left_diagonal)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -875,7 +873,7 @@ TEST(Conversion, i4202rgb_upper_left_diagonal)
 
 TEST(Conversion, i4202rgb_upper_right_diagonal)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -921,7 +919,7 @@ TEST(Conversion, i4202rgb_upper_right_diagonal)
 
 TEST(Conversion, i4202rgb_horizontal_flip)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -964,7 +962,7 @@ TEST(Conversion, i4202rgb_horizontal_flip)
 
 TEST(Conversion, i4202rgb_vertical_flip)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -1007,7 +1005,7 @@ TEST(Conversion, i4202rgb_vertical_flip)
 
 TEST(Conversion, i4202rgb_rotate180)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -1050,7 +1048,7 @@ TEST(Conversion, i4202rgb_rotate180)
 
 TEST(Conversion, yuyv_rotate180)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -1088,7 +1086,7 @@ TEST(Conversion, yuyv_rotate180)
 
 TEST(Conversion, nv122rgb_rotate180)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -1128,7 +1126,7 @@ TEST(Conversion, nv122rgb_rotate180)
 // Test for BGRA to GRAY conversion
 TEST(Conversion, bgra2gray)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -1170,7 +1168,7 @@ TEST(Conversion, bgra2gray)
 // Test for YUY2 to GRAY conversion
 TEST(Conversion, yuyv2gray)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -1208,7 +1206,7 @@ TEST(Conversion, yuyv2gray)
 
 TEST(Conversion, i4202rgba_cropped)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -1249,7 +1247,7 @@ TEST(Conversion, i4202rgba_cropped)
 
 TEST(Conversion, nv122rgba_cropped)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -1287,7 +1285,7 @@ TEST(Conversion, nv122rgba_cropped)
 
 TEST(Conversion, nv122rgba_cropped_plus_I420)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -1361,7 +1359,7 @@ TEST(Conversion, nv122rgba_cropped_plus_I420)
 
 TEST(Conversion, nv122rgba_cropped_two_planes)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -1407,7 +1405,7 @@ TEST(Conversion, nv122rgba_cropped_two_planes)
 
 TEST(Conversion, i4202rgba_cropped_3_planes)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -1459,7 +1457,7 @@ TEST(Conversion, i4202rgba_cropped_3_planes)
 
 TEST(Conversion, i4202rgba_cropped_2_planes)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -1507,7 +1505,7 @@ TEST(Conversion, i4202rgba_cropped_2_planes)
 
 TEST(Conversion, y4442rgba)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -1553,7 +1551,7 @@ TEST(Conversion, y4442rgba)
 
 TEST(Conversion, y4442rgba_cropped_3_planes)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -1608,7 +1606,7 @@ TEST(Conversion, y4442rgba_cropped_3_planes)
 
 TEST(Conversion, y4442rgba_cropped_2_planes)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -1664,7 +1662,7 @@ TEST(Conversion, y4442rgba_cropped_2_planes)
 // producing G=0x82/B=0x82 instead of the correct G=0x9B/B=0x01.
 TEST(Conversion, y4442rgba_chroma_not_halved)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {

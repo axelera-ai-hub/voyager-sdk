@@ -42,7 +42,8 @@ testpaths = [
 # axelera_zoo is installed editable against whichever checkout was pip-installed, so
 # without this a run from a git worktree imports the OTHER tree's axelera.zoo and
 # tests code that is not the code under test. pytest prepends these, so they win.
-pythonpath = [".", "internal_tools", "axelera_zoo/python"]
+# The zoo imports axelera.evalsuite, which the framework's tox envs do not install.
+pythonpath = [".", "internal_tools", "axelera_zoo/python", "axelera_evalsuite/python"]
 filterwarnings = """\
     ignore:.*call to `pkg_resources.declare_namespace.*:DeprecationWarning
     ignore:.*pkg_resources is deprecated as an API.*:DeprecationWarning

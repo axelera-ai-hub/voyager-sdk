@@ -48,7 +48,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import logging
-import math
 from pathlib import Path
 import statistics
 from time import perf_counter
@@ -56,42 +55,25 @@ from time import perf_counter
 import numpy as np
 import torch
 
+from ...host_inputs import BatchLayout
 from .pipeline import Qwen3VLPipeline, VisionInputs, check_grids, fit_image, open_artifact
-from ...huggingface import row_ids
+from ...huggingface import drop_processor_only_keys, require_transformers_5_generation, row_ids
+from ...shared.run_stats import RunStats as _SharedRunStats
+from ...shared.run_stats import session_rows  # noqa: F401 -- the run CLI reads it here
 
 logger = logging.getLogger(__name__)
 
 
 @dataclass
-class RunStats:
-    """What one generation cost, split the way the machine is split.
+class RunStats(_SharedRunStats):
+    """``shared.run_stats.RunStats``, plus what Qwen3-VL's tower and lm_head need said apart.
 
-    Three stages, each timed where the work happens: the **vision tower** (one dispatch per
-    picture / per temporal patch, plus host prep), the **prefill** (device decoder, its host
-    input prep, and the host lm_head), and **decode** (the same, per token). Filled in by
-    `forward`, so the CLI, the UI and a caller's own `generate()` read the same numbers --
-    and readable mid-stream, since `step_s` grows as tokens land.
-
-    A timer covers a device dispatch OR host work, never a mix. That split is the point: the
-    lm_head is an fp16 [vocab x hidden] gemv on the host (~15 ms, a real share of a small
-    model's decode step), and mixing it in would blame the accelerator for it.
-
-    The stages do NOT add up to the run: transformers samples, runs the logits processors
-    and drives the streamer between calls into `forward` (~5 ms/token when sampling, ~0.1 ms
-    greedy). So `wall_s` is measured around `generate()` and the difference shows up as
-    `other_s` rather than quietly flattering the device.
+    The tower is shown pictures and video frames, one dispatch per picture or per temporal
+    patch; the host patch quantize runs between the dispatches; and the host half of a
+    decode step is split into its input prep and its lm_head, an fp16 [vocab x hidden] gemv
+    (~15 ms, a real share of a small model's step).
     """
 
-    prompt_tokens: int = 0
-    #: Positions the prefill graph ingests whatever the prompt's length -- it is compiled
-    #: for the context, and the prompt is padded up to it. Needed to read `prefill_tok_s`
-    #: for what it is; 0 for a RunStats built without one.
-    context_len: int = 0
-    #: vision: one dispatch per picture, or per temporal patch of a video
-    vision_dispatches: int = 0
-    vision_tokens: int = 0  # rows the tower produced == placeholder rows in the prompt
-    vision_device_s: float = 0.0  # the dispatches themselves
-    vision_s: float = 0.0  # ... plus the host prep around them
     #: Host int8 patch quantize, which happens between the dispatches and so used to be
     #: counted inside `vision_device_s`. Broken out because a frame is reported as the
     #: accelerator's cost and anything host-side in that number is a mis-attribution.
@@ -105,41 +87,13 @@ class RunStats:
     #: tower was handed.
     images: int = 0
     frames: int = 0
-    #: prefill: the decoder ingesting the whole prompt in one call
-    prefill_device_s: float = 0.0
-    prefill_prep_s: float = 0.0  # host: embeddings, causal mask, MRoPE, DeepStack scatter
-    prefill_host_s: float = 0.0  # final norm + lm_head at the last position
-    #: Whether the prefill produced a token: it does in a generate() run (the answer's first
-    #: token comes off its lm_head), not on the scoring path (logits_to_keep=0). Without it
-    #: every count of "tokens generated" is one short.
-    prefill_generated: bool = False
-    #: decode: one entry per generated token, device and host (prep + lm_head)
-    step_device_s: list[float] = field(default_factory=list)
-    step_host_s: list[float] = field(default_factory=list)
-    #: ... and that host number split in two. `step_host_s` stays the sum, so existing
-    #: readers are unaffected. The halves are nothing alike -- sub-millisecond input prep
-    #: against a [vocab x hidden] gemv -- and fusing them hid the largest host cost.
+    #: `step_host_s` split in two; `step_host_s` stays the sum. The halves are nothing
+    #: alike -- sub-millisecond input prep against a [vocab x hidden] gemv -- and fusing
+    #: them hid the largest host cost.
     step_prep_s: list[float] = field(default_factory=list)
     step_lmhead_s: list[float] = field(default_factory=list)
-    #: Wall clock of the whole `generate()` call, stages and framework alike. nan until the
-    #: run ends (mid-stream readers fall back to the stages' sum; see total_s).
-    wall_s: float = float("nan")
-    #: Not part of this generation's cost: the one-off artifact load, copied in so every
-    #: reader of a RunStats can show what was paid before the first prompt. nan if unknown.
-    load_s: float = float("nan")
 
     # --- vision ---------------------------------------------------------------------
-
-    @property
-    def vision_host_s(self) -> float:
-        """MRoPE tables, the DeepStack scatter, the embedding splice's bookkeeping."""
-        return max(0.0, self.vision_s - self.vision_device_s)
-
-    @property
-    def ms_per_dispatch(self) -> float:
-        if not self.vision_dispatches:
-            return 0.0
-        return self.vision_device_s * 1e3 / self.vision_dispatches
 
     @property
     def vision_dispatch_only_s(self) -> float:
@@ -160,56 +114,11 @@ class RunStats:
     # --- prefill --------------------------------------------------------------------
 
     @property
-    def prefill_s(self) -> float:
-        return self.prefill_device_s + self.prefill_prep_s + self.prefill_host_s
-
-    @property
     def prefill_host_total_s(self) -> float:
         """Everything in the prefill that runs on the host: the input prep and the lm_head."""
         return self.prefill_prep_s + self.prefill_host_s
 
-    @property
-    def prefill_tok_s(self) -> float:
-        """Prompt tokens per second of prefill -- a size, not a speed.
-
-        The prefill graph is compiled for `context_len` positions and the prompt is padded
-        up to it, so the latency is the same whatever the prompt's length: this number rises
-        with the prompt while nothing gets quicker. `prefill_s` is the figure that moves.
-        """
-        return self.prompt_tokens / self.prefill_s if self.prefill_s else float("nan")
-
     # --- decode ---------------------------------------------------------------------
-
-    @property
-    def decode_tokens(self) -> int:
-        """Decode STEPS -- one short of the answer, whose first token came off the prefill.
-
-        The right denominator for a per-step rate (`decode_tok_s`, `ms_per_token`), and the
-        wrong one for "how many tokens did it write": that is `generated_tokens`.
-        """
-        return len(self.step_device_s)
-
-    @property
-    def generated_tokens(self) -> int:
-        """Tokens the run actually produced: the prefill's first one plus the decode steps.
-
-        transformers calls `forward` once per new token and the first of those is the
-        prefill, so an N-token answer is one prefill and N-1 decode steps.
-        """
-        return self.decode_tokens + int(self.prefill_generated)
-
-    @property
-    def step_s(self) -> list[float]:
-        """Per-token wall time: what the latency plot draws."""
-        return [d + h for d, h in zip(self.step_device_s, self.step_host_s)]
-
-    @property
-    def decode_s(self) -> float:
-        return sum(self.step_s)
-
-    @property
-    def decode_host_s(self) -> float:
-        return sum(self.step_host_s)
 
     @property
     def decode_prep_s(self) -> float:
@@ -239,10 +148,6 @@ class RunStats:
         return self.decode_lmhead_s / self.decode_s if self.decode_s else float("nan")
 
     @property
-    def decode_tok_s(self) -> float:
-        return self.decode_tokens / self.decode_s if self.decode_s else float("nan")
-
-    @property
     def decode_tok_s_without_lmhead(self) -> float:
         """Decode rate if the lm_head cost nothing -- the ceiling for any work on it.
 
@@ -251,69 +156,7 @@ class RunStats:
         without = self.decode_s - self.decode_lmhead_s
         return self.decode_tokens / without if self.decode_tokens and without > 0 else float("nan")
 
-    @property
-    def ms_per_token(self) -> float:
-        return self.decode_s * 1e3 / self.decode_tokens if self.decode_tokens else float("nan")
-
-    @property
-    def decode_wall_tok_s(self) -> float:
-        """Decode tok/s against the CLOCK after the first token, framework included.
-
-        `decode_tok_s` divides by the stage timers ("how fast are the towers"); this divides
-        by the time that actually passed ("how fast do tokens arrive"), so the sampling and
-        the streamer are in it. It is the same quantity `generate.benchmark_generation`
-        reports for every other model, so this is the number to compare across models.
-        """
-        elapsed = self.total_s - self.ttft_s
-        return self.decode_tokens / elapsed if self.decode_tokens and elapsed > 0 else float("nan")
-
-    @property
-    def host_share(self) -> float:
-        """Fraction of decode spent on the host (the fp32 lm_head, mostly)."""
-        return self.decode_host_s / self.decode_s if self.decode_s else float("nan")
-
-    def step_percentile(self, pct: float) -> float:
-        """Per-token latency in ms at a percentile -- jitter, not just the mean."""
-        steps = sorted(self.step_s)
-        if not steps:
-            return float("nan")
-        index = min(len(steps) - 1, max(0, round(pct / 100 * (len(steps) - 1))))
-        return steps[index] * 1e3
-
-    # --- totals ---------------------------------------------------------------------
-
-    @property
-    def ttft_s(self) -> float:
-        """Time to first token: the vision tower plus the prefill."""
-        return self.vision_s + self.prefill_s
-
-    @property
-    def stages_s(self) -> float:
-        """The stages added up -- everything this class timed itself."""
-        return self.ttft_s + self.decode_s
-
-    @property
-    def total_s(self) -> float:
-        """The run's wall clock, measured around `generate()` when there is one.
-
-        Falls back to the stages' sum mid-stream, where nothing has been measured yet: a
-        live panel reads a little low and lands on the real figure when the answer does.
-        """
-        return self.stages_s if math.isnan(self.wall_s) else self.wall_s
-
-    @property
-    def other_s(self) -> float:
-        """Wall clock the stages do not account for: transformers between the forwards.
-
-        Sampling over the whole vocabulary, the logits processors, the stopping criteria,
-        the streamer's decode. Not the accelerator's problem, but it is in the run.
-        """
-        return max(0.0, self.total_s - self.stages_s)
-
-    @property
-    def end_to_end_tok_s(self) -> float:
-        """Tokens per second counting the wait for the first one -- what a user feels."""
-        return self.generated_tokens / self.total_s if self.total_s else float("nan")
+    # --- the report -----------------------------------------------------------------
 
     def summary(self) -> str:
         """One line: what a demo watcher wants without reading a table."""
@@ -327,16 +170,14 @@ class RunStats:
             f"total {self.total_s:.2f} s"
         )
 
-    def rows(self) -> list[tuple[str, str, str]]:
-        """(section, metric, value) -- the one source both the CLI report and the UI use."""
-
+    def vision_rows(self) -> list[tuple[str, str, str]]:
         def per(amount: float, count: float) -> float:
             return amount / count if count else 0.0
 
         # Pictures plus frames: everything the tower saw, counted as a viewer would. A frame
         # is cheaper than a picture, since paired frames share one temporal patch's tokens.
         visuals = self.images + self.frames
-        vision = [
+        rows = [
             ("vision", "pictures / frames", f"{self.images} / {self.frames}"),
             ("vision", "dispatches", f"{self.vision_dispatches}"),
             ("vision", "tokens produced", f"{self.vision_tokens}"),
@@ -353,141 +194,26 @@ class RunStats:
             ("vision", "host prep", f"{self.vision_host_s * 1e3:.0f} ms"),
         ]
         if self.frames:  # only a clip has a frame rate to compare against its own fps
-            fps = per(self.frames, self.vision_device_s)
-            vision.append(("vision", "frames/s", f"{fps:.1f}"))
+            rows.append(("vision", "frames/s", f"{per(self.frames, self.vision_device_s):.1f}"))
+        return rows
 
-        # "of N positions": the graph ingests the whole context however long the prompt is,
-        # so the rate is the prompt's size and the latency is the speed.
-        ingest = f"{self.prefill_tok_s:.0f} tok/s"
-        if self.context_len:
-            ingest += f" ({self.prompt_tokens} of {self.context_len} positions)"
-        prefill = [
-            ("prefill", "prompt", f"{self.prompt_tokens} tokens"),
-            ("prefill", "device", f"{self.prefill_device_s * 1e3:.0f} ms"),
-            ("prefill", "host prep", f"{self.prefill_prep_s * 1e3:.0f} ms"),
-            ("prefill", "host lm_head", f"{self.prefill_host_s * 1e3:.0f} ms"),
-            ("prefill", "ingest rate", ingest),
-        ]
-        decode = [
-            # generated counts the prefill's token; the rates below are per decode STEP,
-            # which is one fewer -- see decode_tokens.
-            ("decode", "generated", f"{self.generated_tokens} tokens"),
-            ("decode", "steps", f"{self.decode_tokens}"),
-            ("decode", "speed", f"{self.decode_tok_s:.2f} tok/s"),
-            ("decode", "per token", f"{self.ms_per_token:.1f} ms"),
-            # Only once the run has ended: mid-stream there is no measured clock to divide
-            # by, and the stage sum would make this a duplicate of the row above.
-            *(
-                [("decode", "speed (wall)", f"{self.decode_wall_tok_s:.2f} tok/s")]
-                if not math.isnan(self.wall_s) and self.decode_tokens
-                else []
-            ),
-            (
-                "decode",
-                "device / host",
-                f"{sum(self.step_device_s) * 1e3:.0f} / " f"{self.decode_host_s * 1e3:.0f} ms",
-            ),
-            ("decode", "host share", f"{self.host_share * 100:.0f} %"),
-            # The host half, split. The lm_head is a fixed per-token cost that no amount
-            # of decoder sharding touches, so it is quoted per token and as a share, with
-            # the rate it would leave behind if it went away.
+    def decode_host_rows(self) -> list[tuple[str, str, str]]:
+        # The lm_head is a fixed per-token cost that no amount of decoder sharding touches,
+        # so it is quoted per token and as a share, with the rate it would leave behind if
+        # it went away.
+        return [
             (
                 "decode",
                 "host prep / lm_head",
-                f"{self.decode_prep_s * 1e3:.0f} / " f"{self.decode_lmhead_s * 1e3:.0f} ms",
+                f"{self.decode_prep_s * 1e3:.0f} / {self.decode_lmhead_s * 1e3:.0f} ms",
             ),
             (
                 "decode",
                 "lm_head per token",
-                f"{self.ms_per_lmhead:.1f} ms " f"({self.lmhead_share * 100:.0f} % of a step)",
+                f"{self.ms_per_lmhead:.1f} ms ({self.lmhead_share * 100:.0f} % of a step)",
             ),
             ("decode", "speed without lm_head", f"{self.decode_tok_s_without_lmhead:.2f} tok/s"),
         ]
-        if self.decode_tokens >= 4:  # a percentile of three samples says nothing
-            decode.append(
-                (
-                    "decode",
-                    "median / p95 token",
-                    f"{self.step_percentile(50):.0f} / {self.step_percentile(95):.0f} ms",
-                )
-            )
-
-        total = [
-            ("total", "time to first token", f"{self.ttft_s:.2f} s ({self.ttft_s * 1e3:.0f} ms)"),
-            ("total", "wall clock", f"{self.total_s:.2f} s"),
-            ("total", "end to end", f"{self.end_to_end_tok_s:.2f} tok/s"),
-        ]
-        if not math.isnan(self.load_s):  # a model whose load was timed
-            total.insert(0, ("total", "first load", f"{self.load_s:.2f} s"))
-        if not math.isnan(self.wall_s) and self.decode_tokens:  # a finished, timed run
-            per_token = self.other_s * 1e3 / self.decode_tokens
-            total.insert(
-                -2,  # after TTFT, above the wall clock it is part of
-                ("total", "framework", f"{self.other_s * 1e3:.0f} ms ({per_token:.1f} ms/token)"),
-            )
-        return [*vision, *prefill, *decode, *total]
-
-    def stages(self) -> list[tuple[str, float]]:
-        """Where the wall clock went, in the order the work happens.
-
-        `other` (transformers' per-token work) only appears once the run has ended and
-        there is a measured wall clock to subtract the stages from.
-        """
-        stages = [
-            ("vision", self.vision_s),
-            ("prefill", self.prefill_s),
-            ("decode", self.decode_s),
-        ]
-        if self.other_s:
-            stages.append(("other", self.other_s))
-        return stages
-
-    def time_bar(self, width: int = 44) -> str:
-        """The stage split as one bar -- the terminal twin of the UI's coloured one."""
-        total = max(self.total_s, 1e-9)
-        blocks = {"vision": "█", "prefill": "▓", "decode": "░", "other": "·"}
-        stages = self.stages()
-        # Every stage that took any time keeps a block, so a fast one stays visible; the
-        # widest then gives back what that rounding borrowed, since a bar wider than `width`
-        # wraps the terminal and stops being a bar.
-        cells = [max(1, round(share / total * width)) if share else 0 for _, share in stages]
-        while sum(cells) > width:
-            cells[cells.index(max(cells))] -= 1
-        bar = "".join(blocks[name] * cell for (name, _), cell in zip(stages, cells))
-        legend = "  ".join(f"{blocks[name]} {name} {share * 1e3:.0f} ms" for name, share in stages)
-        return f"{bar}\n{legend}"
-
-    def report(self) -> str:
-        """The rows as an aligned block, for a terminal."""
-        width = max(len(f"{section} {metric}") for section, metric, _ in self.rows())
-        lines, last = [], None
-        for section, metric, value in self.rows():
-            if section != last:
-                lines.append(f"  {section}")
-                last = section
-            lines.append(f"    {metric:<{width}} {value}")
-        return "\n".join(lines)
-
-
-def session_rows(history: list[RunStats]) -> list[tuple[str, str]]:
-    """Averages over every run so far -- what the numbers settle at, not one sample."""
-    if not history:
-        return []
-    n = len(history)
-
-    def mean(pick) -> float:
-        return sum(pick(s) for s in history) / n
-
-    return [
-        ("runs", f"{n}"),
-        ("avg vision", f"{mean(lambda s: s.vision_s) * 1e3:.0f} ms"),
-        ("avg prefill", f"{mean(lambda s: s.prefill_s) * 1e3:.0f} ms"),
-        ("avg TTFT", f"{mean(lambda s: s.ttft_s) * 1e3:.0f} ms"),
-        ("avg decode", f"{mean(lambda s: s.decode_tok_s):.2f} tok/s"),
-        ("avg per token", f"{mean(lambda s: s.ms_per_token):.1f} ms"),
-        ("tokens generated", f"{sum(s.generated_tokens for s in history)}"),
-        ("time on device", f"{sum(s.total_s for s in history):.1f} s"),
-    ]
 
 
 def _build_model_cls():  # noqa: C901
@@ -530,6 +256,11 @@ def _build_model_cls():  # noqa: C901
             self._pipeline = None
             #: the device's KV write position -- the only decode state the host tracks.
             self._position = 0
+            #: the prefilled prompt's batch layout, reused by the decode steps that follow
+            #: it. One unpadded lane (the VLM host loop is single-sequence), so slot ==
+            #: position and no query masks a pad -- which is what the scalar `step_inputs`
+            #: this replaced assumed outright.
+            self._layout = BatchLayout.from_prompts([[0]], 1)
             #: what the last (or running) generation cost; see RunStats.
             self.stats = RunStats()
             #: every finished generation, for the session averages (session_rows).
@@ -545,6 +276,7 @@ def _build_model_cls():  # noqa: C901
             *,
             generation: str | None = None,
             device=None,
+            allow_batched: bool = False,
         ):
             """Load a built artifact directory (vision/ + text/ + quantized_model/).
 
@@ -554,7 +286,14 @@ def _build_model_cls():  # noqa: C901
             defaults to what the artifact records and must match it when given; the core
             count is read off the artifact too, never asked for. ``device`` names the Metis
             part, the way ``--device`` spells it, and defaults to the first one.
+
+            ``allow_batched`` is for a caller that drives a batch (`vlm_batch`): every other
+            load drives one request, so a batched decoder is refused before anything loads.
             """
+            if not allow_batched:
+                from model_axscript.shared.artifact_contract import refuse_batched_artifact
+
+                refuse_batched_artifact(artifact_dir)
             from .pipeline import hf_metadata_dir
 
             artifacts, repo_id = open_artifact(artifact_dir, repo_id)
@@ -768,18 +507,24 @@ def _build_model_cls():  # noqa: C901
             image_grid_thw=None,
             pixel_values_videos=None,
             video_grid_thw=None,
-            cache_position=None,
+            axelera_prefill=None,
             logits_to_keep=0,
             labels=None,
+            # transformers >= 5 has the Qwen3-VL processor return this by default (which
+            # rows are image / video tokens, for its own rope-index computation), and
+            # `generate()` refuses any processor output `forward` does not NAME -- **kwargs
+            # does not count. Accepted and ignored: the host finds the vision rows from the
+            # token ids and builds the MRoPE tables itself (pipeline.build_prompt).
+            mm_token_type_ids=None,
             **kwargs,
         ):
             """Logits for `input_ids`, prefilling or stepping the device as HF asks.
 
             The whole model is this one method, which is what lets transformers' own
-            `generate()` drive: prefill vs decode comes from `cache_position`, exactly as
-            for a torch model with a KV cache -- except the cache lives on the device, so
-            nothing is handed back and forth. `logits_to_keep=1` (what generation asks for)
-            computes the lm_head at the last position only; 0 computes every position.
+            `generate()` drive. Transformers 5.7's iteration signal is relayed as
+            `axelera_prefill`; the cache itself lives on the device, so nothing is handed back
+            and forth. `logits_to_keep=1` computes the lm_head at the last position only; 0
+            computes every position.
 
             ``past_key_values`` comes back None on purpose: HF only threads it through, and
             this device's cache cannot be inspected, reordered or duplicated.
@@ -787,7 +532,7 @@ def _build_model_cls():  # noqa: C901
             pipeline = self.pipeline
             impl, host = pipeline.impl, pipeline.host_params
             ids, row = row_ids(input_ids, attention_mask)
-            prefill = cache_position is None or int(cache_position[0]) == 0
+            prefill = True if axelera_prefill is None else bool(axelera_prefill)
 
             if prefill:
                 # Vision geometry first: a picture the processor sized its own way blows
@@ -842,16 +587,39 @@ def _build_model_cls():  # noqa: C901
                 # The shared ingestion, with its timing sink: the input prep (embedding
                 # gather, causal mask, MRoPE tables, DeepStack scatter, tens of ms over a
                 # whole context) is HOST work, and billing the accelerator for it would
-                # mis-blame the device. chunk_len is None because chunked prefill is refused
-                # for Qwen3-VL (see _chunk_inputs), so this is always the one-call route.
+                # mis-blame the device. chunk_len is the artifact's: one whole-context call
+                # for an unchunked build, chunk after chunk for a chunked one, each chunk's
+                # prep and dispatch summed into the same two figures. The prompt goes in as
+                # lane 0 of a batch of one, and the layout is kept for the decode steps after
+                # it.
+                self._layout = BatchLayout.from_prompts([row], 1)
+                chunk_len = getattr(pipeline, "chunk_len", None)
+                # Scoring reads every position, and a chunked ingest overwrites `hidden` per
+                # chunk: the sink keeps each dispatch's real rows so they can be joined.
+                kept = [] if logits_to_keep != 1 else None
                 hidden, last_row, self._position = impl.ingest_prompt(
-                    pipeline.text_runtime, host, row, pipeline.context_len, None, timing=stats
+                    pipeline.text_runtime,
+                    host,
+                    self._layout,
+                    pipeline.context_len,
+                    chunk_len,
+                    timing=stats,
+                    keep_hidden=kept,
                 )
+                if chunk_len:
+                    # What the graphs actually ingested: whole chunks, then the remainder
+                    # as one padded chunk -- or, below the padded-chunk breakeven, replayed
+                    # a token at a time through decode, which `ingest_prompt` reports as
+                    # last_row -1.
+                    n_full = len(row) // chunk_len * chunk_len
+                    remainder = len(row) - n_full
+                    padded = remainder and last_row >= 0
+                    stats.context_len = n_full + (chunk_len if padded else remainder)
                 start = perf_counter()
                 logits = (
                     impl.compute_logits(hidden, host, position=last_row)
                     if logits_to_keep == 1
-                    else impl.compute_logits_seq(hidden[:, : len(row)], host)
+                    else impl.compute_logits_seq(np.concatenate(kept, axis=1)[:, : len(row)], host)
                 )
                 stats.prefill_host_s = perf_counter() - start
                 # logits_to_keep=1 is generation asking for the next token: this prefill
@@ -868,8 +636,8 @@ def _build_model_cls():  # noqa: C901
                     # Sub-millisecond, but host work all the same, so it is timed with the
                     # lm_head rather than folded into the dispatch.
                     start = perf_counter()
-                    step_inputs = impl.step_inputs(
-                        host, token, self._position, pipeline.context_len
+                    step_inputs = impl._batch_step_inputs(
+                        host, [token], self._position, self._layout, pipeline.context_len
                     )
                     prep_s = perf_counter() - start
                     start = perf_counter()
@@ -910,9 +678,10 @@ def _build_model_cls():  # noqa: C901
         def prepare_inputs_for_generation(
             self,
             input_ids,
+            next_sequence_length=None,
             past_key_values=None,
             attention_mask=None,
-            cache_position=None,
+            is_first_iteration=None,
             pixel_values=None,
             image_grid_thw=None,
             pixel_values_videos=None,
@@ -925,10 +694,11 @@ def _build_model_cls():  # noqa: C901
             MRoPE deltas; here the device holds the cache and the host built the MRoPE
             tables with the prompt, so this only has to say "prefill" or "one more token".
             """
-            prefill = cache_position is None or int(cache_position[0]) == 0
+            require_transformers_5_generation(kwargs)
+            prefill = bool(is_first_iteration)
             inputs = {
                 "input_ids": input_ids if prefill else input_ids[:, -1:],
-                "cache_position": cache_position,
+                "axelera_prefill": prefill,
                 "logits_to_keep": 1,  # generation only ever reads the last position
             }
             if prefill:  # the images ride on the prompt, and only on the prompt
@@ -957,6 +727,7 @@ def _build_model_cls():  # noqa: C901
                         f"{flag}={asked} needs several KV caches; the device has one, and "
                         "it cannot be reordered or duplicated"
                     )
+            drop_processor_only_keys(kwargs)
             # The run's own clock: the stage timers only cover the calls into `forward`, so
             # what transformers spends sampling between them lands in `other_s` rather than
             # nowhere. `previous` tells a run that reached `forward` from one that died

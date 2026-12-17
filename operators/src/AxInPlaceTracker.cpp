@@ -95,6 +95,7 @@ struct tracker_properties {
   std::string output_meta_key{};
   std::string streamid_meta_key{ "stream_id" };
   std::string embeddings_meta_key{};
+  bool report_embedding{ false };
   size_t history_length{ 1 };
   size_t max_lost{ 20 };
   std::string algorithm{ "oc-sort" };
@@ -116,6 +117,7 @@ allowed_properties()
     "output_meta_key",
     "streamid_meta_key",
     "embeddings_meta_key",
+    "report_embedding",
     "history_length", // Buffer size
     "history_grace_period", // How long to keep after object loss
     "algorithm",
@@ -141,6 +143,8 @@ init_and_set_static_properties(
       input, "streamid_meta_key", "tracker_properties", prop->streamid_meta_key);
   prop->embeddings_meta_key = Ax::get_property(input, "embeddings_meta_key",
       "tracker_properties", prop->embeddings_meta_key);
+  prop->report_embedding = Ax::get_property(
+      input, "report_embedding", "tracker_properties", prop->report_embedding);
   prop->history_length = Ax::get_property(
       input, "history_length", "tracker_properties", prop->history_length);
   prop->max_lost = Ax::get_property(
@@ -364,6 +368,17 @@ inplace(const AxDataInterface &data, const tracker_properties *prop,
     itr->second.collection->set_frame(itr->second.frame_id,
         TrackingElement{ BboxXyxy{ std::get<0>(xyxy), std::get<1>(xyxy),
             std::get<2>(xyxy), std::get<3>(xyxy) } });
+    if (prop->report_embedding && !tracker.embedding.empty()) {
+      // A reserved key (APPEARANCE_KEY in axelera/app/meta/tracker.py), read in Python as
+      // TrackedObject.appearance_embedding; it is per-track data, not a cascaded task.
+      itr->second.collection->set_frame_data_map(itr->second.frame_id, "_tracker_appearance",
+          std::make_unique<AxMetaEmbeddings>(
+              AxMetaEmbeddings::embeddings_vec{ tracker.embedding }, "EmbeddingsMeta"));
+    }
+    for (int replaced_id : tracker.merged_from) {
+      tracker_meta->merged_from.push_back(tracker.track_id);
+      tracker_meta->merged_from.push_back(replaced_id);
+    }
 
     tracker_meta->track_id_to_tracking_descriptor.try_emplace(tracker.track_id, itr->second);
   }

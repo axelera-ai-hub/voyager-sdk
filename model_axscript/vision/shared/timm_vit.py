@@ -51,6 +51,26 @@ _UNSUPPORTED = {
 }
 
 
+def _timm():
+    """Import timm (with `timm.data`), or fail naming the install command.
+
+    The SDK does not install timm, so on a bare install the error would otherwise be a bare
+    `No module named 'timm'` from deep inside a build, which reads as a broken card.
+    """
+    try:
+        import timm
+        import timm.data
+    except ModuleNotFoundError as missing:
+        if missing.name != "timm":
+            raise
+        raise ModuleNotFoundError(
+            "the timm ViT cards need timm, which the SDK does not install: "
+            'pip install "timm>=1.0.16,<2"',
+            name="timm",
+        ) from missing
+    return timm
+
+
 def _reject_unsupported(state_dict: dict) -> None:
     for key in state_dict:
         parts = set(key.split("."))
@@ -224,8 +244,7 @@ class TimmViTSource(Overridable):
         carries the config under `pretrained_cfg` unless it is one of timm's older single-dict
         files, which are the whole config.
         """
-        import timm
-
+        timm = _timm()
         local = self._local_dir()
         if local is None:
             return timm.get_pretrained_cfg(self._model_name()).to_dict()
@@ -233,8 +252,7 @@ class TimmViTSource(Overridable):
         return config.get("pretrained_cfg", config)
 
     def load_reference(self):
-        import timm
-
+        timm = _timm()
         from model_axscript.shared.checkpoint import hf_access
 
         with hf_access(self.repo_id):  # a gated repo gets the login hint
@@ -242,12 +260,11 @@ class TimmViTSource(Overridable):
 
     def make_processor(self, image_size: int | None = None):
         """The checkpoint's own eval transform, resolved from its config alone."""
-        from timm.data import create_transform, resolve_data_config
-
-        data_config = resolve_data_config(pretrained_cfg=self._pretrained_cfg)
+        data = _timm().data
+        data_config = data.resolve_data_config(pretrained_cfg=self._pretrained_cfg)
         if image_size is not None:
             data_config["input_size"] = (data_config["input_size"][0], image_size, image_size)
-        return TransformProcessor(create_transform(**data_config, is_training=False))
+        return TransformProcessor(data.create_transform(**data_config, is_training=False))
 
     def seq_len(self, ref, pixel_values) -> int:
         if int(ref.num_prefix_tokens) != 1:

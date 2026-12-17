@@ -515,7 +515,7 @@ cornet, horn, trumpet, trump
 cowboy boot
 cowboy hat, ten-gallon hat
 cradle
-crane
+crane, construction_crane
 crash helmet
 crate
 crib, cot

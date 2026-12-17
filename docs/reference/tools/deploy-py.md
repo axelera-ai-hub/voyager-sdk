@@ -3,6 +3,12 @@ title: "deploy.py"
 ---
 # deploy.py
 
+> [!WARNING]
+> **Deprecated:** the YAML pipeline flow (`deploy.py`, `inference.py`, YAML network files and
+> `InferenceStream`). Build new applications with the
+> [Pipeline Builder](../pipeline-builder/README.md), starting from a Model Zoo recipe.
+> [Moving from YAML pipelines](../pipeline-builder/README.md#moving-from-yaml-pipelines) gives the replacement for each step.
+
 Compiles and deploys a model (or full pipeline) from a YAML definition file. Used when deploying [custom weights](../../tutorials/custom-weights.md) or new model architectures.
 
 ```bash
@@ -37,9 +43,10 @@ See [Model Formats](../pipeline/model-formats.md) for what each file contains.
 |--------|-------------|
 | `--build-root <path>` | Write compiled output here instead of `build/` |
 | `--data-root <path>` | Look for datasets here instead of `data/` |
-| `--num-cal-images <N>` | Number of calibration images for quantization (default: 200; range: 100–400) |
+| `--num-cal-images <N>` | Number of calibration images for quantization (default: 200; range: 2–2000; rounded up to a multiple of the batch size) |
 | `--cal-seed <N>` | Seed an RNG that shuffles the calibration image order. Omit for the default sorted-deterministic order; set a seed to sweep different orders for accuracy ablation. See [Reproducibility](#reproducibility). |
-| `--aipu-cores <N>` | Target N AIPU cores (1–4). Only valid for single-model networks. |
+| `--aipu-cores <N>` | Target N AIPU cores (1–4 on Metis, 1–8 on Europa). Only valid for single-model networks. |
+| `--board <board>` | Board to compile for, which selects the AIPU generation: `110m`, `113m`, `130p`, `150p`, `232p`, `250p`, or `auto`, `none`, `pcie`, `m2`, `europa` (default: detect the installed device) |
 | `--pipe <type>` | Pipeline type: `gst` (default, AIPU), `torch` (CPU/ONNX), `torch-aipu` (Python + AIPU) |
 | `--mode <mode>` | Deployment mode (see below) |
 | `--model <model>` | Compile only the named model within the network; skip pipeline deployment |
@@ -108,9 +115,9 @@ preprocess:
 
 The compiler takes the ONNX model plus calibration data and produces:
 - **Quantized model** — weights converted from FP32 to INT8
-- **AIPU binary** (`.axmodel`) — optimized for Metis hardware
+- **AIPU binary** (`.axmodel`) — optimized for the AIPU generation of the detected board (Metis or Europa; override with `--board`)
 - **Preamble/postamble** — CPU-side transforms extracted by the compiler
-- **Manifest** — quantization parameters for runtime dequantisation
+- **Manifest** — quantization parameters for runtime dequantization
 
 ### 3. Pipeline deployment
 
@@ -120,16 +127,16 @@ The compiled model is wrapped into a GStreamer pipeline descriptor (`model.json`
 
 ## Reproducibility
 
-`deploy.py` is bit-identical-reproducible by default. Two back-to-back runs against the same network and the same calibration image directory produce the same `quantized_model.pt` (sha256-equal). The behaviour is controlled by two knobs:
+`deploy.py` is bit-identical-reproducible by default. Two back-to-back runs against the same network and the same calibration image directory produce the same `quantized_model.pt` (sha256-equal). The behavior is controlled by two knobs:
 
-| Knob | Behaviour |
+| Knob | Behavior |
 |------|-----------|
 | *(omit `--cal-seed`)* | **Default.** Calibration images are read in lexicographically sorted filename order with `shuffle=False`. Same inputs → same artifact every run. |
 | `--cal-seed <N>` | The image order is shuffled by a torch RNG seeded with `<N>`. Two runs with the same `<N>` produce the same artifact; different `<N>` produce different artifacts. Use this to sweep calibration orders during accuracy experiments. |
 
 ### Hash determinism (advanced)
 
-`deploy.py` does **not** by itself control Python's per-process hash randomisation (used in `dict` / `set` iteration). The cli ignores `PYTHONHASHSEED` assigned at runtime because the interpreter has already started by then. If you need hash-order determinism across runs (rare; the calibration path is already covered by sorted-glob + explicit shuffle), export the seed in the shell **before** invoking `deploy.py`:
+`deploy.py` does **not** by itself control Python's per-process hash randomization (used in `dict` / `set` iteration). The CLI ignores `PYTHONHASHSEED` assigned at runtime because the interpreter has already started by then. If you need hash-order determinism across runs (rare; the calibration path is already covered by sorted-glob + explicit shuffle), export the seed in the shell **before** invoking `deploy.py`:
 
 ```bash
 PYTHONHASHSEED=0 ./deploy.py <network>

@@ -29,6 +29,22 @@ from .quantized_matmul_activation import (
 )
 
 
+def _stage_weights_in_l2(weights, parallel: bool) -> list[bool]:
+    """Which weights to stage in L2: each must fit the stage budget and, when the cores run
+    concurrently, so must every staged weight together (they are all in L2 at once).
+
+    Sequentially one staged weight is live at a time, so each is checked alone.
+    """
+    budget = _b_l2_stage_max_bytes()
+    staged = []
+    for w in weights:
+        size = int(w.shape[-2]) * int(w.shape[-1]) * 64  # int8x64: 64 B per element
+        staged.append(size <= budget)
+        if staged[-1] and parallel:
+            budget -= size
+    return staged
+
+
 def parallel_matmul_group(
     matrix_a,
     weights,
@@ -39,6 +55,7 @@ def parallel_matmul_group(
     output_dtype="int8x64",
     reshape_shape=None,
     transpose_dims=None,
+    pin_outputs=False,
     **kwargs,
 ):
     """Run ``len(weights)`` independent ``quantized_matmul_activation`` ops -- shared ``matrix_a``,
@@ -62,7 +79,14 @@ def parallel_matmul_group(
     produced the data). The transposed result is written into a shared, pre-allocated buffer so the
     (head-sharded) consumer on any core can read it. Returned buffers are the transposed ones.
     Either may be given per projection (a list/tuple of one shape per weight) when the group's
-    outputs reshape differently -- again, the GQA case.
+    outputs reshape differently (again, the GQA case). A None entry in both per-projection
+    lists leaves that projection's matmul output as it is (e.g. a gate grouped with q/k/v).
+
+    ``pin_outputs`` writes one PWORD of each returned output at root scope before the regions,
+    so the outputs stay live across them; needed when the first root-scope access of an output
+    comes only after later core regions read it (row bands), else its memory is shared with
+    buffers live inside the group's regions, such as the staged weights. Only returned buffers
+    are pinned: a transposing group's matmul outputs stay inside their core's region.
 
     Falls back to a plain sequential emission (single core) when ``cores`` has <= 1 entry, so callers
     can gate purely on the core count. All ``kwargs`` (e.g. ``luts``) pass through to each matmul.
@@ -75,11 +99,15 @@ def parallel_matmul_group(
     do_transpose = reshape_shape is not None and transpose_dims is not None
 
     def _per_projection(value, what):
-        """Broadcast one shared value over the group, or take one entry per projection."""
-        if value is None or not isinstance(value[0], (list, tuple)):
+        """Broadcast one shared value over the group, or take one entry per projection.
+
+        A shared value is a flat tuple of ints; a list holding any list, tuple or None is one
+        entry per projection, whatever its first entry is.
+        """
+        if value is None or not any(v is None or isinstance(v, (list, tuple)) for v in value):
             return [value] * n
         assert len(value) == n, f"{what}: {len(value)} entries for {n} projections"
-        return [tuple(v) for v in value]
+        return [None if v is None else tuple(v) for v in value]
 
     def _per_scalar(value, what):
         """Same, for values that are themselves scalars (a dtype string, a bool).
@@ -119,13 +147,7 @@ def parallel_matmul_group(
         for i in range(n)
     ]
 
-    # Each core loads a DISTINCT weight (no replication), so the L2-stage budget is a per-weight
-    # check (not the aggregate). Stage iff one weight fits.
-    stage_l2 = [
-        # int8x64: 64 B/elem
-        int(w.shape[-2]) * int(w.shape[-1]) * 64 <= _b_l2_stage_max_bytes()
-        for w in weights
-    ]
+    stage_l2 = _stage_weights_in_l2(weights, parallel)
 
     # Allocate every output up front in the shared (outer) scope -- NOT inside an AICore region --
     # so cross-core consumers can read them. `outs` hold the matmul results; `finals` (if transposing)
@@ -134,15 +156,31 @@ def parallel_matmul_group(
         A.alloc_buffer(tuple(int(s) for s in info.shape), dtype=out_dtypes[i], scope=info.scope)
         for i, info in enumerate(infos)
     ]
+    epilogue = [do_transpose and transposes[i] is not None for i in range(n)]
     if do_transpose:
         finals = [
-            A.alloc_buffer(
-                tuple(int(reshapes[i][d]) for d in transposes[i]),
-                dtype=out_dtypes[i],
-                scope=infos[i].scope,
+            (
+                A.alloc_buffer(
+                    tuple(int(reshapes[i][d]) for d in transposes[i]),
+                    dtype=out_dtypes[i],
+                    scope=infos[i].scope,
+                )
+                if epilogue[i]
+                else outs[i]
             )
             for i in range(n)
         ]
+
+    if parallel and pin_outputs:
+        from tvm import tir
+
+        # The memory analyzer does not see writes inside core regions: one root-scope PWORD
+        # write starts each returned output's live range before the regions write it. With a
+        # transpose the matmul outputs live and die inside their core's region; a root access
+        # would make the planner share their L2 while the region still uses them.
+        for buf in finals if do_transpose else outs:
+            first = [0] * (len(buf.shape) - 1) + [tir.Ramp(0, 1, 1)]
+            axol.atomic.full((1,), 0, output=tir.BufferSlice(tir.BufferLoad(buf, first)))
 
     def _emit(i, core):
         quantized_matmul_activation(
@@ -155,7 +193,7 @@ def parallel_matmul_group(
             stage_weight_l2=stage_l2[i],
             **kwargs,
         )
-        if do_transpose:
+        if epilogue[i]:
             x = axol.atomic.reshape(outs[i], shape=reshapes[i])
             axol.core.transpose(x, dims=transposes[i], output=finals[i], core=core)
 

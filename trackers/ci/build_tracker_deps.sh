@@ -35,6 +35,34 @@ OPENCV_VERSION="4.10.0"
 EIGEN_VERSION="3.4.0"
 NPROC="$(nproc)"
 
+# Downloads a .tar.gz to a file, checks it, and unpacks it into /tmp,
+# retrying the whole download. Piping curl into tar let a truncated
+# transfer fail the build as "gzip: unexpected end of file", and the
+# manylinux_2_28 curl (7.61) has no --retry-all-errors to retry that itself.
+# --connect-timeout bounds only the connect, so a transfer that stalls
+# mid-body is abandoned (exit 28) once it runs below 1 KB/s for 30 s, and
+# --max-time ends one that trickles along just above that.
+fetch_tarball() {  # fetch_tarball <url>
+    local url="$1" archive attempt
+    archive="$(mktemp /tmp/fetch.XXXXXX)"
+    for attempt in 1 2 3 4 5; do
+        if curl -fsSL --connect-timeout 30 --speed-limit 1024 --speed-time 30 \
+            --max-time 120 -o "$archive" "$url" \
+            && gzip -t "$archive"; then
+            tar xzf "$archive" -C /tmp
+            rm -f "$archive"
+            return 0
+        fi
+        echo "  Download of $url failed (attempt $attempt of 5)" >&2
+        if [[ $attempt -lt 5 ]]; then
+            sleep $((attempt * 10))
+        fi
+    done
+    rm -f "$archive"
+    echo "Error: could not download $url" >&2
+    return 1
+}
+
 echo "=== Building tracker dependencies and libraries ==="
 echo "  Trackers dir: $TRACKERS_DIR"
 echo "  CPUs: $NPROC"
@@ -64,7 +92,7 @@ if pkg-config --exists eigen3 2>/dev/null; then
     echo "  Eigen3 already available ($(pkg-config --modversion eigen3))"
 else
     echo "  Building Eigen3 ${EIGEN_VERSION} from source"
-    curl -sL "https://gitlab.com/libeigen/eigen/-/archive/${EIGEN_VERSION}/eigen-${EIGEN_VERSION}.tar.gz" | tar xz -C /tmp
+    fetch_tarball "https://gitlab.com/libeigen/eigen/-/archive/${EIGEN_VERSION}/eigen-${EIGEN_VERSION}.tar.gz"
     cmake -S "/tmp/eigen-${EIGEN_VERSION}" -B /tmp/eigen-build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DBUILD_TESTING=OFF \
@@ -81,7 +109,7 @@ echo "--- Building OpenCV ${OPENCV_VERSION} (minimal) ---"
 if pkg-config --exists opencv4 2>/dev/null; then
     echo "  OpenCV 4 already available ($(pkg-config --modversion opencv4))"
 else
-    curl -sL "https://github.com/opencv/opencv/archive/${OPENCV_VERSION}.tar.gz" | tar xz -C /tmp
+    fetch_tarball "https://github.com/opencv/opencv/archive/${OPENCV_VERSION}.tar.gz"
     cmake -S "/tmp/opencv-${OPENCV_VERSION}" -B /tmp/opencv-build -G Ninja \
         -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
         -DCMAKE_BUILD_TYPE=Release \

@@ -25,11 +25,17 @@ from dataclasses import dataclass, field
 import logging
 import os
 from pathlib import Path
-from time import perf_counter
 
 import numpy as np
 import torch
 
+from ....shared import build_timing
+from ....shared.calibration_data import (
+    DEFAULT_VLM_CALIBRATION_SAMPLES,
+    CalibrationSet,
+    source_of,
+    vlm_calibration_turns,
+)
 from ...shared.video import is_video, VIDEO_SUFFIXES  # noqa: F401 -- re-exported
 from .helpers import DEVICE_NAMES, supported_generation
 from .qwen3vl import Qwen3VLConfig, mrope_cos_sin, mrope_position_ids
@@ -73,14 +79,20 @@ def fetch_source(source) -> Path:
     leaves nothing half-written behind.
     """
     import hashlib
+    import re
     import shutil
     import urllib.parse
     import urllib.request
 
     text = str(source)
+    # A Windows drive path, `C:\...` or `C:/...`, would parse as a one-letter URL scheme. It is
+    # what the page hands over for every upload on Windows.
+    if re.match(r"[A-Za-z]:[\\/]", text):
+        return Path(text)
     parsed = urllib.parse.urlparse(text)
     if parsed.scheme in ("", "file") and not parsed.netloc:
-        return Path(urllib.parse.unquote(parsed.path) if parsed.scheme else text)
+        # url2pathname turns `file:///C:/x` into `C:\x` on Windows; elsewhere it only unquotes.
+        return Path(urllib.request.url2pathname(parsed.path) if parsed.scheme else text)
     if parsed.scheme not in ("http", "https", "file"):
         raise ValueError(f"unsupported source scheme {parsed.scheme!r}: {text}")
 
@@ -416,51 +428,13 @@ def join_vision(config: Qwen3VLConfig, inputs: VisionInputs, encoded: dict) -> t
     return merged, deepstack
 
 
-#: The default calibration set: DocVQA (document photographs + real questions about
-#: them). Read one parquet shard at a time, and only as many as the sample count needs.
-DOCVQA = ("lmms-lab-encoder/DocVQA", "DocVQA", "validation")
-
-
-def docvqa_calibration(num_samples: int = 48, *, source=DOCVQA) -> tuple[list, list[str]]:
-    """(images, questions) from DocVQA -- what calibration uses when given nothing else.
-
-    Real (image, question) pairs, because the activation scales should be set from what
-    the deployed model actually sees. Pass your own to `multimodal_calibration` instead.
-
-    The shards are read directly rather than through ``load_dataset(repo, config)``: that
-    route resolves the corpus through the hub's dataset server, which hangs on this one
-    (`lmms-lab/DocVQA` was renamed and now redirects). A shard is ~900 rows, so any sane
-    calibration set comes out of the first.
-    """
-    from datasets import load_dataset
-    from huggingface_hub import HfFileSystem
-
-    path, name, split = source
-    shards = sorted(HfFileSystem().glob(f"datasets/{path}/{name}/{split}-*.parquet"))
-    if not shards:
-        raise ValueError(f"no {split} shards in {path} ({name})")
-    images, questions = [], []
-    for shard in shards:
-        for row in load_dataset("parquet", data_files=f"hf://{shard}", split="train"):
-            images.append(row["image"])
-            # `question` on DocVQA; `query` on the smaller community mirrors of it.
-            question = row.get("question") or row["query"]
-            questions.append(question["en"] if isinstance(question, dict) else question)
-            if len(images) == num_samples:
-                return images, questions
-    logger.warning(
-        "%s (%s/%s) has only %d samples, %d were asked for",
-        path,
-        name,
-        split,
-        len(images),
-        num_samples,
-    )
-    return images, questions
-
-
 def multimodal_calibration(
-    processor, config: Qwen3VLConfig, images=None, prompts=None, *, num_samples: int = 48
+    processor,
+    config: Qwen3VLConfig,
+    images=None,
+    prompts=None,
+    *,
+    num_samples: int = DEFAULT_VLM_CALIBRATION_SAMPLES,
 ) -> list[dict]:
     """Calibration samples for the joint PTQ pass: real (image, question) pairs.
 
@@ -469,11 +443,18 @@ def multimodal_calibration(
     LayerNorm/GELU ranges are nothing like a random tensor's.
 
     `images` may be PIL images, paths, or URLs (fetched through the image cache); omit
-    them and `num_samples` DocVQA pairs are used.
+    them and `num_samples` pairs from `shared.calibration_data.vlm_calibration_turns`
+    are used, drawn from every calibration domain.
     """
     if images is None:
-        images, docvqa_prompts = docvqa_calibration(num_samples)
-        prompts = prompts if prompts is not None else docvqa_prompts
+        turns = vlm_calibration_turns(num_samples)
+        samples = multimodal_calibration(
+            processor,
+            config,
+            [turn.image for turn in turns],
+            prompts if prompts is not None else [turn.question for turn in turns],
+        )
+        return CalibrationSet(samples, turns.source)
     samples = []
     for image, prompt in zip(images, prompts):
         image = load_image(image)
@@ -503,23 +484,33 @@ def build_artifacts(
     out_dir,
     *,
     calibration=None,
-    num_samples: int = 48,
+    calibration_source: str | None = None,
+    num_samples: int = DEFAULT_VLM_CALIBRATION_SAMPLES,
     image_size: int | tuple[int, int] = 256,
     fit_mode: str = "stretch",
     context_len: int = 2048,
     target: str = "device",
     num_cores: int = 1,
     generation: str = "OMEGA",
-    smooth_alpha: float = 0.8,
-    qk_alpha: float = 0.5,
+    smooth_alpha: float | None = None,
+    qk_alpha: float | None = None,
     device: str = "cpu",
+    chunk_len: int | None = None,
+    target_control_ir: bool = False,
+    prefill_batch_size: int = 1,
+    decode_batch_size: int = 1,
 ) -> dict:
     """Quantize once, then compile both towers into ``out_dir``.
 
     Returns {"vision": dir, "text": dir, "bundle": dir}.
 
+    ``prefill_batch_size`` / ``decode_batch_size`` are the decoder's batch (the vision tower
+    has none), as ``GenerationConfig`` spells them; both 1 is the batch-1 artifact.
+
     ``calibration`` is a sample list from `multimodal_calibration`; omitted, it is
-    ``num_samples`` DocVQA pairs at this repo's geometry.
+    ``num_samples`` pairs (every calibration domain) at this repo's geometry.
+    ``calibration_source`` names a caller's own set for metadata.json; the default set
+    names itself (the corpora it was read from), and a caller's set with no name records none.
 
     ``image_size`` is the geometry the vision tower is pinned to: a square side, or an
     (height, width) pair (288x512 -> an 18x32 grid). One artifact serves exactly ONE
@@ -533,15 +524,48 @@ def build_artifacts(
     must agree. ``device`` is the **torch** device the reference calibrates on ("cpu",
     "cuda:1", ...), distinct from that target -- calibration is the bulk of a build, so a
     GPU is worth having. The model comes back to the host before export, which reads numpy.
+
+    ``chunk_len`` compiles the decoder's prefill graph for that many query positions instead
+    of the whole context, and the host ingests a prompt in ``chunk_len``-token chunks (the
+    last one right-padded): a short prompt then pays for one chunk rather than for every
+    compiled position. It must be a multiple of 64 that divides ``context_len``, and needs
+    the multicore decoder (``num_cores > 1``); None compiles the one whole-context prefill.
+    The default is None: the model card (``vlm/qwen3_vl_*``) owns the shipped width, so a
+    card that says "whole context" is never overridden here. The width is checked before
+    calibration, which is most of a build.
     """
     import torch as _torch
 
     from ...generate import GenerationConfig, build_quantized_model
     from ...implementation import get_implementation
-    from .qwen3vl import Qwen3VLForConditionalGeneration, quantize_model
+    from ...vlm_quant import calibrate_and_quantize, resolve
+    from .qwen3vl import QUANT_RECIPE, Qwen3VLForConditionalGeneration
     from .vision_impl import build_vision_graph
 
+    # The multicore decoder kernel shards SDPA heads + the MLP matmuls; below two cores
+    # its extra machinery buys nothing, so the single-core kernel stays the default.
+    implementation = "qwen3vl-metis-multicore" if num_cores > 1 else "qwen3vl-metis-opt"
+    chunk_len = int(chunk_len) if chunk_len else None
+    # Here and not only at codegen: by then calibration has run.
+    get_implementation(implementation).check_chunk_len(chunk_len, context_len)
+
     out_dir = Path(out_dir)
+    # Before the checkpoint load: the config refuses a batch pair the decoder cannot compile,
+    # and the calibration after this is most of a build.
+    text_config = GenerationConfig(
+        implementation=implementation,
+        repo_id=repo_id,
+        artifact_dir=out_dir / "text",
+        context_len=context_len,
+        num_cores=num_cores,
+        generation=supported_generation(generation),
+        target=target,
+        device="cpu",  # the reference is back on the host by the time it compiles
+        chunk_len=chunk_len,
+        target_control_ir=target_control_ir,
+        prefill_batch_size=prefill_batch_size,
+        decode_batch_size=decode_batch_size,
+    )
     calib_device = _torch.device(device)
     if calib_device.type == "cuda" and not _torch.cuda.is_available():
         raise RuntimeError(f"calibration device {device!r} requested but torch sees no CUDA")
@@ -560,65 +584,48 @@ def build_artifacts(
         calibration = multimodal_calibration(
             AutoProcessor.from_pretrained(repo_id), model.config, num_samples=num_samples
         )
+    calibration_source = source_of(calibration, calibration_source)
     require_vision_samples(calibration, "patches", "qwen3vl.pipeline.multimodal_calibration")
     # The samples must live where the model does; the (t, h, w) grids stay python.
     calibration = [to_device(sample, calib_device) for sample in calibration]
     logger.info(
         "calibrating %s on %d multimodal samples (%s)", repo_id, len(calibration), calib_device
     )
-    # Timed and announced: on a CPU host this is most of the build, and in silence there is
-    # no telling a slow calibration from a hung one.
-    started = perf_counter()
-    quantize_model(model, calibration, smooth_alpha=smooth_alpha, qk_alpha=qk_alpha)
-    logger.info("quantized in %.0fs; fitting LUT ranges", perf_counter() - started)
-    from ...quant import record_lut_ranges
-
-    lut_started = perf_counter()
-    record_lut_ranges(model, calibration)
-    logger.info(
-        "calibration done in %.0fs (quantize %.0fs + LUT ranges %.0fs); compiling",
-        perf_counter() - started,
-        lut_started - started,
-        perf_counter() - lut_started,
+    # The family's quantization is declared in `qwen3vl.QUANT_RECIPE`; the step is shared.
+    calibrate_and_quantize(
+        model,
+        calibration,
+        resolve(QUANT_RECIPE, smooth_alpha=smooth_alpha, qk_alpha=qk_alpha),
     )
-    # Export and the vision binder go through numpy, so come home before either.
     model.to("cpu")
 
     bundle = build_quantized_model("qwen3vl", model)
     bundle.save(out_dir / "quantized_model")
-    # The multicore decoder kernel shards SDPA heads + the MLP matmuls; below two cores
-    # its extra machinery buys nothing, so the single-core kernel stays the default.
-    implementation = "qwen3vl-metis-multicore" if num_cores > 1 else "qwen3vl-metis-opt"
-    text_config = GenerationConfig(
-        implementation=implementation,
-        repo_id=repo_id,
-        artifact_dir=out_dir / "text",
-        context_len=context_len,
-        num_cores=num_cores,
-        generation=supported_generation(generation),
-        target=target,
-        device="cpu",  # the reference is back on the host by now
-    )
-    text_dir = get_implementation(implementation).compile(bundle, text_config)
+    with build_timing.compiling():
+        text_dir = get_implementation(implementation).compile(bundle, text_config)
 
-    from axelera.compiler.alto.compiler.config import Target
+        from axelera.compiler.alto.compiler.config import Target
 
-    vision_dir, _ = build_vision_graph(
-        model.visual,
-        out_dir / "vision",
-        target=Target.DEVICE if target == "device" else Target.AICORE_SIM,
-        cores=num_cores,
-        generation=generation,
-    )
+        vision_dir, _ = build_vision_graph(
+            model.visual,
+            out_dir / "vision",
+            target=Target.DEVICE if target == "device" else Target.AICORE_SIM,
+            cores=num_cores,
+            generation=generation,
+            target_control_ir=target_control_ir,
+        )
     # Last, so a half-built directory is not mistaken for a loadable one. The geometry
     # comes off the config, which has already normalized and validated whatever spelling
     # of `image_size` the caller used.
     save_hf_metadata(out_dir, repo_id, model.config.vision.image_shape)
-    return {
+    built = {
         "vision": Path(vision_dir),
         "text": Path(text_dir),
         "bundle": out_dir / "quantized_model",
     }
+    if calibration_source is not None:
+        built["calibration_source"] = calibration_source
+    return built
 
 
 # --------------------------------------------------------------------------------------
@@ -943,10 +950,23 @@ class Qwen3VLPipeline:
         """
         return int(self.text_runtime.cores)
 
+    @property
+    def chunk_len(self) -> int | None:
+        """The prefill query width the artifact was compiled at, or None for whole-prompt.
+
+        Read off the artifact, never a config: the prefill graph's width is compiled in, and
+        a decode loop told a different one would hand the graph the wrong number of rows.
+        """
+        return int(self.pipeline.get("chunk_len") or 0) or None
+
     def default_config(self, **overrides):
         from ...generate import GenerationConfig
 
-        return GenerationConfig(context_len=self.context_len, **overrides)
+        # chunk_len travels with the config: it is what tells the shared decode loop to
+        # ingest the prompt in chunks.
+        return GenerationConfig(
+            **{"context_len": self.context_len, "chunk_len": self.chunk_len, **overrides}
+        )
 
     # --- the two towers, drivable separately ---------------------------------------
 
@@ -1015,23 +1035,44 @@ class Qwen3VLPipeline:
         return build_prompt(self.config, inputs, image_embeds, deepstack)
 
     def _drive(self, generate, prompt: Qwen3VLPrompt, config):
-        """Run one of the implementation's generators with the prompt context set."""
+        """Run one of the implementation's generators with the prompt context set.
+
+        The implementation's drivers are batched: they take a list of prompts and yield one
+        entry per lane per step. This drives ONE request (`set_prompt`, the batch-1 path; a
+        batch of requests, one prompt context per row, goes through `vlm_batch.drive_rows`
+        and `set_row_prompts`), so it goes in as a batch of one and lane 0 is unwrapped back
+        out, keeping `stream` / `stream_token_ids` the
+        one-sequence generators their callers expect. A finished lane reports None, which is
+        where the scalar generators these replaced simply stopped.
+        """
+        from dataclasses import replace
+
+        # The chunk width is the artifact's whatever the caller's config says: a caller that
+        # built its own GenerationConfig (the CLI, the benchmark) does not know it, and the
+        # decode loop would otherwise feed a chunk-wide graph the whole context. chunk_lens
+        # is cleared with it, or GenerationConfig would re-derive the width from it.
+        config = config or self.default_config()
+        if getattr(config, "chunk_len", None) != self.chunk_len:
+            config = replace(config, chunk_len=self.chunk_len, chunk_lens=None)
         self.impl.set_prompt(prompt)
         try:
-            yield from generate(
+            for step in generate(
                 self.text_runtime,
                 self.tokenizer,
-                [int(t) for t in prompt.input_ids],
-                config or self.default_config(),
+                [[int(t) for t in prompt.input_ids]],
+                config,
                 host_params=self.host_params,
-            )
+            ):
+                if step[0] is None:
+                    break
+                yield step[0]
         finally:
             self.impl.set_prompt(None)
 
     def stream(self, prompt: Qwen3VLPrompt, config=None):
         """Drive the decoder over a prepared prompt, yielding cumulative text."""
-        yield from self._drive(self.impl.generate, prompt, config)
+        yield from self._drive(self.impl.generate_batch, prompt, config)
 
     def stream_token_ids(self, prompt: Qwen3VLPrompt, config=None):
         """The token-id form of `stream` (what the benchmark times)."""
-        yield from self._drive(self.impl.generate_token_ids, prompt, config)
+        yield from self._drive(self.impl.generate_batch_token_ids, prompt, config)

@@ -83,7 +83,7 @@ Ax::FFMpegVideoDecoder::init(AxVideoFormat format)
   }
 
   codec_ctx->get_buffer2 = get_buffer2_callback;
-#if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(60, 31, 102)
+#if LIBAVCODEC_VERSION_MAJOR < 60
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
   codec_ctx->thread_safe_callbacks = 1;
@@ -348,25 +348,25 @@ Ax::FFMpegVideoDecoder::reader_func(std::stop_token stoken)
             dst_data[1] = video_buffer.u_plane();
             dst_data[2] = video_buffer.v_plane();
 
-            dst_linesize[0] = frame->width;
-            dst_linesize[1] = frame->width / 2;
-            dst_linesize[2] = frame->width / 2;
+            dst_linesize[0] = video_buffer.y_stride();
+            dst_linesize[1] = video_buffer.u_stride();
+            dst_linesize[2] = video_buffer.v_stride();
           } else if (requested_format == AxVideoFormat::NV12
                      || requested_format == AxVideoFormat::NV16) {
             dst_data[0] = video_buffer.y_plane();
             dst_data[1] = video_buffer.u_plane();
 
-            dst_linesize[0] = frame->width;
-            dst_linesize[1] = frame->width;
+            dst_linesize[0] = video_buffer.y_stride();
+            dst_linesize[1] = video_buffer.u_stride();
           } else if (requested_format == AxVideoFormat::Y42B) {
             dst_data[0] = video_buffer.y_plane();
             dst_data[1] = video_buffer.u_plane();
             dst_data[2] = video_buffer.v_plane();
 
             // 4:2:2 planar: chroma planes are half width, full height
-            dst_linesize[0] = frame->width;
-            dst_linesize[1] = frame->width / 2;
-            dst_linesize[2] = frame->width / 2;
+            dst_linesize[0] = video_buffer.y_stride();
+            dst_linesize[1] = video_buffer.u_stride();
+            dst_linesize[2] = video_buffer.v_stride();
           } else if (requested_format == AxVideoFormat::Y444) {
             dst_data[0] = video_buffer.y_plane();
             dst_data[1] = video_buffer.u_plane();
@@ -382,6 +382,18 @@ Ax::FFMpegVideoDecoder::reader_func(std::stop_token stoken)
           }
           sws_scale(sws_ctx, frame->data, frame->linesize, 0, frame->height,
               dst_data, dst_linesize);
+          //  An odd 4:2:0 or 4:2:2 luma row is padded to even; the padding
+          //  column repeats the edge pixel, as from_video_interface's does.
+          const bool padded = requested_format == AxVideoFormat::I420
+                              || requested_format == AxVideoFormat::NV12
+                              || requested_format == AxVideoFormat::Y42B
+                              || requested_format == AxVideoFormat::NV16;
+          if (padded && (frame->width & 1)) {
+            for (int y = 0; y < frame->height; y++) {
+              uint8_t *row = video_buffer.y_plane() + y * video_buffer.y_stride();
+              row[frame->width] = row[frame->width - 1];
+            }
+          }
         }
 
         video_buffer.set_color_range(color_range);

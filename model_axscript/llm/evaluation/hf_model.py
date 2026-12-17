@@ -60,8 +60,10 @@ def make_hflm(artifact_dir, repo_id: str | None = None, *, batch_size: int = 1, 
     HF config (max_position_embeddings, e.g. 40960 for Qwen3) and would build rolling/truncation
     windows far larger than the compiled graph -- forward() would then silently left-truncate them
     to context_len, corrupting loglikelihood_rolling (wikitext) perplexity.
+
+    evalsuite's HFLM, the one `axzoo eval` scores through, so a prompt cut to fit keeps its BOS.
     """
-    from lm_eval.models.huggingface import HFLM
+    from axelera.evalsuite.benchmarks.lm_eval_local import HFLM
 
     model = AxeleraForCausalLM.from_artifact(artifact_dir, repo_id, **kwargs)
     return HFLM(
@@ -81,7 +83,7 @@ def _build_reference_cls():
         """The fp32 reference in HF shape, for an architecture transformers cannot load.
 
         `AxeleraForCausalLM` presents the COMPILED artifact; this presents the torch
-        reference the build calibrates against, so `axzoo eval --pipe torch` can score a
+        reference the build calibrates against, so `axzoo eval --engine host` can score a
         model whose `model_type` the pinned transformers does not know. It wraps the tree's
         own `nn.Module` rather than reimplementing it: same weights, same numerics as the
         build's reference, which is what makes the fp column comparable with the device one.

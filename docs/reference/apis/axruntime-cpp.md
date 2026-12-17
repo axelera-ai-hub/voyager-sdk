@@ -8,7 +8,7 @@ The low-level C API for direct AIPU access, callable from C or C++. This is the
 same object model exposed by the [axelera.runtime Python API](axruntime-py.md) —
 context, connection, model, model instance — with manual lifetime management.
 
-Use this API when you are integrating Metis into an existing C or C++
+Use this API when you are integrating an Axelera AI device into an existing C or C++
 application and need fine-grained control over device selection, buffer
 management, and multi-instance execution. If you want a ready-made C++
 inference pipeline with preprocessing, decoding and multi-stream support, start
@@ -35,11 +35,11 @@ pulls in `axruntime.hpp`.
 The API carries a version number that a client can check at runtime against the
 version it compiled against. This page describes the API version defined by
 `AXR_API_VERSION` in the header you have installed; at the time of writing that
-is **3.3**.
+is **3.6**.
 
 ```c
 #define AXR_API_VERSION_MAJOR 0x0003u
-#define AXR_API_VERSION_MINOR 0x0003u
+#define AXR_API_VERSION_MINOR 0x0006u
 #define AXR_API_VERSION ((AXR_API_VERSION_MAJOR << 16) | AXR_API_VERSION_MINOR)
 ```
 
@@ -70,6 +70,7 @@ if (axr_api_version() != AXR_API_VERSION) {
 | enum | [**axrLogLevel**](#enum-axrloglevel) <br>_Host log levels._ |
 | enum | [**axrBoardType**](#enum-axrboardtype) <br>_The board a device is hosted on._ |
 | enum | [**axrHWGeneration**](#enum-axrhwgeneration) <br>_The hardware generation of a board._ |
+| typedef | [**axrBoardCapabilities**](#typedef-axrboardcapabilities) <br>_What the board around the chip provides, as a bitmask._ |
 | enum | [**AXR\_TENSOR\_DATA\_TYPE**](#enum-axr_tensor_data_type) <br>_Element format of a tensor._ |
 | typedef | [**axrObject**](#opaque-object-types) <br>_The base type of all library objects._ |
 | typedef | [**axrContext**](#opaque-object-types) <br>_The root object for the library._ |
@@ -80,6 +81,7 @@ if (axr_api_version() != AXR_API_VERSION) {
 | typedef | [**axr\_file\_handle\_t**](#typedef-axr_file_handle_t) <br>_Platform-specific handle for a dmabuf._ |
 | function pointer type | [**axr\_logger\_fn**](#typedef-axr_logger_fn) <br>_Host log callback._ |
 | function pointer type | [**axr\_device\_logger\_fn**](#typedef-axr_device_logger_fn) <br>_Device log streaming callback._ |
+| function pointer type | [**axr\_run\_complete\_fn**](#typedef-axr_run_complete_fn) <br>_Completion callback for an async frame._ |
 | constant | [**AXR\_MAX\_TENSOR\_DIMS**](#constant-axr_max_tensor_dims) <br>_Maximum rank of a tensor._ |
 | macro | [**AXR\_OBJECT**](#macro-axr_object) <br>_Cast any object to_ `axrObject`_._ |
 
@@ -112,6 +114,7 @@ if (axr_api_version() != AXR_API_VERSION) {
 | ---: | :--- |
 | size\_t | [**axr\_list\_devices**](#function-axr_list_devices) (axrContext \*context, [**axrDeviceInfo**](#struct-axrdeviceinfo) \*\*devices) <br>_Enumerate devices available to the context._ |
 | size\_t | [**axr\_device\_l2\_size**](#function-axr_device_l2_size) (axrContext \*context, const [**axrDeviceInfo**](#struct-axrdeviceinfo) \*device) <br>_Get the size of the runtime-reserved L2 region._ |
+| axrBoardCapabilities | [**axr\_device\_board\_capabilities**](#function-axr_device_board_capabilities) (axrContext \*context, const [**axrDeviceInfo**](#struct-axrdeviceinfo) \*device) <br>_Get what the board around the chip provides._ |
 | axrResult | [**axr\_configure\_device**](#function-axr_configure_device) (axrContext \*context, const [**axrDeviceInfo**](#struct-axrdeviceinfo) \*device, const axrProperties \*properties) <br>_Configure a device._ |
 | axrResult | [**axr\_device\_ready**](#function-axr_device_ready) (axrContext \*context, const [**axrDeviceInfo**](#struct-axrdeviceinfo) \*device) <br>_Check if a device is ready after configuration._ |
 | axrProperties \* | [**axr\_read\_device\_configuration**](#function-axr_read_device_configuration) (axrContext \*context, const [**axrDeviceInfo**](#struct-axrdeviceinfo) \*device) <br>_Read the live configuration of a device._ |
@@ -155,6 +158,7 @@ if (axr_api_version() != AXR_API_VERSION) {
 | axrProperties \* | [**axr\_get\_model\_properties**](#function-axr_get_model_properties) (axrModel \*model) <br>_Get further information about the model emitted by the compiler._ |
 | axrModelInstance \* | [**axr\_load\_model\_instance**](#function-axr_load_model_instance) (axrConnection \*connection, axrModel \*model, axrProperties \*properties) <br>_Load a model onto a connected device._ |
 | axrResult | [**axr\_run\_model\_instance**](#function-axr_run_model_instance) (axrModelInstance \*instance, [**axrArgument**](#struct-axrargument) \*inputs, size\_t num\_inputs, [**axrArgument**](#struct-axrargument) \*output, size\_t num\_outputs) <br>_Run one frame through the model instance._ |
+| axrResult | [**axr\_run\_async\_model\_instance**](#function-axr_run_async_model_instance) (axrModelInstance \*instance, [**axrArgument**](#struct-axrargument) \*inputs, size\_t num\_inputs, [**axrArgument**](#struct-axrargument) \*output, size\_t num\_outputs, axr\_run\_complete\_fn callback, void \*arg) <br>_Submit one frame to the model instance without waiting for it._ |
 
 #### Error reporting
 
@@ -202,9 +206,9 @@ by the context.
 
 Variables:
 
-- `char name[256]` <br>_The name of the device, for example "metis-0:3:0"._
+- `char name[256]` <br>_The name of the device, for example "metis-0-3-0" or "europa-0-2-0"._
 
-- `size_t subdevice_count` <br>_The number of subdevices on the device; for Metis this is 4._
+- `size_t subdevice_count` <br>_The number of subdevices (AI cores) on the device: 4 on Metis, 8 on Europa._
 
 - `size_t max_memory` <br>_The maximum memory available on the device._<br>**Note:** in the current implementation this field is not populated and will always be 0.
 
@@ -222,11 +226,51 @@ Variables:
 
 - `char board_controller_firmware_version[256]` <br>_The board controller firmware version on the device._
 
-- `char board_controller_board_type[256]` <br>_The board controller board type._
+- `char board_controller_board_type[256]` <br>_The board controller board type. `N/A` when no board controller is linked to the chip, see [axr_device_board_capabilities](#function-axr_device_board_capabilities)._
 
 **Note:** the size and layout of this structure are part of the ABI. Values
 that would otherwise be added here are exposed as functions instead — see
-[axr_device_l2_size](#function-axr_device_l2_size).
+[axr_device_l2_size](#function-axr_device_l2_size) and
+[axr_device_board_capabilities](#function-axr_device_board_capabilities).
+
+#### typedef `axrBoardCapabilities`
+
+_What the board around the chip provides, as a bitmask returned by
+[axr_device_board_capabilities](#function-axr_device_board_capabilities)._
+
+```c
+typedef uint64_t axrBoardCapabilities;
+
+#define AXR_BOARD_CAP_BOARD_CONTROLLER_LINK    (UINT64_C(1) << 0)
+#define AXR_BOARD_CAP_AXELERA_BOARD_CONTROLLER (UINT64_C(1) << 1)
+#define AXR_BOARD_CAP_POWER_SENSORS            (UINT64_C(1) << 2)
+#define AXR_BOARD_CAP_POWER_LIMIT              (UINT64_C(1) << 3)
+#define AXR_BOARD_CAP_BOARD_TEMP_SENSORS       (UINT64_C(1) << 4)
+#define AXR_BOARD_CAP_HOST_MVM_LIMIT           (UINT64_C(1) << 5)
+#define AXR_BOARD_CAP_SW_THROTTLING            (UINT64_C(1) << 6)
+```
+
+The mask is 64 bits wide to leave room for growth, which is why the bits are
+macros and not a C enum.
+
+| Bit | Meaning | Gates |
+|-----|---------|-------|
+| `BOARD_CONTROLLER_LINK` | A board controller is linked to the chip and answers the board controller requests, including a cold boot | The `board_controller_*` fields of `axrDeviceInfo`; the `reboot` configuration key |
+| `AXELERA_BOARD_CONTROLLER` | The board controller is known to run Axelera firmware; absent on chip-down boards until the firmware can tell | Board controller stage of `axdevice --flash-update` |
+| `POWER_SENSORS` | Board power sensors are mounted | Power figures in `axmonitor` |
+| `POWER_LIMIT` | The firmware runs a power control loop; implies `POWER_SENSORS` | The `power_limit` configuration key |
+| `BOARD_TEMP_SENSORS` | Board (not on-die) temperature sensors are present | Board temperatures in `axmonitor`; the board controller query also needs `BOARD_CONTROLLER_LINK` |
+| `HOST_MVM_LIMIT` | The host may cap the MVM utilization of each AI core; absent where the firmware's power control loop owns that cap | The `mvm_utilisation_core_N` configuration keys |
+| `SW_THROTTLING` | The firmware's software thermal policy can be read and set by the host | The `sw_throttling` and `freq_downscaling` configuration keys |
+
+The design rule of the runtime is that anything depending on what a board or
+its firmware provides is decided on these bits, never on the board type or the
+hardware generation. The board type is an implementation detail of libaxldev's
+capability table; the capability is the contract. On Axelera boards the bits
+follow from the product; on a chip-down board they are whatever the customer
+built, which makes such boards ordinary rather than special. "Board controller" always means one the chip can talk to: a
+chip-down design may carry a controller that only the host manages, and to the
+runtime such a board has none.
 
 #### struct `axrTensorInfo`
 
@@ -313,9 +357,17 @@ typedef enum axrBoardType {
   AXR_BOARD_METIS_OMEGA_SBC,
   AXR_BOARD_EUROPA_DEVBOARD,
   AXR_BOARD_EUROPA_PCIE,
-  AXR_BOARD_MAX = 8,
+  AXR_BOARD_METIS_CHIPDOWN,
+  AXR_BOARD_MAX = 9,
 } axrBoardType;
 ```
+
+`AXR_BOARD_METIS_CHIPDOWN` is a customer board design integrating the Metis
+chip. What such a board provides beyond the chip (a board controller, power and
+temperature sensors, ...) is the customer's choice, so it cannot be read off the
+board type: query [axr_device_board_capabilities](#function-axr_device_board_capabilities)
+instead. That holds for Axelera boards too; the board type names the product,
+the capabilities say what it can do.
 
 Use [axr_board_type_string](#function-axr_board_type_string) to convert a value
 to a string.
@@ -415,6 +467,30 @@ The callback is called from a background thread owned by the context.
 
 **Note:** in the current implementation all messages are reported as
 `AXR_LOG_INFO`.
+
+#### typedef `axr_run_complete_fn`
+
+_Completion callback for a frame submitted with
+[axr_run_async_model_instance](#function-axr_run_async_model_instance)._
+
+```c
+typedef void (*axr_run_complete_fn)(void *arg, axrResult result);
+```
+
+It is called once per submitted frame, usually from a runtime thread. A frame
+that fails to start is completed on the submitting thread, before
+`axr_run_async_model_instance` returns; a frame still queued at destruction is
+completed on the destroying thread. Do not hold a lock the callback takes across
+either call.
+
+The runtime thread that calls the callback also drives every other frame on the
+connection, so a slow or blocking callback holds them all up. Return quickly and
+hand any real work, such as postprocessing, to another thread.
+
+**Parameters:**
+
+* `arg` the argument passed to `axr_run_async_model_instance`
+* `result` `AXR_SUCCESS` if the frame ran, otherwise an error code
 
 #### constant `AXR_MAX_TENSOR_DIMS`
 
@@ -597,7 +673,7 @@ AXR_EXPORT size_t axr_list_devices(
 **Parameters:**
 
 * `context` the context
-* `devices` [out] a pointer to receive an array of [axrDeviceInfo](#struct-axrdeviceinfo) pointers. If NULL then only the number of devices is returned. The returned array is owned by the context and should not be freed by the caller. It is valid until the next call to `axr_list_devices`.
+* `devices` [out] a pointer that receives the address of an array of [axrDeviceInfo](#struct-axrdeviceinfo) structures. If NULL then only the number of devices is returned. The returned array is owned by the context and should not be freed by the caller. It is valid until the next call to `axr_list_devices`.
 
 **Returns:** the number of devices available to the context, or 0 if no devices
 are available or an error occurred. Check
@@ -612,6 +688,30 @@ for (size_t n = 0; n != num_devices; ++n) {
   printf("Device %s\n", devices[n].name);
 }
 ```
+
+##### function `axr_device_board_capabilities`
+
+_Get what the board around the chip provides._
+
+```c
+AXR_EXPORT axrBoardCapabilities axr_device_board_capabilities(
+    axrContext *context,
+    const axrDeviceInfo *device
+)
+```
+
+**Parameters:**
+
+* `context` the context
+* `device` the device to query, as returned by [axr_list_devices](#function-axr_list_devices)
+
+**Returns:** a bitmask of [`AXR_BOARD_CAP_*` bits](#typedef-axrboardcapabilities), or 0
+with the context error set if the device cannot be queried.
+
+Features that depend on the board design are gated on these bits rather than
+on the board type, so that a chip-down board with, say, power sensors can use
+the power limit, and one with no board controller linked to the chip is refused a reboot with a
+clear error instead of a timeout.
 
 ##### function `axr_device_l2_size`
 
@@ -660,16 +760,16 @@ Supported options are:
 | Property | Default | Description |
 |----------|---------|-------------|
 | `reboot` | 0 | If 1, reboot the device before applying the configuration. |
-| `clock_profile` | 800 | Device clock profile in MHz. |
-| `clock_profile_core_0` ... `clock_profile_core_7` | 800 | Per-core clock profile in MHz. |
-| `mvm_utilisation_core_0` ... `mvm_utilisation_core_7` | 100 | Per-core MVM utilisation as a percentage. |
+| `clock_profile` | 800 / 1200 | Device clock profile in MHz; the default is 800 on Metis and 1200 on Europa. |
+| `clock_profile_core_0` ... `clock_profile_core_7` | 800 / 1200 | Per-core clock profile in MHz (cores 0-3 on Metis, 0-7 on Europa). |
+| `mvm_utilisation_core_0` ... `mvm_utilisation_core_7` | 100 | Per-core MVM utilization limit as a percentage. Only published where the host can set a desired limit (`HOST_MVM_LIMIT`); absent elsewhere. |
 | `device_firmware` | 0 | 1 to check and reload the firmware if necessary, `force` to force a reload. |
-| `power_limit` | 0.0 | Power limit in watts before throttling is applied. Set to 0 or `off` to disable throttling (the limit is set to the maximum). |
+| `power_limit` | 0.0 | Power limit in watts before throttling is applied, within the range the board reports through libaxldev. 0 or `off` deactivates the loop where it can be deactivated (the limit is then its maximum) and is refused where the loop always runs, as on Europa. |
 | `sw_throttling` | device setting | Software thermal throttling, as `temp_threshold:temp_hysteresis[:mvm_limit]`. |
 | `hw_throttling` | device setting | Hardware thermal throttling, same format as `sw_throttling`. |
 | `freq_downscaling` | device setting | Thermal frequency downscaling, same format as `sw_throttling`. |
 | `pvt_warning_threshold` | device setting | PVT sensor warning threshold, in degrees Celsius. |
-| `persist` | 1 | A reserved control key rather than a device property. Set it to 0 or `false` to apply the configuration to the live device without writing the persistent keys to the device config file. |
+| `persist` | 1 | A reserved control key rather than a device property. Set it to 0 or `false` to apply the configuration to the live device without writing the persistent key to the device config file. |
 
 `power_limit` is the only persistent key: it is written to the device config
 file and restored on the next `axr_configure_device` call, unless `persist=0`
@@ -678,9 +778,9 @@ is given. Every other key applies to the live device only.
 **Returns:**
 
 * `AXR_SUCCESS` if the device was configured successfully
-* `AXR_ERROR_INVALID_CONFIGURATION` if a configuration name is not recognised, or its value is not valid for that name
-* `AXR_ERROR_INCOMPATIBLE_DEVICE` if a configuration name is recognised but the device does not support it, for example `power_limit` on a board without power-limit control
-* `AXR_ERROR_VALUE_ERROR` if a value cannot be parsed
+* `AXR_ERROR_INVALID_CONFIGURATION` if a configuration name is not recognized
+* `AXR_ERROR_INCOMPATIBLE_DEVICE` if a configuration name is recognized but the device does not support it, for example `power_limit` on a board without power-limit control
+* `AXR_ERROR_VALUE_ERROR` if the value given for a recognized name cannot be parsed or is not valid for that name
 
 If the change requires time to take effect, `AXR_ERROR_PENDING_ERROR` is
 returned. The caller should poll
@@ -689,7 +789,7 @@ ready before any other operations are performed on that device. For example, to
 configure multiple devices:
 
 ```cpp
-auto *props = axr_create_properties(context, "clock_profile=1000");
+auto *props = axr_create_properties(context, "clock_profile=400");
 auto res0 = axr_configure_device(context, device0, props);
 auto res1 = axr_configure_device(context, device1, props);
 while (res0 == AXR_ERROR_PENDING_ERROR || res1 == AXR_ERROR_PENDING_ERROR) {
@@ -1196,7 +1296,6 @@ properties available are subject to change. The keys in this version are:
 | `preamble_graph` | Relative path to a preamble ONNX file containing the initial nodes of the model. These nodes are removed by the compiler and executed on the host. |
 | `postamble_graph` | Relative path to a postamble ONNX file containing the final nodes of the model. These nodes are removed by the compiler and executed on the host. |
 | `input_tensor_layout` | Always NHWC in this version. |
-| `graphs` | The graphs contained in the model. |
 | `metadata` | Model metadata recorded by the compiler. |
 | `manifest_version` | Version of the model manifest. |
 | `model_lib_file` | Relative path to the compiled model library. |
@@ -1237,7 +1336,7 @@ Valid properties are:
 | `double_buffer` | 0 | True to enable double buffering. |
 | `stream_tasklist` | 1 | True to stream the task list to the device. |
 | `elf_in_ddr` | 1 | True if the model was compiled with `elf_in_ddr` as True. |
-| `async_mode` | 0 | True to run the model through the non-blocking executor, so that several frames can be in flight on one instance. Supported only for batch-size-1 models. The completion-callback entry point itself is internal and not part of the stable ABI; the supported way to use this path is [AxInferenceNet](axinferencenet.md), which selects it automatically. |
+| `async_mode` | 0 | True to run the model through the non-blocking executor, so that several submissions (one frame, or one batch for a batched model) can be in flight on one instance. Submissions are made with [axr_run_async_model_instance](#function-axr_run_async_model_instance); [AxInferenceNet](axinferencenet.md) selects this path automatically. |
 | `max_inflight` | 0 | Maximum concurrent in-flight workloads per instance. Used only when `async_mode` is set; 0 lets the runtime choose. |
 | `max_pending` | 0 | Maximum submitted-but-not-completed workloads per instance. Used only when `async_mode` is set; 0 lets the runtime choose. |
 
@@ -1269,6 +1368,42 @@ AXR_EXPORT axrResult axr_run_model_instance(
 
 **Returns:** `AXR_SUCCESS` if the model was run successfully, otherwise an error
 code.
+
+##### function `axr_run_async_model_instance`
+
+_Submit one frame to the model instance without waiting for it._
+
+```c
+AXR_EXPORT axrResult axr_run_async_model_instance(
+    axrModelInstance *instance,
+    axrArgument *inputs,
+    size_t num_inputs,
+    axrArgument *output,
+    size_t num_outputs,
+    axr_run_complete_fn callback,
+    void *arg
+)
+```
+
+The instance must have been loaded with the `async_mode` property set;
+`max_inflight` and `max_pending` bound how many frames it accepts at once (see
+[axr_load_model_instance](#function-axr_load_model_instance)). The input and
+output buffers must stay valid until `callback` runs. Destroying the instance
+waits for running frames; frames still queued complete with
+`AXR_ERROR_RUNTIME_ERROR`.
+
+**Parameters:**
+
+* `instance` the model instance
+* `inputs`, `num_inputs` an array of input arguments
+* `output`, `num_outputs` an array of output arguments
+* `callback` called when the frame completes; must not be `NULL`
+* `arg` passed unchanged to `callback`
+
+**Returns:** `AXR_SUCCESS` if the frame was submitted, after which `callback` is
+called exactly once; otherwise an error code, and `callback` is not called.
+`AXR_ERROR_RUNTIME_ERROR` if the instance was not loaded with `async_mode` or
+`max_pending` frames are already outstanding.
 
 #### Error reporting
 
@@ -1374,4 +1509,4 @@ ptr<T> to_ptr(T *p);
 
 * [axelera.runtime API](axruntime-py.md) — the Python binding of this same object model, with worked tutorials.
 * [AxInferenceNet C++ Reference](axinferencenet.md) — the higher-level C++ inference pipeline, with preprocessing, decoding and multi-stream support.
-* [AxInferenceNet C++ Example](../../tutorials/examples/axinferencenet-basic.md) — a runnable C++ example.
+* [AxInferenceNet Basic Object Detection](../../tutorials/examples/axinferencenet-basic.md) — a runnable C++ example.

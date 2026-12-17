@@ -81,17 +81,38 @@ def test_normalized_data_loader(batch_size, expected_len, is_calibration):
             assert batch[0]['img'][0, 0] == value
 
 
+DUPLICATE_WARNING = 'The first two calibration batches are identical'
+
+
 @pytest.mark.parametrize('batch_size', [1, 4])
-def test_batch_validate(batch_size):
+def test_batch_validate_warns_on_identical_first_two_batches(batch_size, caplog):
+    """Duplicate images in a calibration set warn instead of failing."""
     normalized = data_utils.NormalizedDataLoaderImpl(
         MockDataLoader(batch_size=batch_size, repeat_batch=True),
         formatter_for_calibration,
         is_calibration=True,
     )
-    with pytest.raises(ValueError, match="batch is the same as the previous batch"):
-        for ix, batch in enumerate(normalized):
-            if ix == 2:
-                break
+    assert len(list(normalized)) == 12 // batch_size
+    assert DUPLICATE_WARNING in caplog.text
+
+
+@pytest.mark.parametrize('batch_size', [1, 4])
+def test_batch_validate_distinct_batches_do_not_warn(batch_size, caplog):
+    normalized = data_utils.NormalizedDataLoaderImpl(
+        MockDataLoader(batch_size=batch_size), formatter_for_calibration, is_calibration=True
+    )
+    assert len(list(normalized)) == 12 // batch_size
+    assert DUPLICATE_WARNING not in caplog.text
+
+
+def test_batch_validate_batches_sharing_one_image_do_not_warn(caplog):
+    """Batches are compared whole: the same image at the same index is not a duplicate batch."""
+    same, other = np.full((3, 9), 0), np.full((3, 9), 1)
+    normalized = data_utils.NormalizedDataLoaderImpl(
+        [[same, other], [same.copy(), np.full((3, 9), 2)]], lambda x: x, is_calibration=True
+    )
+    assert len(list(normalized)) == 2
+    assert DUPLICATE_WARNING not in caplog.text
 
 
 @pytest.mark.parametrize('batch_size, num_images, expected', [(1, 10, 10), (4, 10, 3), (2, 10, 5)])
@@ -650,3 +671,15 @@ def test_imagenet_tars_download_to_the_dataset_root(tmp_path, split):
         root / 'ILSVRC2012_devkit_t12.tar.gz',
         root / f'ILSVRC2012_img_{split}.tar',
     }
+
+
+@pytest.mark.parametrize('table', ['dataset_public.yaml', 'dataset_private.yaml'])
+def test_the_shipped_dataset_tables_pass_the_loaders_own_validation(table):
+    """The loader validates every entry of a table before it reads any one, so one malformed
+    entry breaks every dataset in that table."""
+    path = Path(__file__).resolve().parents[1] / 'ax_datasets' / table
+    if not path.is_file():
+        pytest.skip(f'{table} is not in this checkout')
+    config = data_utils.DatasetConfig.__new__(data_utils.DatasetConfig)
+    config.config = yaml.safe_load(path.read_text())
+    data_utils.DatasetConfig._validate_config(config, data_utils.DatasetYamlFile(table))

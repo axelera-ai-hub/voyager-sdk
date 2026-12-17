@@ -1,8 +1,6 @@
 // Copyright Axelera AI, 2025
 #include "unittest_ax_common.h"
 
-extern bool has_opencl_platform();
-
 namespace
 {
 class PolarTransformFormatFixture : public ::testing::TestWithParam<FormatParam>
@@ -73,7 +71,7 @@ make_video_interface(int width, int height, AxVideoFormat format, std::vector<ui
 TEST_P(PolarTransformFormatFixture, basic_polar_transform_test)
 {
   FormatParam format = GetParam();
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
 
@@ -118,7 +116,7 @@ TEST_P(PolarTransformFormatFixture, basic_polar_transform_test)
 TEST_P(PolarTransformFormatFixture, inverse_polar_transform_test)
 {
   FormatParam format = GetParam();
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
 
@@ -162,7 +160,7 @@ TEST_P(PolarTransformFormatFixture, inverse_polar_transform_test)
 TEST_P(PolarTransformFormatFixture, polar_transform_with_custom_center)
 {
   FormatParam format = GetParam();
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
 
@@ -205,7 +203,7 @@ TEST_P(PolarTransformFormatFixture, polar_transform_with_custom_center)
 TEST_P(PolarTransformFormatFixture, polar_transform_semilog_mode)
 {
   FormatParam format = GetParam();
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
 
@@ -251,7 +249,7 @@ TEST_P(PolarTransformFormatFixture, polar_transform_semilog_mode)
 TEST_P(PolarTransformFormatFixture, polar_transform_with_size_property)
 {
   FormatParam format = GetParam();
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
 
@@ -291,13 +289,49 @@ TEST_P(PolarTransformFormatFixture, polar_transform_with_size_property)
   ASSERT_NO_THROW(xform->transform(input_info, output_info, 0, 1, metadata));
 }
 
+TEST(PolarTransform, inverse_pole_samples_theta_zero)
+{
+  if (!have_backend_for_cl_operators()) {
+    GTEST_SKIP();
+  }
+  //  The pole is where atan2(0, 0) is undefined; it must take theta 0, as C
+  //  does, so only column 0 of the polar input reads 200.
+  std::unordered_map<std::string, std::string> input = {
+    { "center_x", "0.5" },
+    { "center_y", "0.5" },
+    { "max_radius", "30" },
+    { "inverse", "1" },
+    { "linear_polar", "1" },
+    { "rotate180", "0" },
+    { "start_angle", "0" },
+    { "width", "64" },
+    { "height", "64" },
+    { "format", "gray8" },
+  };
+  auto xform = Ax::LoadTransform("polar_cl", input);
+
+  std::vector<uint8_t> input_buffer(90 * 40, 50);
+  for (int row = 0; row < 40; ++row) {
+    input_buffer[row * 90] = 200;
+  }
+  auto input_info = make_video_interface(90, 40, AxVideoFormat::GRAY8, input_buffer);
+  auto output_info = std::get<AxVideoInterface>(xform->set_output_interface(input_info));
+  auto output_buffer = make_buffer(64, 64, AxVideoFormat::GRAY8);
+  output_info = make_video_interface(64, 64, AxVideoFormat::GRAY8, output_buffer);
+
+  Ax::MetaMap metadata;
+  xform->transform(input_info, output_info, 0, 1, metadata);
+
+  EXPECT_EQ(output_buffer[32 * 64 + 32], 200);
+}
+
 class PolarTransformExceptionTest : public ::testing::Test
 {
 };
 
 TEST_F(PolarTransformExceptionTest, test_conflicting_size_and_width_height)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
 
@@ -312,7 +346,7 @@ TEST_F(PolarTransformExceptionTest, test_conflicting_size_and_width_height)
 
 TEST_F(PolarTransformExceptionTest, test_unsupported_input_format)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
 

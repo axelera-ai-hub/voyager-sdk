@@ -24,7 +24,7 @@ from axelera.config import HardwareGeneration
 import numpy as np
 from tvm import tir
 
-from ._rvv import kernel_source, sigmoid, to_scalar, unpacked_shape
+from ._rvv import kernel_source, shard_bands, sigmoid, to_scalar, unpacked_shape
 
 _INTRINSIC_NAME = "rvv_silu"
 
@@ -50,6 +50,14 @@ class SiluRvv(ScriptOp):
         description="(rows, blocks) float32x64, or None to auto-allocate.",
     )
     core = Arg(int | None, default=None, kw=True, description="Optional AI core to run on.")
+    cores = Arg(
+        int | tuple[int, ...] | None,
+        default=None,
+        kw=True,
+        description="AI cores to distribute the ROWS across (int -> 0..n-1, tuple -> ids, "
+        "None/<=1 -> single core). Rows are independent here, so each core owns a "
+        "contiguous band and there is nothing to exchange between them.",
+    )
     generation = Arg(
         HardwareGeneration | None,
         default=None,
@@ -74,19 +82,28 @@ class SiluRvv(ScriptOp):
         }
 
     def implementation(self) -> None:
+        rows, _ = unpacked_shape(tuple(int(s) for s in self.x.shape))
+        shard_bands(self.cores, rows, self.core, self._emit_rows)
+
+    def _emit_rows(self, lo: int, hi: int, core) -> None:
+        """Emit rows [lo, hi) on ``core``."""
         rows, d = unpacked_shape(tuple(int(s) for s in self.x.shape))
+        band = hi - lo
 
         x_s = A.unpack(self.x, (rows, d))
         out_s = A.unpack(self.output, (rows, d))
-        l1_x = A.alloc_buffer((rows, d), "float32", scope=A.L1)
-        l1_out = A.alloc_buffer((rows, d), "float32", scope=A.L1)
+        l1_x = A.alloc_buffer((band, d), "float32", scope=A.L1)
+        l1_out = A.alloc_buffer((band, d), "float32", scope=A.L1)
 
-        # Elementwise, so a row tile is both correct and contiguous.
-        with A.tiles(rows) as tile:
-            axol.atomic.copy(x_s.tile(tile, dim=0), output=l1_x.tile(tile, dim=0))
-            with A.Invoke(core=self.core):
+        # Elementwise, so a row tile is both correct and contiguous. A.tiles()'s Ramp is
+        # 0-based whatever the band, so the band-sized L1 buffers take it directly and
+        # the full-height sources take one shifted by lo -- see deltanet_step_rvv.
+        with A.tiles(band) as tile:
+            src = tir.Ramp(tile.base + lo, tile.stride, tile.lanes)
+            axol.atomic.copy(x_s.tile(src, dim=0), output=l1_x.tile(tile, dim=0))
+            with A.Invoke(core=core):
                 A.extern(_INTRINSIC_NAME, l1_x.tile(tile, dim=0), l1_out.tile(tile, dim=0))
-            axol.atomic.copy(l1_out.tile(tile, dim=0), output=out_s.tile(tile, dim=0))
+            axol.atomic.copy(l1_out.tile(tile, dim=0), output=out_s.tile(src, dim=0))
 
     def emulate(self) -> None:  # type: ignore[override]
         x = to_scalar(self.x).astype(np.float32)

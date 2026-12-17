@@ -4,6 +4,12 @@ description: Configure handle_* YAML flags to control how data transformations a
 ---
 # Inference Configuration
 
+> [!WARNING]
+> **Deprecated:** the YAML pipeline flow (`deploy.py`, `inference.py`, YAML network files and
+> `InferenceStream`). Build new applications with the
+> [Pipeline Builder](../pipeline-builder/README.md), starting from a Model Zoo recipe.
+> [Moving from YAML pipelines](../pipeline-builder/README.md#moving-from-yaml-pipelines) gives the replacement for each step.
+
 How to tune the data transformation pipeline between the AIPU and your decoder using `handle_*` flags in model YAML files.
 
 > [!NOTE]
@@ -15,7 +21,7 @@ How to tune the data transformation pipeline between the AIPU and your decoder u
 
 ## The problem these flags solve
 
-AI models work with float32. The Metis AIPU works with quantized int8 in padded, NHWC layout. Between model output and your decoder, several transformations are needed:
+AI models work with float32. The AIPU works with quantized int8 in padded, NHWC layout. Between model output and your decoder, several transformations are needed:
 
 | Transformation | Direction | What it does |
 |---|---|---|
@@ -41,7 +47,7 @@ Input (float32)
 └─────────────────────────────────┘
     ↓
 ┌═════════════════════════════════┐
-║  AIPU (Metis)                   ║  ← int8 inference
+║  AIPU                           ║  ← int8 inference
 ┗═════════════════════════════════┛
     ↓ (int8, padded)
 ┌─────────────────────────────────┐
@@ -157,7 +163,7 @@ Transpose is expensive — skip it if your decoder doesn't need NCHW.
 | `True` (default) | Detects and applies special preprocessing patterns | Most models |
 | `False` | Standard padding only | Override pattern detection |
 
-Currently partially implemented — the runtime detects specific preprocessing patterns (e.g. YOLO preprocessing) but does not execute arbitrary preamble ONNX files.
+Currently partially implemented — the runtime detects specific preprocessing patterns (e.g., YOLO preprocessing) but does not execute arbitrary preamble ONNX files.
 
 ### dequantize_using_lut
 

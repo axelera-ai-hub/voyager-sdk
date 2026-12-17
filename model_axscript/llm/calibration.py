@@ -7,7 +7,7 @@ the deployment distribution. Raw text alone leaves the chat / assistant-turn reg
 out-of-distribution, which mis-quantises the end-of-turn (eos) logit -- the model
 then never stops. A diverse chat-templated mix (math, code, instructions, knowledge)
 plus raw text gives robust scales. Sources mirror production: WikiText (raw) +
-GSM8K / HumanEval / Alpaca / MMLU (chat-templated).
+GSM8K / HumanEval / MMLU (chat-templated).
 """
 
 from __future__ import annotations
@@ -55,7 +55,23 @@ _SOURCES: dict[str, tuple] = {
 }
 
 
-_TEXT_SUFFIXES = (".txt", ".md", ".jsonl")
+# Source files count as text: long-form code is the corpus shape short chat data
+# cannot supply, and the state checks need documents of 400+ tokens.
+_TEXT_SUFFIXES = (
+    ".txt",
+    ".md",
+    ".jsonl",
+    ".py",
+    ".c",
+    ".h",
+    ".cc",
+    ".cpp",
+    ".rs",
+    ".go",
+    ".java",
+    ".ts",
+    ".js",
+)
 
 
 def _local_text(source: str) -> str | None:
@@ -91,6 +107,41 @@ def _local_text(source: str) -> str | None:
     text = "\n\n".join(c for c in chunks if c.strip())
     if not text:
         raise RuntimeError(f"no calibration text read from {path}")
+    return text
+
+
+def _corpus_function_text(source: str, tokenizer) -> str | None:
+    """The text of a `package.module:function` corpus, or None when `source` names none.
+
+    A model whose inputs no hub dataset resembles (a decision model reading its own row
+    layout) calibrates on its own data. Naming the function in `calib_sources` keeps that a
+    declaration in the card, and resolving it here, when calibration runs, means reading a
+    config never fetches anything and a calibration worker process finds it by import. The
+    function takes the tokenizer and returns text, windowed exactly as a local corpus is.
+    """
+    import importlib
+
+    module, sep, function = source.partition(":")
+    dotted = all(part.isidentifier() for part in module.split("."))
+    if not sep or not dotted or not function.isidentifier():
+        return None
+    try:
+        found = importlib.import_module(module)
+    except ImportError as exc:
+        # A missing dependency of the module is not a misspelt source name.
+        missing = isinstance(exc, ModuleNotFoundError) and exc.name is not None
+        if missing and (module == exc.name or module.startswith(exc.name + ".")):
+            raise ValueError(f"calibration source {source!r} names no importable module") from exc
+        raise ImportError(
+            f"calibration source {source!r}: module {module} failed to import: {exc}"
+        ) from exc
+    try:
+        build = getattr(found, function)
+    except AttributeError as exc:
+        raise ValueError(f"calibration source {source!r}: {module} has no {function}") from exc
+    text = build(tokenizer)
+    if not text:
+        raise RuntimeError(f"calibration source {source!r} returned no text")
     return text
 
 
@@ -206,12 +257,16 @@ def build_calibration(sources, tokenizer, window: int) -> list:
     samples: list = []
     for name, count in sources:
         if name not in _SOURCES:
-            # A local corpus is a first-class source: raw windows, same as WikiText.
+            # A local corpus or a corpus function is a first-class source: raw windows, as
+            # WikiText.
             text = _local_text(name)
+            if text is None:
+                text = _corpus_function_text(name, tokenizer)
             if text is None:
                 raise ValueError(
                     f"unknown calibration source {name!r}: it is neither one of "
-                    f"{sorted(_SOURCES)} nor a path that exists. Skipping it silently was "
+                    f"{sorted(_SOURCES)}, a path that exists, nor a `module:function` "
+                    f"corpus. Skipping it silently was "
                     f"worse: a typo left the model calibrated on less data than asked for."
                 )
             ids = tokenizer(text, return_tensors="pt").input_ids[0]
@@ -219,7 +274,20 @@ def build_calibration(sources, tokenizer, window: int) -> list:
             for j in range(min(count, ids.numel() // window)):
                 samples.append(ids[j * window : (j + 1) * window].unsqueeze(0))
                 added += 1
-            logger.info("calibration: %s (local) -> %d samples", name, added)
+            if added == 0:
+                raise RuntimeError(
+                    f"calibration source {name!r} holds {ids.numel()} tokens, less than one "
+                    f"{window}-token window"
+                )
+            if added < count:
+                logger.warning(
+                    "calibration: %s (corpus) -> %d of the %d samples asked for",
+                    name,
+                    added,
+                    count,
+                )
+            else:
+                logger.info("calibration: %s (corpus) -> %d samples", name, added)
             continue
         path, cfg, split, fmt = _SOURCES[name]
         import datasets

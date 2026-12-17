@@ -1,7 +1,6 @@
 // Copyright Axelera AI, 2024
 #include "unittest_ax_common.h"
 
-extern bool has_opencl_platform();
 namespace
 {
 class BCColorFormatFixture : public ::testing::TestWithParam<FormatParam>
@@ -18,7 +17,7 @@ INSTANTIATE_TEST_SUITE_P(BarrelCorrectTestSuite, BCColorFormatFixture,
 TEST_P(BCColorFormatFixture, happy_path)
 {
   FormatParam format = GetParam();
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -86,7 +85,7 @@ TEST_P(BCColorFormatFixture, happy_path)
 
 TEST(barrel_correction, invalid_camera_prams)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -99,7 +98,7 @@ TEST(barrel_correction, invalid_camera_prams)
 
 TEST(barrel_correction, invalid_camera_coefs)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -113,7 +112,7 @@ TEST(barrel_correction, invalid_camera_coefs)
 // Test RGB to GRAY8 output format conversion
 TEST(barrel_correction, rgb_to_gray8_conversion)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -145,7 +144,7 @@ TEST(barrel_correction, rgb_to_gray8_conversion)
 
 TEST(barrel_correction, gray8_to_gray8_conversion)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -179,7 +178,7 @@ TEST(barrel_correction, gray8_to_gray8_conversion)
 // Test YUV (NV12) to GRAY8 conversion
 TEST(barrel_correction, nv12_to_gray8_conversion)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -211,7 +210,7 @@ TEST(barrel_correction, nv12_to_gray8_conversion)
 
 TEST(barrel_correction, nv16_to_gray8_conversion)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -246,7 +245,7 @@ TEST(barrel_correction, nv16_to_gray8_conversion)
 // ax_utils::require_opencl_input_format() list.
 TEST(barrel_correction, y444_to_gray8_conversion)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -278,7 +277,7 @@ TEST(barrel_correction, y444_to_gray8_conversion)
 
 TEST(barrel_correction, i420_to_gray8_conversion)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -308,5 +307,63 @@ TEST(barrel_correction, i420_to_gray8_conversion)
       out_buf.begin(), out_buf.end(), [](uint8_t value) { return value == 0; }));
 }
 
+//  Over a ramp in x, then in y, each output pixel holds the coordinate it
+//  sampled. Distinct coefficients, all large enough to move it, so a wrong
+//  order or a dropped one shows against Brown-Conrady computed here.
+TEST(barrel_correction, samples_at_the_brown_conrady_coordinate)
+{
+  if (!have_backend_for_cl_operators()) {
+    GTEST_SKIP();
+  }
+  constexpr int width = 200, height = 150;
+  constexpr float f = 100.0F, cx = 100.0F, cy = 75.0F;
+  constexpr float k1 = -0.1F, k2 = 0.02F, p1 = 0.03F, p2 = -0.05F, k3 = 0.05F;
+  std::unordered_map<std::string, std::string> input = {
+    { "camera_props", "100,100,100,75" },
+    { "distort_coefs", "-0.1,0.02,0.03,-0.05,0.05" },
+    { "normalized_properties", "0" },
+    { "format", "5" },
+  };
+  auto xform = Ax::LoadTransform("barrelcorrect_cl", input);
+
+  std::vector<uint8_t> x_ramp(width * height), y_ramp(width * height);
+  for (int row = 0; row < height; ++row) {
+    for (int col = 0; col < width; ++col) {
+      x_ramp[row * width + col] = col;
+      y_ramp[row * width + col] = row;
+    }
+  }
+  std::vector<uint8_t> out_x(width * height), out_y(width * height);
+  auto run = [&](std::vector<uint8_t> &in_buf, std::vector<uint8_t> &out_buf) {
+    auto in = AxVideoInterface{ { width, height, width, 0, AxVideoFormat::GRAY8 },
+      in_buf.data(), { size_t(width) }, { 0 }, -1 };
+    auto out = AxVideoInterface{ { width, height, width, 0, AxVideoFormat::GRAY8 },
+      out_buf.data(), { size_t(width) }, { 0 }, -1 };
+    Ax::MetaMap metadata;
+    xform->transform(in, out, 0, 1, metadata);
+  };
+  run(x_ramp, out_x);
+  run(y_ramp, out_y);
+
+  int checked = 0;
+  for (int row = 0; row < height; row += 5) {
+    for (int col = 0; col < width; col += 5) {
+      const float xn = (col + 0.5F - cx) / f, yn = (row + 0.5F - cy) / f;
+      const float r2 = xn * xn + yn * yn;
+      const float radial = 1.0F + k1 * r2 + k2 * r2 * r2 + k3 * r2 * r2 * r2;
+      const float x
+          = f * (radial * xn + 2.0F * p1 * xn * yn + p2 * (r2 + 2.0F * xn * xn)) + cx;
+      const float y
+          = f * (radial * yn + p1 * (r2 + 2.0F * yn * yn) + 2.0F * p2 * xn * yn) + cy;
+      if (x < 1.0F || x > width - 2.0F || y < 1.0F || y > height - 2.0F) {
+        continue;
+      }
+      ++checked;
+      EXPECT_NEAR(out_x[row * width + col], x, 1.0F) << "at " << col << "," << row;
+      EXPECT_NEAR(out_y[row * width + col], y, 1.0F) << "at " << col << "," << row;
+    }
+  }
+  EXPECT_GT(checked, 500);
+}
 
 } // namespace

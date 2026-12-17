@@ -1,4 +1,5 @@
 # Copyright Axelera AI, 2023
+import dataclasses
 from pathlib import Path
 from unittest.mock import ANY, MagicMock, patch
 
@@ -67,6 +68,39 @@ def test_resize_and_convert():
             },
         ]
         assert _gen_gst(op) == gst_exp_out
+
+
+@pytest.mark.parametrize(
+    'mega',
+    [
+        operators.mega.OpenCLResizeColorConverToTensorAndNormalize,
+        operators.mega.OpenCLResizeToTensorAndLinearScaling,
+        operators.mega.OpenCLColorConvertResizeToTensorAndLinearScaling,
+    ],
+)
+def test_opencl_resize_to_tensor_passes_size_to_gst(mega):
+    op = mega(size=256)
+    mi = types.ModelInfo('modelname', types.TaskCategory.Classification, [3, 224, 224])
+    mi.manifest = types.Manifest(
+        'modellib',
+        input_shapes=[(1, 3, 224, 224)],
+        input_dtypes=['uint8'],
+        output_shapes=[(1, 1000)],
+        output_dtypes=['float32'],
+        quantize_params=[(1.0, 0)],
+        dequantize_params=[(1.0, 0)],
+        model_lib_file='model.json',
+    )
+    op.configure_model_and_context_info(
+        mi,
+        operators.PipelineContext(),
+        'task_name',
+        0,
+        Path('.'),
+        task_graph=MagicMock(),
+    )
+    [step] = _gen_gst(op)
+    assert step['options'].startswith('size:256;to_tensor:1;')
 
 
 def test_ax_letterbox_to_tensor_and_in_place_3_channels():
@@ -613,3 +647,80 @@ class TestPreambleIntegration:
         gst = gst_builder._OldBuilder(None, None, 16)
         with pytest.raises(AttributeError):
             op.build_gst(gst, '')
+
+
+def _gen_gst_with_caps(op, caps, stream_idx=''):
+    gst = gst_builder._OldBuilder(caps, None, 16)
+    op.build_gst(gst, stream_idx)
+    return list(gst)
+
+
+_VULKAN = config.HardwareCaps(
+    config.HardwareEnable.disable,
+    config.HardwareEnable.enable,
+    config.HardwareEnable.disable,
+    vulkan=config.HardwareEnable.enable,
+)
+_NO_VULKAN = dataclasses.replace(_VULKAN, vulkan=config.HardwareEnable.disable)
+
+
+@pytest.mark.parametrize('caps,expected', [(_VULKAN, ';vulkan:1'), (_NO_VULKAN, '')])
+def test_opencl_operator_carries_the_vulkan_request(caps, expected):
+    op = operators.mega.OpenCLVideoFlipAndColorConvert(
+        format='rgb', method=config.VideoFlipMethod.clockwise
+    )
+    assert _gen_gst_with_caps(op, caps) == [
+        {
+            'instance': 'axtransform',
+            'lib': 'libtransform_colorconvert_cl.so',
+            'options': f'format:rgba;flip_method:clockwise{expected}',
+        },
+    ]
+
+
+def test_vulkan_selects_the_cl_operators_with_opencl_disabled():
+    #  The CL operators host the Vulkan backend, so asking for Vulkan picks
+    #  them even with OpenCL off; no OpenCL device is built for them.
+    caps = dataclasses.replace(_VULKAN, opencl=config.HardwareEnable.disable)
+    op = operators.preprocessing.Resize(width=20, height=10)
+    assert _gen_gst_with_caps(op, caps) == [
+        {
+            'instance': 'axtransform',
+            'lib': 'libtransform_resize_cl.so',
+            'options': 'width:20;height:10;letterbox:0;vulkan:1',
+        },
+    ]
+
+
+def test_disabling_opencl_without_vulkan_still_gives_the_cpu_operator():
+    caps = config.HardwareCaps(
+        config.HardwareEnable.disable,
+        config.HardwareEnable.disable,
+        config.HardwareEnable.disable,
+    )
+    op = operators.preprocessing.Resize(width=20, height=10)
+    assert _gen_gst_with_caps(op, caps) == [
+        {
+            'instance': 'axtransform',
+            'lib': 'libtransform_resize.so',
+            'options': 'width:20;height:10;letterbox:0',
+        },
+    ]
+
+
+def test_cl_operators_predicate():
+    disable, enable = config.HardwareEnable.disable, config.HardwareEnable.enable
+    assert config.HardwareCaps(disable, enable, disable).cl_operators
+    assert config.HardwareCaps(disable, disable, disable, vulkan=enable).cl_operators
+    assert not config.HardwareCaps(disable, disable, disable).cl_operators
+
+
+def test_enabled_opencl_follows_cl_operators():
+    #  @transformer(hardware_caps=['opencl']) selection goes through enabled(),
+    #  so the fused CL operators have to be reachable with Vulkan alone.
+    disable, enable = config.HardwareEnable.disable, config.HardwareEnable.enable
+    vulkan_only = config.HardwareCaps(disable, disable, disable, vulkan=enable)
+    assert vulkan_only.enabled('opencl')
+    assert vulkan_only.enabled('vulkan')
+    assert not vulkan_only.enabled('vaapi')
+    assert not config.HardwareCaps(disable, disable, disable).enabled('opencl')

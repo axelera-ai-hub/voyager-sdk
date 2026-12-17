@@ -75,7 +75,7 @@ def _pow2_floor(n: int) -> int:
     return 1 << (n.bit_length() - 1)
 
 
-def _m1_schedule(
+def _single_m_tile_schedule(
     schedule: str,
     nb: int,
     kb: int,
@@ -87,9 +87,11 @@ def _m1_schedule(
     b_slots: int = 1,
     require_divisible: bool = False,
     min_n_tiles: int = 1,
+    m: int = 1,
 ):
-    """The whole (schedule, num_n, num_m) at M = 1: the widest weight tile that fits, up to
-    the IMC ceiling, so N splits into as few tiles as possible.
+    """The whole (schedule, num_n, num_m) when all of M is one tile (M = 1, or a small decode
+    batch): the widest weight tile that fits, up to the IMC ceiling, so N splits into as few
+    tiles as possible.
 
     A single M row loads the IMC once per N tile, so the reload count is exactly the tile
     count -- minimising it is the whole game at M=1, and the widest tile the L1 budget
@@ -130,6 +132,12 @@ def _m1_schedule(
     unpipelined. That is the safe end to land on: min_n_per_tile always divides nb by the
     caller's own contract, so the fallback stays uniform for a require_divisible or
     min_n_tiles caller, where the widest fit would not.
+
+    ``m`` > 1 is batched decode: each of ``m`` sequences contributes one token row, so M
+    is the batch size and small enough for all rows to stay in L1 as a single M tile.
+    The N tiling is then chosen exactly as at M=1, but the input rows (m x K) and the
+    output (m x N) count ``m`` times against the L1 budget. Returns (schedule, None, None)
+    when no tile width fits with all ``m`` rows resident.
     """
     if min_n_per_tile > min(max_n_per_tile, nb):
         # Clamping below the floor would hand the caller a tile it cannot use, and the
@@ -155,13 +163,13 @@ def _m1_schedule(
             continue
         if nb // candidate < target_tiles:
             continue
-        live = b_slots * candidate * k_bytes * PWORD + k_bytes + nb * out_block_bytes
+        live = b_slots * candidate * k_bytes * PWORD + m * (k_bytes + nb * out_block_bytes)
         if live <= l1_budget:
             n_per_tile = candidate
             break
     if n_per_tile is None:
         n_per_tile = min_n_per_tile
-    live = b_slots * n_per_tile * k_bytes * PWORD + k_bytes + nb * out_block_bytes
+    live = b_slots * n_per_tile * k_bytes * PWORD + m * (k_bytes + nb * out_block_bytes)
     # The narrowest tile has the smallest b_l1, so a miss here means no tiling fits at all.
     if live > l1_budget:
         return schedule, None, None
@@ -252,10 +260,11 @@ def _nk_schedule(
     computed, so both schedules trade off against the reduced budget.
 
     Above M = 1 the N tile size is chosen from _n_per_tile_candidates (powers of 2
-    only) to keep the downstream MVM mapping uniform. At M = 1 _m1_schedule scans
-    every width instead: minimising IMC reloads (and keeping the tiles uniform for
-    the weight prefetch) is worth more there than the mapping's pow-2 happy path,
-    which is measured, not assumed -- see _m1_schedule.
+    only) to keep the downstream MVM mapping uniform. At M = 1 (and for a small pipelined
+    m_outer batch) _single_m_tile_schedule scans every width instead: minimising IMC reloads
+    (and keeping the tiles uniform for the weight prefetch) is worth more there than the
+    mapping's pow-2 happy path, which is measured, not assumed: see
+    _single_m_tile_schedule.
 
     min_n_per_tile floors the N tile width, for callers whose layout needs more than
     one block per tile (fused_gate_up_swiglu keeps each (gate, up) pair in one tile).
@@ -263,13 +272,14 @@ def _nk_schedule(
     b_slots is how many B tiles the caller keeps live at once (2 when the N loop prefetches
     tile i+1); it scales the b_l1 term of every fit so the extra slot is charged for.
 
-    min_n_tiles floors the M=1 tile count so a weight-pipelining caller gets tiles it can
-    actually double-buffer; see _m1_schedule.
+    min_n_tiles floors the single-M-tile tile count so a weight-pipelining caller gets tiles
+    it can actually double-buffer; see _single_m_tile_schedule.
 
-    require_divisible restricts the M=1 tile search to widths that divide N evenly (see
-    _m1_schedule); only fused_gate_up_swiglu needs this, for its (gate, up) pair addressing.
-    Ignored above M=1, where n_outer already shrinks from a power-of-2 ceiling and m_outer
-    tiles M instead of N.
+    require_divisible restricts the single-M-tile search to widths that divide N evenly (see
+    _single_m_tile_schedule); only fused_gate_up_swiglu needs this, for its (gate, up) pair
+    addressing.
+    Above M=1 n_outer already shrinks from a power-of-2 ceiling and m_outer tiles M instead
+    of N; there it only makes n_outer honour min_n_tiles (see n_outer_tiles).
 
     Returns (schedule, num_n_tiles, num_m_tiles).  A tile count of None means
     "let the autotiler pick" — used for symbolic shapes or when the schedule
@@ -342,8 +352,17 @@ def _nk_schedule(
         """Pick (num_n, num_m) for n_outer; shrinks N_per_tile until it fits.
 
         Only pow-of-2 n_per_tile values are considered — see _n_per_tile_candidates.
+
+        A require_divisible caller (fused_gate_up_swiglu) also gets its min_n_tiles floor
+        here, as at M = 1: the widest fit can leave fewer tiles than cores (Qwen3-0.6B's
+        gate_up at M = 8: 6 tiles of 16 blocks), idling cores of the N-tile sharding and
+        leaving nothing to pipeline. It takes the widest uniform tile that still leaves
+        min_n_tiles of them. A small N that cannot reach min_n_tiles aims for as many
+        uniform tiles as it has (N // min_n_per_tile), as _single_m_tile_schedule does.
         """
+        target_tiles = min(min_n_tiles, nb // min_n_per_tile)
         a_l1_min = k_bytes  # one M row of A
+        fits = []
         for n_per_tile in _n_per_tile_candidates(min(nb, n_per_tile_imc_max), min_n_per_tile):
             b_l1 = b_slots * n_per_tile * k_bytes * PWORD
             out_l1 = m_int * n_per_tile * out_block_bytes
@@ -351,12 +370,17 @@ def _nk_schedule(
                 num_n = max(1, math.ceil(nb / n_per_tile))
                 m_tile_max = max(1, (l1_budget - b_l1 - out_l1) // k_bytes)
                 num_m = max(1, math.ceil(m_int / m_tile_max))
-                return num_n, num_m
-        return None
+                if not (require_divisible and min_n_tiles > 1):
+                    return num_n, num_m
+                fits.append((n_per_tile, num_n, num_m))
+        floored = [f for f in fits if nb % f[0] == 0 and f[1] >= target_tiles]
+        if floored:
+            return floored[0][1:]
+        return fits[0][1:] if fits else None
 
     # Only at M = 1: above it n_outer flushes output per N tile, so narrowing multiplies DMAs.
     if m_int == 1:
-        return _m1_schedule(
+        return _single_m_tile_schedule(
             force or "m_outer",
             nb,
             kb,
@@ -369,6 +393,28 @@ def _nk_schedule(
             require_divisible,
             min_n_tiles,
         )
+
+    if force == "m_outer" and min_n_tiles > 1:
+        # A pipelining caller at small M (a batched decode step) whose whole M fits one tile:
+        # the M=1 tiling, so the prefetch has uniform tiles to double-buffer. The widest fit
+        # below leaves a core's narrow N band in one tile, unpipelined. m_outer flushes the
+        # output once per M tile, so narrowing the N tiles adds no output DMAs here.
+        small_m = _single_m_tile_schedule(
+            "m_outer",
+            nb,
+            kb,
+            k_bytes,
+            out_block_bytes,
+            l1_budget,
+            min_n_per_tile,
+            n_per_tile_imc_max,
+            b_slots,
+            require_divisible,
+            min_n_tiles,
+            m=m_int,
+        )
+        if small_m[1] is not None:
+            return small_m
 
     if force == "m_outer":
         result = m_outer_tiles()
@@ -704,11 +750,8 @@ class LLMMatMul(ScriptOp):
 
         # Only tile K when IMC capacity forces it.  K tiling produces
         # partial-sum accumulation; for the common case where K*N fits in
-        # the IMC we prefer a single K iteration.  Forcing num_tiles=1
-        # emits a degenerate T.unroll the autotiler can't simplify, so
-        # pass None when the IMC fits and the analytic minimum only when >1.
+        # the IMC we prefer a single K iteration.
         num_k_tiles = _kn_num_k_tiles(k_blocks, n_blocks, self.generation)
-        num_k_tiles = num_k_tiles if (num_k_tiles or 0) > 1 else None
 
         with A.tiles(m) as m_tile:
             atomic.full(
@@ -788,11 +831,6 @@ class LLMMatMul(ScriptOp):
             force=self.nk_schedule,
             out_dtype=self.output.dtype,
         )
-        # Only pass a forced tile count when it's >1.  Forcing num_tiles=1
-        # emits a degenerate T.unroll loop that InjectTiling re-tiles via
-        # SizeVars, which AssignTilingFactors cannot simplify.
-        num_n_tiles = num_n_tiles if (num_n_tiles or 0) > 1 else None
-        num_m_tiles = num_m_tiles if (num_m_tiles or 0) > 1 else None
 
         a_l1 = A.alloc_buffer((m, k_blocks), dtype=self.matrix_a.dtype, scope=A.L1)
         b_l1 = A.alloc_buffer((n_blocks, k), dtype=self.matrix_b.dtype, scope=A.L1)

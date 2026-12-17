@@ -6,36 +6,41 @@ title: "Host Hardware Acceleration with OpenCL and VA-API"
 
 ## Table of Contents
 
-1. [Overview](#1-overview)
-2. [How the SDK Uses OpenCL and VA-API](#2-how-the-sdk-uses-opencl-and-va-api)
-3. [Platform Summary](#3-platform-summary)
-4. [Intel Host: Prerequisites and Installation](#4-intel-host-prerequisites-and-installation)
-   - [4.1 System Requirements](#41-system-requirements)
-   - [4.2 Required Packages — Intel](#42-required-packages--intel)
-   - [4.3 Intel GPU Generation Compatibility Matrix](#43-intel-gpu-generation-compatibility-matrix)
-5. [AMD Ryzen APU Host: Prerequisites and Installation](#5-amd-ryzen-apu-host-prerequisites-and-installation)
-   - [5.1 System Requirements](#51-system-requirements)
-   - [5.2 Required Packages — AMD](#52-required-packages--amd)
-   - [5.3 OpenCL Runtime Options for AMD APU](#53-opencl-runtime-options-for-amd-apu)
-   - [5.4 AMD APU Generation Compatibility Matrix](#54-amd-apu-generation-compatibility-matrix)
-6. [Common Setup: User Group Membership](#6-common-setup-user-group-membership)
-7. [GStreamer VA-API Setup](#7-gstreamer-va-api-setup)
-   - [7.1 Required Packages](#71-required-packages)
-   - [7.2 GStreamer VA-API Elements Reference](#72-gstreamer-va-api-elements-reference)
-   - [7.3 Ensuring vaapih264dec Is Selected by decodebin](#73-ensuring-vaapih264dec-is-selected-by-decodebin)
-8. [Automatic Detection Behaviour](#8-automatic-detection-behaviour)
-9. [Controlling Acceleration: CLI Flags](#9-controlling-acceleration-cli-flags)
-   - [9.1 inference.py / deploy.py Flags](#91-inferencepy--deploypy-flags)
-   - [9.2 Common Usage Patterns by Platform](#92-common-usage-patterns-by-platform)
-10. [Controlling Acceleration: Python API](#10-controlling-acceleration-python-api)
-11. [Verification](#11-verification)
+- [Host Hardware Acceleration with OpenCL and VA-API](#host-hardware-acceleration-with-opencl-and-va-api)
+  - [Table of Contents](#table-of-contents)
+  - [1. Overview](#1-overview)
+  - [2. How the SDK Uses OpenCL and VA-API](#2-how-the-sdk-uses-opencl-and-va-api)
+  - [3. Platform Summary](#3-platform-summary)
+  - [4. Intel Host: Prerequisites and Installation](#4-intel-host-prerequisites-and-installation)
+    - [4.1 System Requirements](#41-system-requirements)
+    - [4.2 Required Packages — Intel](#42-required-packages--intel)
+    - [4.3 Intel GPU Generation Compatibility Matrix](#43-intel-gpu-generation-compatibility-matrix)
+  - [5. AMD Ryzen APU Host: Prerequisites and Installation](#5-amd-ryzen-apu-host-prerequisites-and-installation)
+    - [5.1 System Requirements](#51-system-requirements)
+    - [5.2 Required Packages — AMD](#52-required-packages--amd)
+    - [5.3 OpenCL Runtime Options for AMD APU](#53-opencl-runtime-options-for-amd-apu)
+      - [Option 1: Mesa RustiCL (recommended)](#option-1-mesa-rusticl-recommended)
+      - [Option 2: ROCm](#option-2-rocm)
+      - [Option 3: amdgpu-install (APU iGPU)](#option-3-amdgpu-install-apu-igpu)
+    - [5.4 AMD APU Generation Compatibility Matrix](#54-amd-apu-generation-compatibility-matrix)
+  - [6. Common Setup: User Group Membership](#6-common-setup-user-group-membership)
+  - [7. GStreamer VA-API Setup](#7-gstreamer-va-api-setup)
+    - [7.1 Required Packages](#71-required-packages)
+    - [7.2 GStreamer VA-API Elements Reference](#72-gstreamer-va-api-elements-reference)
+    - [7.3 Ensuring vaapih264dec Is Selected by decodebin](#73-ensuring-vaapih264dec-is-selected-by-decodebin)
+  - [8. Automatic Detection Behavior](#8-automatic-detection-behavior)
+  - [9. Controlling Acceleration: CLI Flags](#9-controlling-acceleration-cli-flags)
+    - [9.1 inference.py / deploy.py Flags](#91-inferencepy--deploypy-flags)
+    - [9.2 Common Usage Patterns by Platform](#92-common-usage-patterns-by-platform)
+  - [10. Controlling Acceleration: Python API](#10-controlling-acceleration-python-api)
+  - [11. Verification](#11-verification)
     - [11.1 Verify GPU Device Node](#111-verify-gpu-device-node)
     - [11.2 Verify OpenCL Is Available](#112-verify-opencl-is-available)
     - [11.3 Verify VA-API Is Available](#113-verify-va-api-is-available)
     - [11.4 Verify GStreamer VA-API Element Selection](#114-verify-gstreamer-va-api-element-selection)
     - [11.5 Confirm Acceleration Is Active at Runtime](#115-confirm-acceleration-is-active-at-runtime)
-    - [11.6 Monitor GPU Utilisation](#116-monitor-gpu-utilisation)
-12. [Important Notes and Caveats](#12-important-notes-and-caveats)
+    - [11.6 Monitor GPU Utilization](#116-monitor-gpu-utilization)
+  - [12. Important Notes and Caveats](#12-important-notes-and-caveats)
     - [12.1 VA-API Detection Is Vendor-Agnostic](#121-va-api-detection-is-vendor-agnostic)
     - [12.2 GStreamer Decoder Rank Conflict on Ubuntu 22.04](#122-gstreamer-decoder-rank-conflict-on-ubuntu-2204)
     - [12.3 OpenCL Platform Conflicts (Multi-GPU / Mixed-Vendor Systems)](#123-opencl-platform-conflicts-multi-gpu--mixed-vendor-systems)
@@ -43,22 +48,25 @@ title: "Host Hardware Acceleration with OpenCL and VA-API"
     - [12.5 ROCm Does Not Officially Support AMD APU iGPUs](#125-rocm-does-not-officially-support-amd-apu-igpus)
     - [12.6 Mesa RustiCL vs. Clover](#126-mesa-rusticl-vs-clover)
     - [12.7 AMDGPU Power Profile for OpenCL Workloads](#127-amdgpu-power-profile-for-opencl-workloads)
-13. [Troubleshooting](#13-troubleshooting)
+  - [13. Troubleshooting](#13-troubleshooting)
     - [13.1 Intel-specific Issues](#131-intel-specific-issues)
     - [13.2 AMD-specific Issues](#132-amd-specific-issues)
     - [13.3 Common Issues (Both Platforms)](#133-common-issues-both-platforms)
-14. [Quick Reference](#14-quick-reference)
+  - [14. Quick Reference](#14-quick-reference)
+    - [CLI Flags — Platform Decision Table](#cli-flags--platform-decision-table)
+    - [Key Verification Commands — Both Platforms](#key-verification-commands--both-platforms)
+    - [Environment Variables Summary](#environment-variables-summary)
 
 ---
 
 ## 1. Overview
 
-The Axelera Voyager SDK builds end-to-end AI inference pipelines running on the **Metis AIPU** (PCIe / M.2) together with host-side pre-processing and post-processing. To maximise throughput and minimise CPU load, the SDK offloads two categories of host-side work to dedicated hardware:
+The Axelera Voyager SDK builds end-to-end AI inference pipelines running on an **Axelera AIPU** together with host-side pre-processing and post-processing. To maximize throughput and minimize CPU load, the SDK offloads two categories of host-side work to dedicated hardware:
 
 | Accelerator | Host Hardware                                                              | Role in the Pipeline                                                                             |
 | ----------- | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
 | **VA-API**  | Intel iGPU (Quick Sync / `iHD`) · AMD Radeon iGPU (`radeonsi` Mesa driver) | Hardware video **decode**: H.264 / H.265 / AV1 / VP9 without consuming CPU cycles                |
-| **OpenCL**  | Intel iGPU / Arc dGPU · AMD Radeon iGPU (amdgpu)                           | GPU-accelerated image **pre-processing**: resize, colour conversion, normalisation, letterboxing |
+| **OpenCL**  | Intel iGPU / Arc dGPU · AMD Radeon iGPU (amdgpu)                           | GPU-accelerated image **pre-processing**: resize, color conversion, normalization, letterboxing |
 
 ---
 
@@ -72,10 +80,10 @@ The Axelera Voyager SDK builds end-to-end AI inference pipelines running on the 
         │  (dmabuf)
         ▼ OpenCL (Intel GPU  ─or─  AMD Radeon iGPU)
 [Image Pre-Processing]    ← AxTransform (OpenCL kernels)
-   resize · letterbox · colour convert · normalise
+   resize · letterbox · color convert · normalize
         │  (dmabuf)
         ▼
-[Metis AIPU Inference]    ← AxInference (Metis AIPU)
+[AIPU Inference]          ← AxInference (Axelera AIPU)
         │
         ▼ OpenCL (optional post-processing)
 [Application Output]
@@ -109,6 +117,7 @@ During **pipeline compilation** (`deploy.py`), the SDK inspects available hardwa
 - Kernel:
   - Ubuntu 22.04: ≥ 5.15 standard; ≥ 6.2 for Core Ultra / Meteor Lake (`linux-generic-hwe-22.04`)
   - Ubuntu 24.04: ≥ 6.8 standard; ≥ 6.12 for Lunar Lake Xe2 (`linux-generic-hwe-24.04`)
+  - Ubuntu 26.04: ≥ 7.0 standard
 
 ### 4.2 Required Packages — Intel
 
@@ -135,22 +144,24 @@ echo "deb [arch=amd64 signed-by=/usr/share/keyrings/intel-graphics.gpg] \
   https://repositories.intel.com/gpu/ubuntu noble client" | \
   sudo tee /etc/apt/sources.list.d/intel-gpu-noble.list
 
+# Ubuntu 26.04: Intel publishes no release for it yet; use Option A.
+
 sudo apt update && sudo apt install -y \
   intel-opencl-icd intel-level-zero-gpu level-zero \
   intel-media-va-driver-non-free libmfx1 libmfxgen1 \
   ocl-icd-opencl-dev clinfo vainfo intel-gpu-tools
 
-# Legacy driver for 6th–7th Gen (if iHD does not initialise)
+# Legacy driver for 6th–7th Gen (if iHD does not initialize)
 # sudo apt install -y i965-va-driver
 ```
 
 Set VA-API driver name if not auto-detected:
 
 ```bash
-# Gen8+ (Kaby Lake and later) — persistent
+# iHD: Broadwell (5th Gen) and later (persistent)
 echo 'export LIBVA_DRIVER_NAME=iHD' >> ~/.bashrc && source ~/.bashrc
 
-# Gen6–7 (Skylake / Kaby Lake early)
+# i965: older GPUs, or Skylake / Kaby Lake when iHD does not initialize
 # echo 'export LIBVA_DRIVER_NAME=i965' >> ~/.bashrc && source ~/.bashrc
 ```
 
@@ -172,7 +183,7 @@ sudo reboot
 | 12th–13th Gen (Alder/Raptor Lake)   | Gen12.2 Xe-LP        | 3.0       | iHD (non-free) |     ✓      |     ✗      | SR-IOV; HEVC 12bit                           |
 | Core Ultra 1st Gen (Meteor Lake)    | Gen12.5 Xe-LPG       | 3.0       | iHD (non-free) |     ✓      |     ✓      | NPU 3.5 (10 TOPS); kernel ≥ 6.2              |
 | Core Ultra 2nd Gen S/H (Arrow Lake) | Gen12.5 Xe-LPG       | 3.0       | iHD (non-free) |     ✓      |     ✓      | NPU 13 TOPS                                  |
-| Core Ultra 2nd Gen V (Lunar Lake)   | Xe2-LPG (Battlemage) | 3.0       | iHD (non-free) |     ✓      |     ✓      | VVC/H.266 HW; NPU 4 (48 TOPS); kernel ≥ 6.12 |
+| Core Ultra 2nd Gen V (Lunar Lake)   | Xe2-LPG              | 3.0       | iHD (non-free) |     ✓      |     ✓      | VVC/H.266 HW; NPU 4 (48 TOPS); kernel ≥ 6.12 |
 
 ---
 
@@ -217,7 +228,7 @@ See [Section 5.3](#53-opencl-runtime-options-for-amd-apu) for OpenCL (RustiCL) s
 
 Three OpenCL runtimes are available for AMD APU iGPUs. **Option 1 (Mesa RustiCL) is recommended** for all APU integrated graphics.
 
-#### Option 1: Mesa RustiCL ✅ Recommended
+#### Option 1: Mesa RustiCL (recommended)
 
 RustiCL is a modern OpenCL 3.0 implementation included in Mesa 23.1+. It is the recommended path for AMD APU iGPUs because ROCm does not officially support APU integrated graphics, and it requires no additional repositories on Ubuntu 24.04.
 
@@ -259,9 +270,9 @@ An alternative path using AMD's `amdgpu-install` tool with `--usecase=opencl --n
 | Ryzen 4000G / 4000U        | Renoir             | GCN 5 (Vega)     | VCN 2.2 | RustiCL 3.0 | radeonsi    |    ✗    |    ✗    | H.264/HEVC enc; VP9 dec                         |
 | Ryzen 5000G / 5000U        | Cezanne / Lucienne | GCN 5 (Vega)     | VCN 2.x | RustiCL 3.0 | radeonsi    |    ✗    |    ✗    | Last GCN-based APU                              |
 | Ryzen 6000U/H              | Rembrandt          | RDNA 2           | VCN 3.1 | RustiCL 3.0 | radeonsi    |    ✓    |    ✗    | First RDNA 2 APU; AV1 decode                    |
-| Ryzen 7000G (desktop)      | Raphael / Phoenix  | RDNA 2 (I/O die) | VCN 3.x | RustiCL 3.0 | radeonsi    |    ✓    |    ✗    | Small iGPU on I/O die                           |
+| Ryzen 7000 (desktop)       | Raphael            | RDNA 2 (I/O die) | VCN 3.x | RustiCL 3.0 | radeonsi    |    ✓    |    ✗    | Small iGPU on I/O die                           |
 | Ryzen 7040 / 7045HX        | Phoenix            | RDNA 3           | VCN 4.0 | RustiCL 3.0 | radeonsi    |    ✓    |    ✓    | AV1 encode; XDNA NPU; Ryzen AI                  |
-| Ryzen 8000G (desktop)      | Hawk Point         | RDNA 3           | VCN 4.0 | RustiCL 3.0 | radeonsi    |    ✓    |    ✓    | Radeon 760M–890M; XDNA NPU                      |
+| Ryzen 8000G (desktop)      | Hawk Point         | RDNA 3           | VCN 4.0 | RustiCL 3.0 | radeonsi    |    ✓    |    ✓    | Radeon 740M–780M; XDNA NPU                      |
 | Ryzen AI 300 (Strix Point) | Strix Point        | RDNA 3.5         | VCN 5.0 | RustiCL 3.0 | radeonsi    |    ✓    |    ✓    | XDNA 2 NPU (50 TOPS); kernel ≥ 6.10; Mesa 25.x+ |
 
 ---
@@ -324,7 +335,7 @@ Once `gstreamer1.0-vaapi` is installed, the following elements are available:
 | `vaapih264enc`   | Encoder        | H.264 hardware encode                         |
 | `vaapih265enc`   | Encoder        | H.265 hardware encode                         |
 | `vaapijpegenc`   | Encoder        | JPEG hardware encode                          |
-| `vaapipostproc`  | Filter         | Colour space conversion, scaling, deinterlace |
+| `vaapipostproc`  | Filter         | Color space conversion, scaling, deinterlace |
 | `vaapivideosink` | Sink           | VA-API accelerated display output             |
 
 Verify the plugin is loaded correctly:
@@ -338,7 +349,7 @@ gst-inspect-1.0 vaapih264dec
 gst-inspect-1.0 vaapipostproc
 ```
 
-If `gst-inspect-1.0 vaapi` returns nothing, `gstreamer1.0-vaapi` is not installed or the VA-API driver failed to initialise. Verify `vainfo` succeeds first (see [Section 11.3](#113-verify-va-api-is-available)).
+If `gst-inspect-1.0 vaapi` returns nothing, `gstreamer1.0-vaapi` is not installed or the VA-API driver failed to initialize. Verify `vainfo` succeeds first (see [Section 11.3](#113-verify-va-api-is-available)).
 
 ### 7.3 Ensuring vaapih264dec Is Selected by decodebin
 
@@ -385,7 +396,7 @@ GST_PLUGIN_FEATURE_RANK=vaapih264dec:257 \
 
 ---
 
-## 8. Automatic Detection Behaviour
+## 8. Automatic Detection Behavior
 
 By default, the Voyager SDK automatically detects available hardware accelerators at two points:
 
@@ -395,9 +406,10 @@ By default, the Voyager SDK automatically detects available hardware accelerator
 Detection probes:
 
 - **OpenCL:** queries `clGetPlatformIDs` for available platforms
-- **VA-API:** probes `/dev/dri/renderD128` and attempts VA driver initialisation — any driver that initialises successfully (Intel `iHD`, Intel `i965`, AMD `radeonsi`, …) is accepted; there is no vendor-specific filter
+- **Vulkan compute:** asks the operators' library whether a hardware Vulkan device (not a software one such as lavapipe) can run its kernels; checked only when OpenCL is not going to be used
+- **VA-API:** probes `/dev/dri/renderD128` and attempts VA driver initialization — any driver that initializes successfully (Intel `iHD`, Intel `i965`, AMD `radeonsi`, …) is accepted; there is no vendor-specific filter
 
-If a required accelerator is found, it is used automatically. If not found, the SDK falls back to CPU-based processing (higher CPU utilisation, lower throughput).
+If a supported accelerator is found, it is used automatically. Pre-processing runs on OpenCL when it is available, otherwise on Vulkan compute, otherwise on the CPU (higher CPU utilization, lower throughput), with a warning for each that is missing.
 
 ---
 
@@ -405,18 +417,26 @@ If a required accelerator is found, it is used automatically. If not found, the 
 
 ### 9.1 inference.py / deploy.py Flags
 
+> [!NOTE]
+> `inference.py` and `deploy.py` belong to the deprecated YAML pipeline flow. See
+> [Moving from YAML pipelines](../reference/pipeline-builder/README.md#moving-from-yaml-pipelines).
+
 | Flag                      | Effect                                                            |
 | ------------------------- | ----------------------------------------------------------------- |
 | `--auto-vaapi`            | Auto-detect VA-API _(default)_                                    |
 | `--enable-vaapi`          | Force-enable VA-API even if auto-detection gives a false negative |
 | `--disable-vaapi`         | Disable VA-API; fall back to CPU video decode                     |
 | `--auto-opencl`           | Auto-detect OpenCL _(default)_                                    |
-| `--enable-opencl`         | Force-enable OpenCL if auto-detection gives a false negative      |
-| `--disable-opencl`        | Disable OpenCL; fall back to CPU pre-processing                   |
+| `--enable-opencl`         | Force-enable OpenCL if auto-detection gives a false negative, including a CPU-only device; fails if there is no OpenCL device |
+| `--disable-opencl`        | Disable OpenCL; fall back to Vulkan compute if available, else CPU pre-processing |
+| `--auto-vulkan`           | Use Vulkan compute when OpenCL is not available _(default)_       |
+| `--enable-vulkan`         | Prefer Vulkan compute to OpenCL; fails if Vulkan compute cannot be used |
+| `--disable-vulkan`        | Never use Vulkan compute                                          |
 | `--auto-opengl`           | Auto-detect OpenGL for annotation rendering _(default)_           |
 | `--enable-opengl`         | Force-enable OpenGL rendering                                     |
 | `--disable-opengl`        | Use OpenCV for annotation rendering                               |
 | `--enable-hardware-codec` | Enable GStreamer hardware codec elements                          |
+| `--cl-platform NAME`      | Choose the OpenCL device; see [Section 12.3](#123-opencl-platform-conflicts-multi-gpu--mixed-vendor-systems) |
 
 ### 9.2 Common Usage Patterns by Platform
 
@@ -455,7 +475,7 @@ The SDK will detect the `radeonsi` VA-API driver via the `mesa-va-drivers` packa
 **AMD Ryzen APU host — CPU fallback (no GPU acceleration):**
 
 ```bash
-./inference.py yolov8s-coco media/video.mp4 --disable-vaapi --disable-opencl
+./inference.py yolov8s-coco media/video.mp4 --disable-vaapi --disable-opencl --disable-vulkan
 ```
 
 **deploy.py with explicit platform flags:**
@@ -479,7 +499,7 @@ from axelera.app.stream import create_inference_stream
 # Intel host — all auto-detect (recommended)
 stream = create_inference_stream(
     network="yolov5m-v7-coco-tracker",
-    sources=["media/traffic1_1080p.mp4"],
+    sources=["media/h265/traffic1_1080p.mp4"],
     pipe_type="gst",
     hardware_caps=config.HardwareCaps(
         vaapi=config.HardwareEnable.detect,    # Intel iHD driver
@@ -492,7 +512,7 @@ stream = create_inference_stream(
 # Requires: LIBVA_DRIVER_NAME=radeonsi and RUSTICL_ENABLE=radeonsi in environment
 stream = create_inference_stream(
     network="yolov5m-v7-coco-tracker",
-    sources=["media/traffic1_1080p.mp4"],
+    sources=["media/h265/traffic1_1080p.mp4"],
     pipe_type="gst",
     hardware_caps=config.HardwareCaps(
         vaapi=config.HardwareEnable.detect,    # AMD radeonsi (mesa-va-drivers)
@@ -504,7 +524,7 @@ stream = create_inference_stream(
 # AMD Ryzen APU host — OpenCL only (VA-API unavailable or problematic)
 stream = create_inference_stream(
     network="yolov5m-v7-coco-tracker",
-    sources=["media/traffic1_1080p.mp4"],
+    sources=["media/h265/traffic1_1080p.mp4"],
     pipe_type="gst",
     hardware_caps=config.HardwareCaps(
         vaapi=config.HardwareEnable.disable,
@@ -516,11 +536,12 @@ stream = create_inference_stream(
 # Any host — CPU fallback (no GPU acceleration)
 stream = create_inference_stream(
     network="yolov5m-v7-coco-tracker",
-    sources=["media/traffic1_1080p.mp4"],
+    sources=["media/h265/traffic1_1080p.mp4"],
     pipe_type="gst",
     hardware_caps=config.HardwareCaps(
         vaapi=config.HardwareEnable.disable,
         opencl=config.HardwareEnable.disable,
+        vulkan=config.HardwareEnable.disable,
         opengl=config.HardwareEnable.disable,
     ),
 )
@@ -528,7 +549,7 @@ stream = create_inference_stream(
 
 `HardwareEnable` values:
 
-| Value                           | Behaviour                               |
+| Value                           | Behavior                               |
 | ------------------------------- | --------------------------------------- |
 | `config.HardwareEnable.detect`  | Auto-detect _(default)_                 |
 | `config.HardwareEnable.enable`  | Force-enable (only for false negatives) |
@@ -655,21 +676,21 @@ A clean run with no errors confirms the full VA-API decode path is functional.
 
 **Step 5 — Confirm GPU activity during decode:**
 
-Run the GPU monitoring tool for your platform (see [Section 11.6](#116-monitor-gpu-utilisation)) in a separate terminal while Step 4 is executing. The Video / Decode utilisation should rise above the idle baseline. If it stays at 0%, the software decoder is being selected — apply the rank override in Step 2 and retry. See also [Section 12.2](#122-gstreamer-decoder-rank-conflict-on-ubuntu-2204).
+Run the GPU monitoring tool for your platform (see [Section 11.6](#116-monitor-gpu-utilization)) in a separate terminal while Step 4 is executing. The Video / Decode utilization should rise above the idle baseline. If it stays at 0%, the software decoder is being selected — apply the rank override in Step 2 and retry. See also [Section 12.2](#122-gstreamer-decoder-rank-conflict-on-ubuntu-2204).
 
 ### 11.5 Confirm Acceleration Is Active at Runtime
 
 ```bash
-./inference.py --loglevel INFO yolov8s-coco media/video.mp4 2>&1 | \
+./inference.py -v yolov8s-coco media/video.mp4 2>&1 | \
   grep -i "vaapi\|opencl\|accel\|WARNING"
 ```
 
-- Acceleration active: `Using VAAPI` or `OpenCL platform detected` in log output.
-- Acceleration absent / disabled: `WARNING: No OpenCL GPU devices found` or similar.
+- OpenCL active: a debug line such as `Found OpenCL GPU devices for platform ...` (`-v` raises the console level to DEBUG; `--loglevel` only sets the level of `--logfile`).
+- OpenCL absent or disabled: a warning such as `Failed to get OpenCL platforms` or `pyopencl not installed`, after which pre-processing falls back to Vulkan compute or the CPU.
 
 In the Python API, pass `log_level=logging_utils.DEBUG` to `create_inference_stream`.
 
-### 11.6 Monitor GPU Utilisation
+### 11.6 Monitor GPU Utilization
 
 **Intel host:**
 
@@ -701,25 +722,49 @@ During active OpenCL inference, the GPU busy percentage should be elevated above
 
 ### 12.1 VA-API Detection Is Vendor-Agnostic
 
-The SDK probes `/dev/dri/renderD128` and accepts any VA driver that initialises successfully — including the AMD `radeonsi` driver (`mesa-va-drivers`). There is no Intel-specific filter. On AMD hosts, ensure `LIBVA_DRIVER_NAME=radeonsi` is exported and `vainfo` succeeds before launching the SDK (see [Section 5.2](#52-required-packages--amd)).
+The SDK probes `/dev/dri/renderD128` and accepts any VA driver that initializes successfully — including the AMD `radeonsi` driver (`mesa-va-drivers`). There is no Intel-specific filter. On AMD hosts, ensure `LIBVA_DRIVER_NAME=radeonsi` is exported and `vainfo` succeeds before launching the SDK (see [Section 5.2](#52-required-packages--amd)).
 
 ### 12.2 GStreamer Decoder Rank Conflict on Ubuntu 22.04
 
-On Ubuntu 22.04, `vaapih264dec` and `avdec_h264` share the same `primary (256)` rank, making `decodebin`'s selection non-deterministic. **Symptom:** VA-API appears enabled but GPU utilisation stays at 0% during decode. **Fix:** set `GST_PLUGIN_FEATURE_RANK=vaapih264dec:257,...` before launching the SDK. Full setup and verification steps are in [Section 7.3](#73-ensuring-vaapih264dec-is-selected-by-decodebin).
+On Ubuntu 22.04, `vaapih264dec` and `avdec_h264` share the same `primary (256)` rank, making `decodebin`'s selection non-deterministic. **Symptom:** VA-API appears enabled but GPU utilization stays at 0% during decode. **Fix:** set `GST_PLUGIN_FEATURE_RANK=vaapih264dec:257,...` before launching the SDK. Full setup and verification steps are in [Section 7.3](#73-ensuring-vaapih264dec-is-selected-by-decodebin).
 
 ### 12.3 OpenCL Platform Conflicts (Multi-GPU / Mixed-Vendor Systems)
 
-If the system has multiple GPUs from different vendors (e.g. a Ryzen APU plus a discrete Radeon, or an Intel CPU with a PCIe Arc card), `clinfo` may list multiple OpenCL platforms. The Voyager SDK selects the OpenCL platform found during compilation. If the wrong platform is selected, the error reported is:
+If the system has multiple GPUs from different vendors (e.g., a Ryzen APU plus a discrete Radeon, or an Intel CPU with a PCIe Arc card), `clinfo` may list multiple OpenCL platforms. By default the SDK takes the first GPU device it finds, which may not be the one you want.
+
+Run [`axclvkinfo`](../reference/tools/axclvkinfo.md) to list every platform and device and see which one the SDK takes by default.
+
+Use `--cl-platform` to name the platform to use:
+
+| Value | Selects |
+| ----- | ------- |
+| `auto` (default), `gpu` | The first GPU device found, on any platform |
+| `cpu` | The first CPU device found. This is the only value that will select a CPU |
+| Anything else | The first GPU device on a platform whose name contains that text, matched case-insensitively |
+
+The text is matched against the platform name as `clinfo` reports it (see [Section 11.2](#112-verify-opencl-is-available)), so a distinctive fragment is enough:
+
+```bash
+./inference.py yolov8s-coco media/video.mp4 --cl-platform intel        # Intel(R) OpenCL Graphics
+./inference.py yolov8s-coco media/video.mp4 --cl-platform rusticl      # rusticl
+./inference.py yolov8s-coco media/video.mp4 --cl-platform "AMD Accel"  # AMD Accelerated Parallel Processing
+```
+
+If nothing matches, the error lists every platform with its devices and their types, which is usually enough to identify the right fragment:
 
 ```
-what(): No functional OpenCL platform of type '' found.
+No OpenCL platform name contains 'arc'. Available platforms:
+Intel(R) OpenCL Graphics: [Intel(R) UHD Graphics 770 (GPU)],
+Portable Computing Language: [cpu-haswell-... (CPU)].
 ```
 
-**Workaround options:**
+A platform that matches but offers no GPU device is reported separately, as `No usable OpenCL GPU device on any platform matching '...'`.
 
-- Use `--disable-opencl` to fall back to CPU processing as a safe baseline.
-- Check `/etc/OpenCL/vendors/` to see which ICD files are present. Disable platforms not in use by renaming their `.icd` files.
-- On AMD systems with both RustiCL and ROCm installed, ensure only the desired ICD is active.
+**Other options:**
+
+- Use `--disable-opencl --disable-vulkan` to fall back to CPU processing as a safe baseline.
+- Check `/etc/OpenCL/vendors/` to see which ICD files are present. Platforms not in use can be hidden by renaming their `.icd` files, though naming the wanted platform with `--cl-platform` is usually simpler.
+- On AMD systems with both RustiCL and ROCm installed, `--cl-platform rusticl` or `--cl-platform "AMD Accel"` picks between them without touching the ICD files.
 
 ### 12.4 Kernel Version Requirements
 
@@ -727,7 +772,7 @@ Kernel requirements per platform are listed in [Section 4.1](#41-system-requirem
 
 ### 12.5 ROCm Does Not Officially Support AMD APU iGPUs
 
-AMD's official ROCm documentation distinguishes discrete Radeon GPU workloads (officially supported) from Ryzen APU integrated graphics (not officially supported for ROCm). For APU iGPUs, use **Mesa RustiCL** (Option 1 in [Section 5.3](#53-opencl-runtime-options-for-amd-apu)). If ROCm is installed and the iGPU is not enumerated as a ROCm device, configure RustiCL as described in Section 5.3 or use `--disable-opencl` to fall back to CPU processing.
+AMD's official ROCm documentation distinguishes discrete Radeon GPU workloads (officially supported) from Ryzen APU integrated graphics (not officially supported for ROCm). For APU iGPUs, use **Mesa RustiCL** (Option 1 in [Section 5.3](#53-opencl-runtime-options-for-amd-apu)). If ROCm is installed and the iGPU is not enumerated as a ROCm device, configure RustiCL as described in Section 5.3 or use `--disable-opencl` to fall back to Vulkan compute, or to CPU processing where Vulkan is not available.
 
 ### 12.6 Mesa RustiCL vs. Clover
 
@@ -748,7 +793,7 @@ echo "manual" | sudo tee /sys/class/drm/card0/device/power_dpm_force_performance
 echo "5" | sudo tee /sys/class/drm/card0/device/pp_power_profile_mode
 ```
 
-To apply persistently at boot, add these commands to a systemd `ExecStart` service or `/etc/rc.local`.
+To apply persistently at boot, run these commands from a systemd service unit (as its `ExecStart`) or from `/etc/rc.local`.
 
 ---
 
@@ -832,7 +877,7 @@ ls /usr/lib/x86_64-linux-gnu/dri/radeonsi_drv_video.so
 **Voyager SDK: `WARNING: Failed to get OpenCL platforms` on AMD host:**
 
 1. Confirm `RUSTICL_ENABLE=radeonsi` is exported before launching the SDK.
-2. Immediate workaround: `--disable-opencl` (CPU fallback).
+2. Immediate workaround: `--disable-opencl` (Vulkan compute if available, else CPU).
 3. If ROCm is installed alongside RustiCL, check `/etc/OpenCL/vendors/` for conflicting ICD files.
 
 **Strix Point / RDNA 3.5: `gfx1150 not recognised` in LLVM:**
@@ -847,7 +892,7 @@ vainfo --display drm --device /dev/dri/renderD128
 
 ### 13.3 Common Issues (Both Platforms)
 
-**"No functional OpenCL platform of type '' found" (Voyager SDK runtime error):**
+**"No usable OpenCL GPU device found" or "No OpenCL platform name contains '...'" (Voyager SDK runtime error):**
 
 1. Run `clinfo -l` to verify at least one platform is visible.
 2. Confirm the user is in the `render` group.
@@ -857,10 +902,10 @@ vainfo --display drm --device /dev/dri/renderD128
 
 **Disabling OpenCL improves throughput unexpectedly:**
 
-On some systems, failed or inefficient GPU dispatch hurts pipeline performance more than it helps. Adding `--enable-hardware-codec` alongside `--disable-opencl` often recovers throughput by offloading codec work to the hardware decoder:
+On some systems, failed or inefficient GPU dispatch hurts pipeline performance more than it helps. Adding `--enable-hardware-codec` alongside `--disable-opencl --disable-vulkan` often recovers throughput by offloading codec work to the hardware decoder:
 
 ```bash
-./inference.py --disable-opencl --enable-hardware-codec yolov8s-coco media/video.mp4
+./inference.py --disable-opencl --disable-vulkan --enable-hardware-codec yolov8s-coco media/video.mp4
 ```
 
 **Multiple OpenCL platforms and wrong one selected:**
@@ -880,7 +925,8 @@ See [Section 12.3](#123-opencl-platform-conflicts-multi-gpu--mixed-vendor-system
 | AMD Ryzen APU (VA-API + OpenCL available) | _(no flags — auto-detect)_         |
 | AMD Ryzen APU (VA-API unavailable)        | `--disable-vaapi`                  |
 | AMD Ryzen APU (OpenCL unavailable)        | `--disable-opencl`                 |
-| Any host — CPU only fallback              | `--disable-vaapi --disable-opencl` |
+| Any host — CPU only fallback              | `--disable-vaapi --disable-opencl --disable-vulkan` |
+| Prefer Vulkan compute to OpenCL           | `--enable-vulkan`                  |
 | Troubleshooting OpenCL conflict           | `--disable-opencl`                 |
 | Troubleshooting VA-API conflict           | `--disable-vaapi`                  |
 
@@ -923,10 +969,10 @@ GST_DEBUG=decodebin:5 \
 gst-launch-1.0 filesrc location=test_fhd_h264.mp4 ! \
   decodebin ! fakesink sync=false 2>&1 | grep -iE "vaapi|avdec|selected|adding"
 
-# GPU utilisation — Intel
+# GPU utilization — Intel
 sudo intel_gpu_top
 
-# GPU utilisation — AMD
+# GPU utilization — AMD
 watch -n 1 cat /sys/class/drm/card0/device/gpu_busy_percent
 # or: radeontop
 ```

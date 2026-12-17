@@ -58,8 +58,10 @@ class DecodeYoloPose(AxOperator):
         super()._post_init()
 
     def __del__(self):
-        if self._tmp_labels is not None and self._tmp_labels.exists():
-            self._tmp_labels.unlink()
+        # __init__ may have raised before _post_init set it
+        tmp_labels = getattr(self, '_tmp_labels', None)
+        if tmp_labels is not None and tmp_labels.exists():
+            tmp_labels.unlink()
 
     def configure_model_and_context_info(
         self,

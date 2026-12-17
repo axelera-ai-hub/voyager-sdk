@@ -267,9 +267,6 @@ class ModelCollection(
             'customers',
             'reference',
             'tutorial',
-            'llm_local',
-            'llm_cards',
-            'llm_zoo',
         ],
     )
 ):
@@ -286,42 +283,24 @@ def get_model_details(
     model_cards_only: bool = False,
     check_customer_models: bool = False,
     apply_framework_dir: bool = True,
-    llm_in_model_cards: bool = False,
 ) -> ModelCollection:
     prefix = str(config.env.framework) + '/' if apply_framework_dir else ""
     model_cards = get_models(f"{prefix}ax_models/model_cards", "mc-")
     model_customers = get_models(f"{prefix}customers", "")
-    model_llm_local = get_models(f"{prefix}ax_models/llm", "")
-    model_llm_zoo = get_models(f"{prefix}ax_models/zoo/llm", "")
-    model_llm_cards = get_models(f"{prefix}ax_models/model_cards/llm", "mc-")
-    # Remove LLMs from model_cards if not requested
-    if not llm_in_model_cards:
-        llm_card_names = {m[0] for m in model_llm_cards}
-        model_cards = [m for m in model_cards if m[0] not in llm_card_names]
     if model_cards_only:
         customer_cards = []
         if check_customer_models:
             customer_cards = [card for card in model_customers if 'internal-model-card' in card[2]]
-        return ModelCollection(
-            [],
-            [],
-            model_cards,
-            customer_cards,
-            [],
-            [],
-            model_llm_local,
-            model_llm_cards,
-            model_llm_zoo,
-        )
+        return ModelCollection([], [], model_cards, customer_cards, [], [])
 
     model_reference = get_models("ax_models/reference", "")
     model_tutorial = get_models("ax_models/tutorials", "")
     model_local = get_models(
         "ax_models",
         "",
-        exclude_dirs=["zoo", "model_cards", "customers", "reference", "tutorials", "llm"],
+        exclude_dirs=["zoo", "model_cards", "customers", "reference", "tutorials"],
     )
-    model_zoo = get_models(f"{prefix}ax_models/zoo", "", exclude_dirs=["llm"])
+    model_zoo = get_models(f"{prefix}ax_models/zoo", "")
     return ModelCollection(
         local=model_local,
         zoo=model_zoo,
@@ -329,9 +308,6 @@ def get_model_details(
         customers=model_customers,
         reference=model_reference,
         tutorial=model_tutorial,
-        llm_local=model_llm_local,
-        llm_cards=model_llm_cards,
-        llm_zoo=model_llm_zoo,
     )
 
 
@@ -363,11 +339,6 @@ def gen_model_help():
     print_model_help(model_collection.tutorial, "TUTORIALS")
     print_model_help(model_collection.reference, "REFERENCE APPLICATION PIPELINES")
     print_model_help(model_collection.customers, "CUSTOMER MODELS")
-    if model_collection.llm_local or model_collection.llm_cards or model_collection.llm_zoo:
-        print_model_help(
-            model_collection.llm_local + model_collection.llm_cards + model_collection.llm_zoo,
-            "LARGE LANGUAGE MODELS (LLM)",
-        )
 
     print_header()
     print_newline()
@@ -376,10 +347,7 @@ def gen_model_help():
         "- Model names ending with '-onnx' mean the model was converted from an ONNX input model."
     )
     print_wrapped_line(
-        "- Model names ending with '-static' mean the model is statically compiled by Axelera R&D tools and does not support redeployment with custom weights."
-    )
-    print_wrapped_line(
-        "- If a model name does not end with either, it is from a native training framework such as PyTorch or TensorFlow."
+        "- If a model name does not end with '-onnx', it is from a native training framework such as PyTorch or TensorFlow."
     )
     print_header()
 
@@ -485,7 +453,6 @@ def network_yaml_info(
     model_cards_only: bool = False,
     check_customer_models: bool = False,
     apply_framework_dir: bool = True,
-    llm_in_model_cards: bool = True,  # this replaces `not model_cards_only` in initial implementation
     include_collections: list[str] | None = None,
 ):
     """Get network YAML information for specified model collections.
@@ -495,13 +462,12 @@ def network_yaml_info(
         check_customer_models: If True, include customer model cards when model_cards_only is True
         apply_framework_dir: If True, prepend AXELERA_FRAMEWORK to paths
         include_collections: List of collections to include. If None, includes all.
-                           Valid values: ['local', 'zoo', 'cards', 'customers', 'reference', 'tutorial', 'llm_local', 'llm_cards', 'llm_zoo']
+                           Valid values: ['local', 'zoo', 'cards', 'customers', 'reference', 'tutorial']
     """
     model_collection = get_model_details(
         model_cards_only,
         check_customer_models,
         apply_framework_dir,
-        llm_in_model_cards,
     )
 
     if model_cards_only:

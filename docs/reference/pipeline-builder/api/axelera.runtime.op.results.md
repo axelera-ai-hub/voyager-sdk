@@ -18,8 +18,7 @@ perform the final step of wrapping numeric data into domain objects.
 Note: These wrappers are optional. Without them, your pipeline returns raw numpy arrays
 which you can inspect, process, or pass to other tools directly. Reasons to use the
 wrappers: they enable cascade pipelines (op.for_each + op.crop_roi read the typed bbox
-attribute), accuracy measurement tools, and high-performance rendering via the draw()
-method -- all planned or available features.
+attribute), accuracy measurement, and rendering through the draw() method.
 
 ## Summary
 
@@ -33,6 +32,7 @@ method -- all planned or available features.
 | [AxPose](#axpose) | Convert pose detection array to list of PoseObject instances. |
 | [AxSegmentation](#axsegmentation) | Convert segmentation data to list of SegmentedObject instances. |
 | [AxSemanticSegmentation](#axsemanticsegmentation) | Convert a model output tensor to a SemanticSegmentation instance. |
+| [ToBoxes](#toboxes) | Describe raw rows by their box, so a cascade can run over them. |
 
 ---
 
@@ -56,7 +56,7 @@ list[Classification].
 # Pattern 1: All classes (less common)
 op.seq(op.load('model'), op.ax_classification(...))
 
-# Pattern 2: Top-k classes -- op.unpack spreads top_k's (values, indices)
+# Pattern 2: Top-k classes; op.unpack spreads top_k's (values, indices)
 op.seq(
     op.load('model'),
     op.top_k(k=5),              # -> (values, indices)
@@ -88,7 +88,7 @@ result is not 2D (e.g., a 3-channel model output).
 ```python
 op.seq(
     op.color_convert('RGB', 'BGR'),
-    op.resize((224, 224)),
+    op.resize(width=224, height=224),
     op.totensor(),
     op.load('fastdepth-nyudepthv2-onnx.axm'),
     op.ax_depth_map(),
@@ -193,6 +193,8 @@ in NORMALIZED [0,1] space and returns a list[OrientedObject].
 
 ```python
 op.seq(
+    op.letterbox(1024, 1024),
+    op.to_tensor(),
     op.load('yolo11n-obb.axm'),
     op.decode_obb(num_classes=15),
     op.nms(box_format='xywhr', iou_metric='probiou'),
@@ -272,6 +274,8 @@ a list[SegmentedObject].
 ```python
 # Explicit segmentation pipeline with tuple data flow
 op.seq(
+    op.letterbox(640, 640),
+    op.to_tensor(),
     op.load('yolov8n-seg'),
     op.decode_segmentation(algo='yolov8', num_classes=80),
     op.par(op.seq(op.itemgetter(0), op.nms()), op.itemgetter(1)),
@@ -306,8 +310,8 @@ Convert a model output tensor to a SemanticSegmentation instance.
 Squeezes all size-1 dimensions from the model output and validates the
 result is a 2D (H, W) class map. Casts to uint8 (class ids must be < 256);
 the class_map_mask renderer modulo-indexes into its palette so every uint8
-value maps to a colour. Raises ValueError if the squeezed result is not 2D
-(e.g. a raw logits tensor before ArgMax) or if a class id is >= 256.
+value maps to a color. Raises ValueError if the squeezed result is not 2D
+(e.g., a raw logits tensor before ArgMax) or if a class id is >= 256.
 
 Only single-image inference (batch N == 1) is supported: a batched
 (N>1, ...) output squeezes to a 3D (N, H, W) and fails the 2D check.
@@ -319,12 +323,57 @@ op.seq(
     op.color_convert('RGB'),
     op.resize(width=1024, height=1024),
     op.to_tensor(),
-    op.load('yolo26n-sem-cityscapes-logits.axm'),     # -> (1, num_classes, H, W) logits
-    op.decode_semantic_segmentation(num_classes=19),  # -> (1, H, W) class map
-    op.ax_semantic_segmentation(),            # -> SemanticSegmentation
+    op.load('yolo26n-sem-cityscapes-logits.axm'),  # -> (1, num_classes, H, W) logits
+    op.argmax(axis=1),                             # -> (1, H, W) class map
+    op.ax_semantic_segmentation(),                 # -> SemanticSegmentation
 )
 ```
 
 An export that reduces the class axis in its own graph loads as
-`(1, H, W)` uint8 instead, and this op squeezes that to `(H, W)` rather
-than argmaxing it. `yolo26n-sem.axm` is such a build.
+`(1, H, W)` uint8 instead and needs no argmax: this op squeezes it to `(H, W)`.
+`yolo26n-sem.axm` is such a build.
+
+---
+
+### ToBoxes
+
+**Alias:** `to_boxes`
+
+Describe raw rows by their box, so a cascade can run over them.
+
+The array route into `op.for_each`: the rows stay the caller's numpy, and
+each becomes a `BoxedRow` that carries its frame box, as a result object
+does. `op.for_each` places what its body builds in that box, and
+`op.crop_roi()` cuts it. Use it where the result objects of
+`op.ax_detection()` would carry nothing you need; otherwise prefer those.
+
+The rows must already be normalized frame coordinates: put
+`op.to_image_space()` before it. Inside an `op.for_each` body the boxes
+compose into the item's region, as `op.ax_detection()` does.
+
+**Args:**
+
+- **columns**: The four columns of each row that hold its box.
+- **format**: How those columns spell the box: XYXY, XYWH (center) or LTWH.
+
+**Examples:**
+
+```python
+op.seq(
+    op.letterbox(640, 640),
+    op.to_tensor(),
+    op.load('yolov8n-coco.axm'),
+    op.decode_detections(algo='yolov8', num_classes=80),
+    op.nms(),
+    op.to_image_space(),
+    op.to_boxes(columns=(0, 1, 2, 3)),
+    op.for_each('labels', op.crop_roi(), classifier),
+)
+# Input: image -> Output: (list[BoxedRow], list of classifier results)
+```
+
+**Constructor:**
+
+```python
+__init__(columns: tuple[int, ...] = (0, 1, 2, 3), format: CoordFormat = CoordFormat.XYXY)
+```

@@ -39,6 +39,10 @@ struct event_queue {
   std::queue<delayed_event> queue;
 };
 
+//  Removes and returns the events queued before the next end marker, leaving
+//  the events of later frames still in flight in the queue.
+std::queue<delayed_event> take_next_frame_events(event_queue &events);
+
 class GstAxStreamSelect;
 
 struct _GstAxInferenceNet {
@@ -47,9 +51,14 @@ struct _GstAxInferenceNet {
   std::unique_ptr<Ax::InferenceNet> net;
   std::unique_ptr<Ax::InferenceNetProperties> properties;
   std::unique_ptr<event_queue> event_queue;
-  bool at_eos = false;
-  gboolean loop = false;
+  std::atomic<bool> at_eos = false;
+  std::atomic<bool> loop = false;
+  std::atomic<bool> loop_seeking = false;
+  //  Set while a rewind is seeking when a pad it has already flushed reaches EOS again.
+  bool rewind_again = false;
   std::unique_ptr<std::unordered_set<GstPad *>> flushing_pads;
+  //  The pads the rewind in progress has flushed.
+  std::unique_ptr<std::unordered_set<GstPad *>> rewound_pads;
   std::unique_ptr<std::mutex> flushing_mutex;
   std::unique_ptr<GstAxStreamSelect> stream_select;
   std::unique_ptr<Ax::Logger> logger;

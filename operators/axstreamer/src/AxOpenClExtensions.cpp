@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <iostream>
@@ -206,6 +207,31 @@ device_supports_dmabuf_import(cl_platform_id platform, cl_device_id device)
   (void) device;
   return false;
 #endif
+}
+
+bool
+dmabuf_import_crashes_driver(const std::string &platform_name, const std::string &driver_version)
+{
+  if (platform_name.find("Intel(R) OpenCL Graphics") == std::string::npos) {
+    return false;
+  }
+  int major = 0, minor = 0;
+  if (std::sscanf(driver_version.c_str(), "%d.%d", &major, &minor) != 2) {
+    return false;
+  }
+  return major < 26 || (major == 26 && minor < 14);
+}
+
+bool
+fp16_usable(cl_device_fp_config half_fp_config, const std::string &platform_name)
+{
+  //  PoCL's builtin library (7.2) lacks most saturating and rounding
+  //  conversions from half to an integer, which the fp16 kernels use, so
+  //  they fail to link there.
+  if (platform_name.find("Portable Computing Language") != std::string::npos) {
+    return false;
+  }
+  return half_fp_config != 0 && !(half_fp_config & CL_FP_SOFT_FLOAT);
 }
 
 bool

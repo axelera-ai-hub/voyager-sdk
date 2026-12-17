@@ -1,4 +1,6 @@
-
+---
+title: "Basic Usage Tutorial: axelera.runtime Low-Level API"
+---
 # Basic Usage Tutorial: axelera.runtime Low-Level API
 
 ## Introduction
@@ -42,9 +44,9 @@ This tutorial explains the building blocks of `axelera.runtime` - the objects yo
 ## Prerequisites
 
 - Completed the [Quick Start guide](axruntime-python-quickstart.md)
-- SDK installed and virtual environment activated (`source venv/bin/activate`)
-- Compiled model available (e.g., `build/resnet50-imagenet-onnx/model.json`)
-  - You can download pre-compiled model with (`axdownloadmodel resnet50-imagenet-onnx`)
+- SDK installed and virtual environment activated (`source venv_<version>/bin/activate`)
+- Compiled model available (e.g., `build/resnet50-imagenet-onnx/resnet50-imagenet-onnx/1/model.json`)
+  - You can download the pre-compiled model with `axdownloadmodel resnet50-imagenet-onnx`
 
 ---
 
@@ -99,7 +101,7 @@ Before diving into the walkthrough, understand these two critical concepts that 
 
 ### Understanding Padding and Quantization
 
-The Axelera Metis AIPU performs inference using INT8 quantized models with hardware-aligned tensors. When using the low-level API, you must handle these transformations manually (higher-level APIs do this automatically).
+The Axelera AIPU performs inference using INT8 quantized models with hardware-aligned tensors. When using the low-level API, you must handle these transformations manually (higher-level APIs do this automatically).
 
 #### The Pipeline
 
@@ -111,7 +113,7 @@ Float32 Input → Pre-processing → Quantize → INT8 → Pad → INT8 Padded I
 Float32 Output ← Post-processing ← Dequantize ← Depad ← INT8 Padded Output
 ```
 
-Here, pre-processing and post-processing include the normal pre- or post-processing you would do for this model on any platform, in addition to any operations contained in the [pre- or post-amble ONNX graph](postamble-processing.md). 
+Here, pre-processing and post-processing include the normal pre- or post-processing you would do for this model on any platform, in addition to any operations contained in the [pre- or post-amble ONNX graph](postamble-processing.md).
 
 **Axelera-Required Processing:**
 1. **Input**: Quantize (FP32 → INT8) then Pad (add channel alignment)
@@ -148,13 +150,13 @@ result = (depadded.astype(np.float32) - output_info.zero_point) * output_info.sc
 Understanding how batch size relates to hardware utilization is crucial for performance.
 
 **Key facts:**
-- One Metis device has **4 AIPU cores**
+- One device has **4 AIPU cores** on Metis and **8** on Europa (read it from `DeviceInfo.subdevice_count`)
 - Batch size is **fixed at compile time** (check `model.inputs()[0].shape[0]`)
 - A model with batch_size=N uses **N cores per inference**
 
-**The formula:** `num_instances = 4 cores // batch_size`
+**The formula:** `num_instances = aipu_cores // batch_size`
 
-**Examples:**
+**Examples (on a 4-core Metis device; on Europa, with 8 cores, each row has twice the instances):**
 | Batch Size | Num Instances | Cores Used | Behavior |
 |------------|---------------|------------|----------|
 | 1 | 4 | 4 | Process images individually across 4 parallel instances |
@@ -166,7 +168,10 @@ Understanding how batch size relates to hardware utilization is crucial for perf
 - More instances = more parallelism = better CPU utilization while waiting for AIPU
 - See [Worker Thread Pattern](#step-6-running-inference-with-worker-threads) for details
 
-**Example code:** See [`axruntime_yolo11.py:356-384`](../../../examples/axruntime/python/axruntime_yolo11.py#L356-L384) for the calculation pattern.
+**Example code:** See the `num_instances` calculation in [`initialize_model()` in axruntime_yolo11.py](../../../examples/axruntime/python/axruntime_yolo11.py#L382-L397) for the pattern.
+
+> [!NOTE]
+> The example scripts assume a Metis device. `axruntime_yolo11.py` defaults `--aipu-cores` to 4 and does not read `DeviceInfo.subdevice_count`, so on a Europa device pass `--aipu-cores 8` to use the whole device. `axruntime_quickstart.py` reserves `batch_size` cores on either generation.
 
 ---
 
@@ -195,7 +200,7 @@ Your model directory typically contains:
 - `manifest.json` - Tensor quantization parameters
 - Model weights and compiled binary
 
-For a complete initialization function with detailed step-by-step comments, see [`initialize_model()` in axruntime_yolo11.py](../../../examples/axruntime/python/axruntime_yolo11.py#L286-L467).
+For a complete initialization function with detailed step-by-step comments, see [`initialize_model()` in axruntime_yolo11.py](../../../examples/axruntime/python/axruntime_yolo11.py#L298-L475).
 
 ### Step 2: Understanding TensorInfo
 
@@ -222,7 +227,7 @@ LOG.info(f"Input quantization: scale={input_info.scale}, zero_point={input_info.
 | `scale` | Quantization scale factor | `0.003921` |
 | `zero_point` | Quantization zero point | `0` |
 | `dtype` | Data type (always `np.int8` for quantized) | `int8` |
-| `size` | Total size in bytes | `150528` |
+| `size` | Total size in bytes, padding included | `200704` |
 
 **Why two shapes?**
 - `unpadded_shape`: The actual image dimensions (what you resize to)
@@ -247,7 +252,7 @@ for i in range(num_instances):
 
 **Critical concept: Batch size and model instances**
 
-The batch size (read from the model info) determines how many ModelInstances we create using the formula `num_instances = aipu_cores / batch_size`. With batch_size=1 and 4 cores, we create 4 ModelInstances. See [Batch Size, AIPU Cores, and num_instances](#batch-size-aipu-cores-and-num_instances) for details on different batch sizes.
+The batch size (read from the model info) determines how many ModelInstances we create using the formula `num_instances = aipu_cores / batch_size`. With batch_size=1 and 4 cores (a Metis device), we create 4 ModelInstances; on an 8-core Europa device, 8. See [Batch Size, AIPU Cores, and num_instances](#batch-size-aipu-cores-and-num_instances) for details on different batch sizes.
 
 **Parameters explained:**
 - `device=None`: Auto-select an available device
@@ -271,7 +276,7 @@ for i, conn in enumerate(connections):
 **Parameters explained:**
 - `model`: The Model object to instantiate
 - `num_sub_devices`: Number of AIPU cores for this instance (matches batch_size)
-- `aipu_cores`: L2 memory allocation (1 core = 25% of device's L2 memory). Should match num_sub_devices.
+- `aipu_cores`: L2 memory allocation (1 core = 25% of the device's L2 memory on Metis, 12.5% on Europa). Should match num_sub_devices.
 
 **Key points:**
 
@@ -308,7 +313,7 @@ Preprocessing splits into two parts:
 3. **Padding**: Add hardware channel alignment
 4. **Preamble graph** (if your model has one): Some models have compiler-extracted preprocessing operations
 
-See [Quick Start - Preprocessing](axruntime-python-quickstart.md#1-preprocessing) for the complete pattern, or [`preprocess_yolo_detection()` in yolo_utils.py](../../../examples/axruntime/python/utils/yolo_utils.py#L58-L103) for a production implementation with YOLO models. For preamble/postamble graphs, see [ONNX Postamble Processing](postamble-processing.md).
+See [Quick Start - Preprocessing](axruntime-python-quickstart.md#1-preprocessing) for the complete pattern, or [`preprocess_yolo_detection()` in yolo_utils.py](../../../examples/axruntime/python/utils/yolo_utils.py#L145-L189) for a production implementation with YOLO models. For preamble/postamble graphs, see [ONNX Postamble Processing](postamble-processing.md).
 
 ### Step 6: Running Inference with Worker Threads
 
@@ -316,7 +321,7 @@ The examples use a worker thread pattern for maximum performance. The call to `i
 
 **Worker thread implementation:**
 
-The [`InferenceWorker`](../../../examples/axruntime/python/axruntime_quickstart.py#L47-L70) class creates a dedicated thread for each ModelInstance:
+The [`InferenceWorker` class in axruntime_quickstart.py](../../../examples/axruntime/python/axruntime_quickstart.py#L51-L79) creates a dedicated thread for each ModelInstance:
 - Each worker has its own input and output queues
 - The worker's `run()` method loops continuously, calling `instance.run()` (the blocking inference call)
 - While one worker waits for inference, the OS scheduler can run other workers
@@ -332,7 +337,7 @@ See [Quick Start - Run Inference](axruntime-python-quickstart.md#2-run-inference
 2. **Steady state**: For each new frame, collect one result then submit the new frame
 3. **Drain**: After all frames submitted, collect the remaining N results
 
-This overlaps preprocessing (CPU) with inference (AIPU) for 2-3x throughput improvement. See [`run_realtime_inference()` in axruntime_yolo11.py](../../../examples/axruntime/python/axruntime_yolo11.py#L470-L552) for the complete implementation with detailed comments.
+This overlaps preprocessing (CPU) with inference (AIPU) for 2-3x throughput improvement. See [`run_realtime_inference()` in axruntime_yolo11.py](../../../examples/axruntime/python/axruntime_yolo11.py#L478-L625) for the complete implementation with detailed comments.
 
 **Why round-robin collection preserves order:** Each worker only processes its assigned frames (Worker 0: frames 0,4,8... Worker 1: frames 1,5,9...), so polling workers in order (0→1→2→3→0...) reconstructs the original submission order.
 
@@ -353,9 +358,9 @@ To check if your model has a postamble graph, look for `postprocess_graph.onnx` 
 **General Postprocessing** (same as any AI framework):
 5. **Model-specific operations**: NMS for detection, argmax for classification, etc.
 
-See [Quick Start - Postprocessing](axruntime-python-quickstart.md#2-postprocessing) for the complete pattern, or [`postprocess_yolo_detection()` in yolo_utils.py](../../../examples/axruntime/python/utils/yolo_utils.py#L252-L303) for a production implementation. Our examples provide helper functions for all Axelera-required processing steps.
+See [Quick Start - Postprocessing](axruntime-python-quickstart.md#2-postprocessing) for the complete pattern, or [`postprocess_yolo_detection()` in yolo_utils.py](../../../examples/axruntime/python/utils/yolo_utils.py#L339-L400) for a production implementation. Our examples provide helper functions for all Axelera-required processing steps.
 
-**Note on YOLO11 Postamble Graph:** The YOLO11 model has a postamble graph containing the detection head operations (DFL for box regression, sigmoid activation for classification, and box coordinate transformations). The [`axruntime_yolo11.py`](../../../examples/axruntime/python/axruntime_yolo11.py) example implements these postamble operations manually in [`yolo_utils.decode_yolo_detections()`](../../../examples/axruntime/python/utils/yolo_utils.py#L111-L192), while [`axruntime_yolo11_onnxruntime.py`](../../../examples/axruntime/python/axruntime_yolo11_onnxruntime.py) uses ONNX Runtime to execute the postamble graph automatically. Both approaches produce identical results - the manual approach gives more control, while ONNX Runtime is simpler. See the [Post-Processing with ONNX Postamble Graphs](postamble-processing.md) guide for details.
+**Note on YOLO11 Postamble Graph:** The YOLO11 model has a postamble graph containing the detection head operations (DFL for box regression, sigmoid activation for classification, and box coordinate transformations). The [`axruntime_yolo11.py`](../../../examples/axruntime/python/axruntime_yolo11.py) example implements these postamble operations manually in [`decode_yolo_detections()` in yolo_utils.py](../../../examples/axruntime/python/utils/yolo_utils.py#L192-L272), while [`axruntime_yolo11_onnxruntime.py`](../../../examples/axruntime/python/axruntime_yolo11_onnxruntime.py) uses ONNX Runtime to execute the postamble graph automatically. Both approaches produce identical results - the manual approach gives more control, while ONNX Runtime is simpler. See the [Post-Processing with ONNX Postamble Graphs](postamble-processing.md) guide for details.
 
 **Cleanup:**
 
@@ -382,7 +387,7 @@ Using a Python context manager ensures all resources are freed, even if an excep
 
 ### Context Manager Pattern
 
-**Recommended:** Always use the `with` statement for Context. This has the following advantages of automatic cleanup, even if exceptions occur.
+**Recommended:** Always use the `with` statement for Context. This guarantees cleanup, even if an exception occurs.
 
 ```python
 with Context() as ctx:
@@ -452,7 +457,7 @@ Now that you understand the basics, explore the task-based guides:
 
 **Multi-Model Applications:**
 - **[Cascaded Pipelines](cascaded-pipelines.md)** - Running multiple models in sequence
-- **[Multiple Devices](multiple-devices.md)** - Scaling across multiple Metis devices
+- **[Multiple Devices](multiple-devices.md)** - Scaling across multiple Axelera AI devices
 
 **Advanced Topics:**
 - **[ONNX Postamble Processing](postamble-processing.md)** - Using compiler-extracted post-processing graphs

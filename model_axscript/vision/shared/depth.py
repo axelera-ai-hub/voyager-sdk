@@ -55,6 +55,25 @@ def prepare(image, config):
     return preprocess(image, config)
 
 
+def undo_prepare(depth, image, config):
+    """The depth map stretched back over `image`, undoing the stretch `prepare` applies.
+
+    Every depth source's processor stretches the whole frame to the square the artifact was
+    compiled at, so stretching the map back gives every ground-truth pixel a prediction.
+    Bilinear at half-pixel centres, as `F.interpolate(align_corners=False)` resamples.
+    """
+    import numpy as np
+    import torch
+
+    width, height = image.size
+    planes = torch.as_tensor(np.asarray(depth, dtype=np.float32))
+    planes = planes.reshape(1, 1, *planes.shape[-2:])
+    resized = torch.nn.functional.interpolate(
+        planes, size=(height, width), mode="bilinear", align_corners=False
+    )
+    return resized[0, 0].numpy()
+
+
 def infer(device, prepared):
     """The `(1, H, W)` depth map for one prepared input, on the loaded device."""
     return device.encode(prepared)

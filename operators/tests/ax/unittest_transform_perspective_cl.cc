@@ -1,8 +1,6 @@
 // Copyright Axelera AI, 2024
 #include "unittest_ax_common.h"
 
-extern bool has_opencl_platform();
-
 namespace
 {
 class ColorFormatFixture : public ::testing::TestWithParam<FormatParam>
@@ -18,7 +16,7 @@ INSTANTIATE_TEST_SUITE_P(PerspectiveTestSuite, ColorFormatFixture,
 TEST_P(ColorFormatFixture, color_fusing_test)
 {
   FormatParam format = GetParam();
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -80,7 +78,7 @@ TEST_P(ColorFormatFixture, color_fusing_test)
 
 TEST(perspective_cl, identity_test)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -101,9 +99,40 @@ TEST(perspective_cl, identity_test)
   EXPECT_TRUE(in_buf == out_buf);
 }
 
+//  GRAY written as RGBA is opaque grey, fill included, on OpenCL as on Vulkan:
+//  the sampler used to widen a lone grey byte to all four channels, alpha too.
+TEST(perspective_cl, gray_to_rgba_is_opaque)
+{
+  if (!have_backend_for_cl_operators()) {
+    GTEST_SKIP();
+  }
+  std::unordered_map<std::string, std::string> input = {
+    { "matrix", "1.0,0.0,-2.0,0.0,1.0,-2.0,0.0,0.0,1.0" },
+  };
+
+  auto xform = Ax::LoadTransform("perspective_cl", input);
+  std::vector<uint8_t> in_buf(4 * 4);
+  std::iota(in_buf.begin(), in_buf.end(), 1);
+  std::vector<uint8_t> out_buf(4 * 4 * 4, 0);
+
+  auto in = AxVideoInterface{ { 4, 4, 4, 0, AxVideoFormat::GRAY8 }, in_buf.data() };
+  auto out = AxVideoInterface{ { 4, 4, 4 * 4, 0, AxVideoFormat::RGBA }, out_buf.data() };
+  Ax::MetaMap metadata;
+  EXPECT_NO_THROW({ xform->transform(in, out, 0, 1, metadata); });
+
+  std::vector<uint8_t> expected;
+  for (int row = 0; row < 4; ++row) {
+    for (int col = 0; col < 4; ++col) {
+      uint8_t gray = (row >= 2 && col >= 2) ? in_buf[(row - 2) * 4 + col - 2] : 0;
+      expected.insert(expected.end(), { gray, gray, gray, 255 });
+    }
+  }
+  EXPECT_EQ(out_buf, expected);
+}
+
 TEST(perspective_cl, translation_test)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -133,7 +162,7 @@ TEST(perspective_cl, translation_test)
 
 TEST(perspective_cl, happy_path_test)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -159,7 +188,7 @@ TEST(perspective_cl, happy_path_test)
 // ax_utils::require_opencl_input_format() list.
 TEST(perspective_cl, y444_input_test)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -186,7 +215,7 @@ TEST(perspective_cl, y444_input_test)
 
 TEST(perspective_cl, invalid_matrix_test)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {

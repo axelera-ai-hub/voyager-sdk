@@ -243,6 +243,63 @@ def test_gst_meta_assembler_handles_tracker_cascade_with_duplicates():
     assert set(indices) == {101, 102}  # Should contain both track IDs exactly once
 
 
+def test_tracker_appearance_embedding_is_not_a_cascaded_task():
+    """The tracker's appearance embedding stays on the track; it is not a secondary task."""
+    from axelera.app.meta.classification import EmbeddingsMeta
+    from axelera.app.meta.tracker import APPEARANCE_KEY
+
+    provider = ModelInfoProvider(
+        labels_dict={
+            'vehicles': ('car',),
+            'pedestrian_and_vehicle_tracker': ('car',),
+            'vehicles_classifier': ('sedan', 'truck', 'bus'),
+        },
+        num_classes_dict={'vehicles_classifier': 3},
+        softmax_lookup=lambda task: False,
+    )
+    detection = ObjectDetectionMeta.create_immutable_meta(
+        boxes=np.array([[10, 20, 100, 120]], dtype=np.float32),
+        scores=np.array([0.9], dtype=np.float32),
+        class_ids=np.array([0], dtype=np.int32),
+        make_extra_info_mutable=True,
+    )
+    classifier = ClassificationMeta()
+    classifier.add_result([1], [0.85])
+    appearance = EmbeddingsMeta()
+    appearance.add_results(np.array([0.6, 0.8], dtype=np.float32))
+    tracker = TrackerMeta(
+        tracking_history={101: np.array([[10, 20, 100, 120]], dtype=np.int32)},
+        class_ids=[0],
+        object_meta={'classifications': {101: classifier}},
+        frame_object_meta={APPEARANCE_KEY: {101: appearance}},
+    )
+    items = OrderedDict(
+        (
+            (GstMetaInfo('vehicles', detection.__class__.__name__), detection),
+            (
+                GstMetaInfo(
+                    'pedestrian_and_vehicle_tracker',
+                    tracker.__class__.__name__,
+                    subframe_index=0,
+                    master='vehicles',
+                ),
+                tracker,
+            ),
+        )
+    )
+
+    class _Graph:
+        def get_master(self, task_name, view=None):
+            return 'vehicles' if task_name == 'pedestrian_and_vehicle_tracker' else None
+
+    ax_meta = AxMeta('frame-6')
+    GstMetaAssembler(provider).process(ax_meta, items, _Graph(), result_view='RESULT')
+
+    stored_tracker = ax_meta['vehicles']._secondary_metas['pedestrian_and_vehicle_tracker'][0]
+    assert list(stored_tracker._secondary_metas) == ['classifications']
+    np.testing.assert_allclose(stored_tracker.objects[0].appearance_embedding, [0.6, 0.8])
+
+
 def test_tracker_meta_boxes_property():
     """Test that TrackerMeta.boxes property returns current boxes for all tracks.
 

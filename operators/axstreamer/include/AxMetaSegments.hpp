@@ -133,12 +133,12 @@ class AxMetaSegments : public virtual AxMetaBase
       return 0;
     }
 
-    if (idx >= segmentlist.size()) {
+    if (static_cast<size_t>(idx) >= segmentlist.size()) {
       throw std::out_of_range("get_segment_size: Segment Index out of range");
     }
     const auto &seg = segmentlist[idx];
     const auto bbox_size = (seg.x2 - seg.x1) * (seg.y2 - seg.y1);
-    if (seg.map.size() != bbox_size) {
+    if (seg.map.size() != static_cast<size_t>(bbox_size)) {
       throw std::runtime_error("get_segment_size: internal size error"); // TODO: use asert
     }
     return bbox_size;

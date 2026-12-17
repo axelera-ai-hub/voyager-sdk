@@ -199,7 +199,7 @@ def make_siglip_embed_kernel(
                     np.zeros((1, n_pad, hidden_pw, PWORD)), "float32x64", scope=A.DDR
                 )
                 tok = axol.core.concat(p2, zpad, dim=1)  # (1, seq, hidden_pw)
-                A.output(axol.atomic.add(tok, pos_const, output=BufferInfo(dtype=_HIDDEN_DTYPE)))
+                A.output(axol.core.add(tok, pos_const, output=BufferInfo(dtype=_HIDDEN_DTYPE)))
 
         return SiglipEmbedPad
 
@@ -217,7 +217,7 @@ def make_siglip_embed_kernel(
                 p2 = quantized_matmul_activation(
                     pixels, patch_w, patch_dq, output=BufferInfo(dtype="float32x64")
                 )
-                A.output(axol.atomic.add(p2, pos_const, output=BufferInfo(dtype=_HIDDEN_DTYPE)))
+                A.output(axol.core.add(p2, pos_const, output=BufferInfo(dtype=_HIDDEN_DTYPE)))
 
         return SiglipEmbedNoPad
 
@@ -843,9 +843,13 @@ def compile_kernel(
     connection_cores: int | None = None,
     dpu_unroll: bool = False,
     generation: str = "OMEGA",
+    target_control_ir: bool = False,
+    kernel_name: str = "kernel",
 ):
-    """Compile one kernel for *target*. Returns (mod, model_json). target defaults to
-    AICORE_SIM (the functional simulator); pass Target.DEVICE for Metis silicon.
+    """Compile one kernel for *target*. Returns (model_json, the graph-renderer artifact).
+    target defaults to AICORE_SIM (the functional simulator); pass Target.DEVICE for Metis
+    silicon. Under ``target_control_ir`` the artifact is the ControlIR model.json and
+    ``kernel_name`` (the graph's kind_symbol) names its C entry points.
 
     ``generation`` names the silicon ("OMEGA" / "EUROPA"); it picks the L1/L2/IMC specs the
     ops budget against and the sub-device count the L2 fraction divides by.
@@ -856,7 +860,8 @@ def compile_kernel(
     from pathlib import Path
 
     from axelera.compiler.alto.compiler.config import AltoConfig, HardwareGeneration, Target
-    from axelera.compiler.alto.compiler.driver import compile as alto_compile
+
+    from ...graph_descriptor import compile_alto_artifact
 
     if target is None:
         target = Target.AICORE_SIM
@@ -876,21 +881,17 @@ def compile_kernel(
         resources=_l2_resource_fraction(
             cores if connection_cores is None else connection_cores, generation
         ),
-        enable_tiling_injection=True,
         enable_buffer_promotion=enable_buffer_promotion,
         enable_llm_support=True,
         assign_unique_input_pools=True,
         unpack_axm_archive=True,
         clean_output_dir=True,
-        emit_atex_artifacts=True,
+        emit_atex_artifacts=not target_control_ir,
+        target_control_ir=target_control_ir,
         emit_alto_config=True,
         dpu_unroll=dpu_unroll,
     )
-    alto_compile(mod, alto_config)
-    model_jsons = sorted(out_dir.rglob("model.json"))
-    if not model_jsons:
-        raise RuntimeError(f"no model.json produced under {out_dir}")
-    return mod, model_jsons[0]
+    return compile_alto_artifact(mod, alto_config, kernel_name)
 
 
 def _quantize_pixels(pixel_values, pix_scale: float, patch_size: int):

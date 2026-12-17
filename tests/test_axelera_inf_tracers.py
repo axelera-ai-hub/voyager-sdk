@@ -20,19 +20,8 @@ def make_aipu_tracer(frequency=600e6, log_content=''):
     mis.add_model(mi, '/path/to/manifest.json')
     tracer = inf_tracers.AipuTracer(1)
     tracer.initialize_models(mis, config.Board.pcie, {0: frequency}, ['metis-0:1:0'])
-    tracer.start_monitoring = Mock(return_value=None)
-    mock_triton = Mock()
-    reads = [log_content]
-
-    def read(*args, **kwargs):
-        try:
-            return reads.pop(0)
-        except IndexError:
-            return b''
-
-    mock_triton.read = read
-    tracer._tritons = {(0, 0): mock_triton}
-    tracer._running = True
+    for line in log_content.splitlines():
+        tracer.on_device_log('metis-0:1:0', 3, 'aicore0', line)  # 3: LogLevel.INFO
     return tracer
 
 
@@ -78,6 +67,30 @@ def test_get_metric_fps(frequency, log_content, expected_fps):
     aipu_tracer = make_aipu_tracer(frequency, log_content=log_content)
     metrics = aipu_tracer.get_metrics()[0].value
     assert round(metrics) == round(expected_fps), f"{frequency=}"
+
+
+@pytest.mark.parametrize(
+    'board, cycles',
+    [
+        (config.Board.europa, 120000),  # 1200 MHz default: 100us
+        (config.Board.pcie, 80000),  # 800 MHz default: 100us
+    ],
+)
+def test_aipu_tracer_core_without_clock_uses_board_default(board, cycles):
+    '''A board whose clocks were not read (core_clocks is empty) must not fail the
+    per-core lookup in get_metrics: the core falls back to the board's default clock.'''
+    mis = network.ModelInfos()
+    mi = types.ModelInfo('squeezenet', 'Classification', [3, 224, 224])
+    mi.manifest = Mock()
+    mi.manifest.input_shapes = [[1, 3, 224, 224]]
+    mis.add_model(mi, '/path/to/manifest.json')
+    tracer = inf_tracers.AipuTracer(2)
+    tracer.initialize_models(mis, board, {}, ['dev0'])
+    for _ in range(3):
+        tracer.on_device_log('dev0', 3, 'aicore1', f'Megakernel took {cycles} cycles')
+    with patch.object(inf_tracers.LOG, 'isEnabledFor', return_value=True):
+        metrics = {m.key: m.value for m in tracer.get_metrics()}
+    assert round(metrics['__device_d0_1_fps__']) == 10000
 
 
 def test_empty_statistics():

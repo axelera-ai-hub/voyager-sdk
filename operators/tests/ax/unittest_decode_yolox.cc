@@ -281,8 +281,9 @@ TEST(yolox_decode_scores, with_num_classes_2)
 TEST(yolox_decode_scores, with_num_classes_80)
 {
   auto boxes = std::vector<int8_t>(4);
-  auto scores = std::vector<int8_t>(80, -1);
-  scores.insert(scores.begin(), { -1, 0, -1, 0 });
+  auto scores = std::vector<int8_t>(84, -1);
+  scores[1] = 0;
+  scores[3] = 0;
   auto objectness = std::vector<int8_t>{ 1 };
   std::string meta_identifier = "yolox";
 

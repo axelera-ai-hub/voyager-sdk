@@ -14,18 +14,20 @@ python -m model_axscript.llm    run   qwen3-0.6b "The capital of France is"
 
 Nothing here needs the zoo. Building, running and benchmarking need the compiler, the runtime
 and the checkpoint the model names. Scoring accuracy (`eval`) additionally needs the shared
-accuracy driver, `pip install axelera-zoo[llm-eval]`, so a number taken here is the number the
+accuracy driver, `pip install axelera-zoo[llm]`, so a number taken here is the number the
 published figures were taken with; the command says so if it is missing.
 
 The code in this directory is licensed under the Apache License 2.0 (`LICENSE` and `NOTICE`
 here), separately from the rest of the SDK. That covers the recipes, not what they build.
-Every checkpoint a recipe names is a third-party model under its publisher's own licence, and
-accepting that licence is the user's responsibility, not the recipe's. Building and compiling do
+Every checkpoint a recipe names is a third-party model under its publisher's own license, and
+accepting that license is the user's responsibility, not the recipe's. Building and compiling do
 not change it: an artifact built here is a derivative of the upstream weights and inherits their
 terms, including any notice that must travel with copies. `licenses/Credits.txt` at the release
-root lists every upstream model, its publisher and its licence, and names the file under
-`licenses/` that carries the full text where a licence asks to be shipped verbatim. A model
-folder's README states anything that goes beyond attribution for that one model.
+root (or in this directory in a wheel install) lists every upstream model, its publisher and its
+license, and names the file beside it that carries the full text where a license asks to be
+shipped verbatim. It also states each condition a license sets beyond attribution, such as the
+LFM Open License's revenue threshold for commercial use or the Llama licenses' "Built with
+Llama" notice, so read the entry for a model before you ship an artifact built from it.
 
 Read this in order if you are new: what happens to a model (below), then how to point it at
 your own weights and data, then where the code lives.
@@ -53,7 +55,7 @@ shipped.
 
 | implementation | upstream | how the weights arrive |
 |---|---|---|
-| `vision/shared/hf.py::HFSource` | HuggingFace `transformers` | `from_pretrained(repo_id)` |
+| `vision/shared/hf.py::HFSource` | Hugging Face `transformers` | `from_pretrained(repo_id)` |
 | `vision/shared/timm_vit.py::TimmViTSource` | `timm` | `timm.create_model(name, pretrained=True)` |
 
 Both download from the upstream hub on the first build and cache it, so nothing in the zoo's
@@ -88,6 +90,14 @@ reference block and a new kernel, not a new source. Fine-tunes of an architectur
 need neither: change `repo_id` and rebuild.
 
 ### Quantization and compilation (`build`)
+
+A card names its builder with `EncoderConfig.implementation`, and `vision/shared/builder.py`
+resolves it. The chain below is the in-tree builder (`dinov2-metis`, `vit-metis`), which
+authors the device graph in this tree. A `*-axten` card builds through
+`vision/shared/axten_encoder.py` instead: it hands the upstream module, calibrated on the same
+images, to `axelera.compiler.axten`, which matches and lowers it and runs its own observers, so
+that builder refuses `calib_method`, `percentile` and `smooth_alpha` at anything but their
+defaults. Both builders write an artifact the same contract checks.
 
 One command runs the whole chain, and every step below is a real function you can call:
 
@@ -154,7 +164,8 @@ reads, which is what makes the recipe adaptable. Point `--weights` at a fine-tun
 
 Knobs live on one dataclass, `vision/shared/config.py::EncoderConfig`: `image_size`, `shard`
 (AI cores one inference is split across), `n_calib`, `calibration_dataset`, `calib_method`,
-`percentile`, `smooth_alpha`, `final_norm`, `seg_head`, `cal_device`. A card's
+`percentile`, `smooth_alpha`, `final_norm`, `head`, `dpu_unroll`, `cal_device`, and
+`implementation`, which names the builder. A card's
 `make_config` returns the ONE configuration its published numbers were measured at.
 
 ### Run
@@ -162,8 +173,9 @@ Knobs live on one dataclass, `vision/shared/config.py::EncoderConfig`: `image_si
 ```
 python -m model_axscript.vision run <tag> <image>
   |
-  |-- <card>.load_device(config)      -> vision/shared/imported_dino.py::load_device
-  |     shared/runtime.py::RuntimeModel(model_json, num_sub_devices=required_cores(spec))
+  |-- <card>.load_device(config)      -> vision/shared/builder.py::load_device; in-tree:
+  |     llm/models/dino/model.py::DinoV2Device.load(artifact_dir, cores=config.shard)
+  |     shared/runtime.py::RuntimeModel(model_json, num_sub_devices=the shard, None at 1)
   |       axelera.runtime Context -> device_connect -> load_model -> load_model_instance
   |-- <card>.prepare(image, config)   the upstream's own resize / crop / normalize
   |-- <card>.infer(device, prepared)  RuntimeModel.run("encode", inputs) -> one dispatch
@@ -173,8 +185,9 @@ task output: features, ImageNet logits, or per-token class logits, per the card
 
 `RuntimeModel.run` wraps each dispatch in `device_job`, which turns a wedged part into an
 instruction rather than a bare "Failed to execute command lists". The artifact records the
-core count it was compiled at and the loader reserves exactly that, so a run never picks a
-topology the build did not use.
+core count it was compiled at and a multi-core loader reserves exactly that, so a run never
+picks a topology the build did not use. A one-core build leaves the reservation to the runtime,
+because its memory can still need more than one sub-device.
 
 ## 2. Adapt it to your model
 
@@ -234,7 +247,7 @@ downloads. Everything else, the preprocessing, the shape derivation, the weight 
 reference for the fidelity check, is inherited. Verified end to end on ViT-S/16: `seq_real` 197,
 hidden 384, 6 heads, patch 16, weights mapped, classifier `(1000, 384)`.
 
-If your fine-tune is ON the HuggingFace hub, no subclass is needed at all: point the shipped
+If your fine-tune is ON the Hugging Face hub, no subclass is needed at all: point the shipped
 source at your repo, in the same `make_config`, and change the calibration set while you are
 there.
 
@@ -260,7 +273,7 @@ def make_config(artifact_dir, cal_device=""):
 
 Match the calibration data to your domain: the int8 scales and the activation LUT ranges are
 fitted from whatever you supply, so a medical or thermal model calibrated on COCO gives away
-accuracy for no reason. `calibration_dataset` takes either a HuggingFace dataset id or a
+accuracy for no reason. `calibration_dataset` takes either a Hugging Face dataset id or a
 **local directory**, read recursively and sorted so two builds of the same folder observe the
 same scales:
 
@@ -287,7 +300,7 @@ four methods rather than one, which is why the shipped cards take a checkpoint a
 Both families take a local corpus, because domain data lives on disk. Vision:
 `calibration_dataset="/data/my-domain/calib"`, a directory read recursively and sorted, as
 above. LLM: calibration sources are `(name, count)` pairs, where a name is one of `wikitext`,
-`gsm8k`, `humaneval`, `alpaca`, `mmlu`, or a path to your own corpus: a `.txt` / `.md` file, a
+`gsm8k`, `humaneval`, `mmlu`, `alpaca` (not in the default mix: its terms are non-commercial, CC BY-NC 4.0), or a path to your own corpus: a `.txt` / `.md` file, a
 directory of them, or a `.jsonl` with a `text` field per line. A local corpus is cut into raw
 windows exactly as WikiText is. A name that is neither a known source nor an existing path is
 an error, because skipping it would leave the model calibrated on less data than you asked for.
@@ -315,7 +328,7 @@ package skeleton, and `_template/README.md` walks through the files a new model 
 ## 3. Where the code lives
 
 
-The two families are laid out differently, and the difference is real rather than tidy.
+The three families are laid out differently, and the difference is real rather than tidy.
 
 ```
 model_axscript/
@@ -323,25 +336,28 @@ model_axscript/
   registry.py                      which model a tag names, and where its code lives
   __main__.py                      says where each family's command line went, and exits
   <family>/__main__.py             that family's command line, `python -m model_axscript.<family>`
-  shared/cli.py                   the flags and the rules both doors share, declared once
+  shared/cli.py                   the flags and the rules every door shares, declared once
   _template/                       copy this to start your own model
-  shared/                         used by both families: the artifact contract, the
+  shared/                         used by every family: the artifact contract, the
                                    runtime wrapper, checkpoint helpers, the compiler probe
 
   llm/                             FLAT: one model per directory, because LLM is one task
     qwen3_0_6b/  llama_3_2_1b/     a model: declarations, its kernels if it has any, README
-    lfm2_5_vl_450m/                a VISION-LANGUAGE model: two towers, so it declares a
-    smolvlm2_256m_video_instruct/  VlmConfig rather than a GenerationConfig, and answers
-    qwen3_vl_2b_instruct/          the same four verbs through vl_entry
     shared/entry.py               the LLM driver: what each verb does for this family
-    shared/vl_entry.py            the vision-language driver, and the config a VLM
-    shared/vl_config.py           declares; a VLM owns no entry script either
     models/<arch>/                 ARCHITECTURES, not models: qwen3, llama, lfm2, domyn, dino,
-                                   and the VL towers lfm2vl, smolvlm2, qwen3vl.
-                                   `dino` is here and every VISION card authors from it
+                                   and the VL towers lfm2vl, smolvlm2, qwen3vl, ministral3.
+                                   `dino` is here and every in-tree-built VISION card
+                                   authors from it
     ops/  quant.py  export.py      the ALTO op library and toolkit
     layout.py  luts.py  modules.py
-    graph_descriptor.py            the KindContract graph engine both families author with
+    graph_descriptor.py            the KindContract graph engine every family authors with
+
+  vlm/                             FLAT, like `llm/`: a two-tower model per directory
+    lfm2_5_vl_450m/                a card: it declares a VlmConfig rather than a
+    smolvlm2_256m_video_instruct/  GenerationConfig, names the architecture it compiles,
+    qwen3_vl_2b_instruct/          and owns no entry script
+    shared/entry.py               the vision-language driver: two towers compile, a run
+    shared/config.py              takes a picture or a clip, and the config that says so
 
   vision/                          GROUPED BY TASK, because vision has several
     classification/<model>/        vit_small_patch16_224_imagenet, ...
@@ -351,16 +367,20 @@ model_axscript/
     shared/entry.py               the vision driver
     shared/imagenet_vit.py        one recipe, three ImageNet ViT cards
     shared/ade20k_seg.py          one recipe, three segmentation cards
-    shared/imported_dino.py       how a vision card reaches the toolkit under `llm/`
+    shared/builder.py             which builder a card's `implementation` names
+    shared/imported_dino.py       the in-tree builder: how a card reaches the toolkit under `llm/`
+    shared/axten_encoder.py       the axten builder: the upstream module, lowered by the compiler
 ```
 
 Two things about this are worth saying plainly rather than defending. `llm/` is not just the
 LLM family: it is where the ALTO toolkit lives, so its root holds
-`quant.py`, `export.py`, `layout.py`, `luts.py`, `graph_descriptor.py` and `ops/`, which BOTH
-families compile through. And `llm/models/` holds architectures rather than models, which is
-why `llm/models/dino/` is the reference block and kernel every vision card uses. Reading
-`llm/` as "the LLM family" therefore gets you lost; read it as "the toolkit, plus the LLM
-family's own models".
+`quant.py`, `export.py`, `layout.py`, `luts.py`, `graph_descriptor.py` and `ops/`, which EVERY
+family compiles through. And `llm/models/` holds architectures rather than models, which is
+why `llm/models/dino/` is the reference block and kernel every in-tree-built vision card uses,
+and why the
+two VL towers stay there while their cards sit under `vlm/`. Reading `llm/` as "the LLM
+family" therefore gets you lost; read it as "the toolkit, plus the LLM family's own models".
+Splitting the toolkit out of it is worth doing and has not been done.
 
 The nesting depth differs for the same reason a directory listing does: `vision/` groups by
 the zoo's task axis, so `vision/semantic_segmentation/<model>/` lines up with
@@ -382,7 +402,7 @@ wrong door is answered with the door that has it. `axzoo build --backend axscrip
 door the card's `model_dir` names, so the zoo path and the customer path compile identically.
 
 A family's driver declares three things and the shared command line enforces all three: its
-verbs, the flags it honours, and its INPUT SHAPE. The shape is what lets the families disagree about their
+verbs, the flags it honors, and its INPUT SHAPE. The shape is what lets the families disagree about their
 positionals without a driver guessing at them. Vision declares `{"run": ("image+",),
 "benchmark": ("image",)}` and the LLM family declares an optional prompt. Before the shape
 existed the positionals were a bag of strings that each driver reinterpreted, so `build <tag>
@@ -421,7 +441,7 @@ Three tiers, so nothing forks:
   machinery every model shares regardless of task - the `KindContract` graph engine, the
   ALTO `ops/` library, quant/layout/luts/export/modules. `KindContract` is what lets one
   engine author both a stateful decoder LLM and a stateless vision encoder, so there is no
-  reason to fork it per task, and the vision family reaches it through
+  reason to fork it per task, and an in-tree-built vision card reaches it through
   `vision/shared/imported_dino.py`. `shared/` holds the pieces the toolkit does not
   own: the artifact contract, the runtime, the checkpoint helpers, the compiler probe.
 - **The driver** (`<family>/shared/`, one per family): the build/run *shape* that a
@@ -461,20 +481,20 @@ itself and the *supported-op list* are COMPILER-owned (see the Language Guide be
 not this tree.
 
 The first two rows are the common case, and both are edits to YOUR model's own
-`__init__.py`, e.g. `vision/classification/vit_base_patch16_224_imagenet/__init__.py`. The
+`__init__.py`, e.g., `vision/classification/vit_base_patch16_224_imagenet/__init__.py`. The
 rest name the implementation behind a seam, for when you are changing how it works rather
 than which inputs it takes.
 
 | I want to... | Where I edit it |
 |---|---|
-| swap the upstream weight source | `make_config` in your model's `__init__.py`: `repo_id=` and `source=TimmViTSource(...)` or `HFSource(...)`. The zoo card declares the same id (`source=UpstreamCheckpoint(...)`), so change both. A different upstream entirely means implementing the seam in `vision/shared/source.py`, which is seven methods |
+| swap the upstream weight source | `make_config` in your model's `__init__.py`: `repo_id=` and `source=TimmViTSource(...)` or `HFSource(...)`. The zoo card declares the same id (`source=UpstreamCheckpoint(...)`), so change both, and set the card's `license` from the new checkpoint's card. A different upstream entirely means implementing the seam in `vision/shared/source.py`, which is seven methods |
 | change calibration (data and observers) | `make_config` in your model's `__init__.py`: `calibration_dataset=`, `n_calib=`, `calib_method=`, `percentile=`, `smooth_alpha=`. The implementations are `vision/shared/calibration.py` for the image set and `llm/quant.py` for the observers and SmoothQuant |
 | add another size of a recipe that exists | a new model package with `MODEL_TAG`, `REPO_ID` and `make_config`, re-exporting the seams from the recipe's shared module (`vision/shared/ade20k_seg.py`, `vision/shared/imagenet_vit.py`) |
 | change a hosted output head | `vision/shared/imagenet_head.py` (ImageNet classifier) / `vision/shared/seg_head.py` (ADE20K linear head, baked into the device graph) |
 | change quantization / scales / LUTs | `llm/quant.py` (W8A8 fake-quant), `llm/export.py` (export scales), `llm/luts.py` (per-site LUT ranges) |
 | author the device graph / kernels | `llm/graph_descriptor.py` (`KindContract` engine) + `llm/ops/` + per-model `optimized_impl.py` / `naive_impl.py` |
 | map params onto kernel buffers | `llm/layout.py` |
-| compile / build the artifact | `vision/shared/imported_dino.py::build_artifact` / `llm/generate.py` |
+| compile / build the artifact | `vision/shared/builder.py::build_artifact` (to `imported_dino` or `axten_encoder`) / `llm/generate.py` |
 | check the artifact contract | `shared/artifact_contract.py` |
 | run on device / runtime plumbing | `shared/runtime.py` (`RuntimeModel`, device select, load probe) |
 | measure performance (latency / fps) | `vision/shared/build.py::timeit` behind the `benchmark` verb; LLM `generate.benchmark_generation` |
@@ -491,10 +511,10 @@ updated upstream, so link to it and never copy it here.
 ## 4. Every command
 
 **The family doors, by tag.** The command lines this tree owns, one per family: `vision` for
-the picture models, `llm` for the text models and the vision-language ones, which share a
-decoder. One flag surface behind both, so a flag cannot exist on six models and be missing
-from the seventh, and a verb, a flag or an input a family does not have is refused by name
-rather than accepted and dropped. `--help` at a door lists the flags that family honours, and
+the picture models, `llm` for the text models, `vlm` for the vision-language ones. One flag
+surface behind all three, so a flag cannot exist on six models and be missing from the
+seventh, and a verb, a flag or an input a family does not have is refused by name rather than
+accepted and dropped. `--help` at a door lists the flags that family honors, and
 listing them again for one tag narrows to that card.
 
 ```bash
@@ -508,19 +528,40 @@ python -m model_axscript.vision build     <tag> --calibration <path>     # your 
 python -m model_axscript.vision build     <tag> --head <path>            # your own head, where a card compiles one
 python -m model_axscript.vision --help                               # the flags a card takes
 
-python -m model_axscript.llm list                                    # every text and VLM tag
+python -m model_axscript.llm list                                    # every text tag
 python -m model_axscript.llm build     <tag>                         # compile the artifact
 python -m model_axscript.llm run       <tag> "<prompt>"              # build if needed, then run
 python -m model_axscript.llm benchmark <tag>                         # + tokens/s, latency
-python -m model_axscript.llm run       <tag> --interactive           # multi-turn, text models
-python -m model_axscript.llm run       <tag> "what is this?" --image photo.jpg   # a VLM
-python -m model_axscript.llm run       <tag> "describe it" --video clip.mp4 --frames 8
+python -m model_axscript.llm benchmark <tag> --prompt-tokens 1024 --max-new-tokens 1024 --ignore-eos  # an exact size
+python -m model_axscript.llm run       <tag> "<prompt>" --stream     # a token at a time
+python -m model_axscript.llm run       <tag> --interactive           # multi-turn
 python -m model_axscript.llm build     <tag> --generation EUROPA --num-cores 8   # which part
 python -m model_axscript.llm build     <tag> --weights <dir-or-id>    # your own checkpoint
 python -m model_axscript.llm build     <tag> --calibration <path>     # your own calibration data
-python -m model_axscript.llm eval      <tag> --tasks wikitext        # score it, text
+python -m model_axscript.llm eval      <tag> --tasks wikitext        # score it
 python -m model_axscript.llm run       <tag> --help                  # this card's flags and input
+
+python -m model_axscript.vlm list                                    # every vision-language tag
+python -m model_axscript.vlm build     <tag>                         # compile both towers
+python -m model_axscript.vlm run       <tag> "what is this?" --image photo.jpg --greedy  # repeatable
+python -m model_axscript.vlm run       <tag> "describe it" --video clip.mp4 --frames 4  # capped by context
+python -m model_axscript.vlm run       <tag> --interactive           # /image /video /reset
+python -m model_axscript.vlm benchmark <tag>                         # + vision ms, TTFT, tokens/s
+python -m model_axscript.vlm benchmark <tag> --iters 256             # a longer, steadier timing
+python -m model_axscript.vlm benchmark <tag> --prompt-tokens 1024     # exactly 1024 decoder positions: picture rows included for LFM2.5-VL and Ministral 3, text alone for Qwen3-VL and SmolVLM2
+python -m model_axscript.vlm benchmark qwen3-vl-2b-instruct --prompt-tokens 1024,2048  # only Qwen3-VL sweeps a list
+python -m model_axscript.vlm eval      <tag> --tasks docvqa          # the whole model, ANLS
+python -m model_axscript.vlm eval      <tag> --tasks wikitext        # its decoder alone
 ```
+
+A `run` decodes the way the checkpoint's `generation_config` says, as transformers' `generate`
+does, and prints that setting first. A sampling checkpoint answers differently from run to run;
+`--greedy` makes the answer repeatable, so use it whenever you compare an answer with another.
+
+`--frames` is capped by the artifact's context, and a count that does not fit is refused
+with the largest one that does. LFM2.5-VL holds at most 6 frames on the shipped 2048-token
+builds (each frame is a whole 256-token picture), with the default 128-token answer. A model
+that spends fewer tokens a frame fits more.
 
 A vision card has no `eval` verb, which is why the vision door does not offer one; score it
 with `axzoo eval <card> --backend axscript` instead (the "measure accuracy" row above).
@@ -531,7 +572,7 @@ to work in silence.
 
 **Building from your own weights, by family.** Three flags, declared once in `shared/cli.py`
 so a flag cannot exist on six models and be missing from the seventh, and refused BY NAME at a
-door that does not honour one:
+door that does not honor one:
 
 | Flag | Vision | Text | Vision-language |
 |---|---|---|---|
@@ -539,26 +580,30 @@ door that does not honour one:
 | `--head` your own output head | a card that compiles one (segmentation, depth) | no head to replace | no head to replace |
 | `--calibration` your own images or corpus | yes | yes | no: two towers calibrated together |
 
-All three are BUILD parameters, so `eval`, which never builds, refuses them by name. A
+All three are BUILD parameters. `eval`, which never builds, refuses `--head` and `--calibration`
+by name, and takes `--weights` only to find the artifact built from it. A
 vision-language card's calibration sample is an (image, question, answer) row rather than a
 picture, so its door is the builder itself:
 `multimodal_calibration(processor, config, images=..., prompts=...)` into
-`pipeline.build_artifacts(calibration=...)`, per model.
+`pipeline.build_artifacts(calibration=..., calibration_source="<what it is>")`, per model.
+The label is what `metadata.json` records as the calibration corpus; without it the eval
+refuses the artifact, because nobody can say what it was calibrated on.
 
 Two rules the tree enforces rather than documents. `--calibration` REPLACES the card's set
 rather than joining it, because a build that quietly kept a share of the default corpus would
 report int8 scales nobody asked for. And the checkpoint is a property of the ARTIFACT, not of
-the command: vision keys the default artifact directory to everything that changes what is
-compiled, so a build from your own weights cannot overwrite the shipped one; text and vision-language
-record it in `metadata.json` and refuse a later `--weights` that names something else, because
-running the artifact that is there and labelling it with the checkpoint that was asked for is
-how a number gets attributed to weights nobody measured.
+the command: every family keys the default artifact directory to what changes the compiled
+model (vision to every override, text and vision-language to `--weights`), so a build from your
+own weights cannot overwrite the shipped one. Text and vision-language also record the
+checkpoint in `metadata.json` and refuse a later `--weights` that names something else in a
+directory you named, because running the artifact that is there and labeling it with the
+checkpoint that was asked for is how a number gets attributed to weights nobody measured.
 
 The tutorials are three, in the order a reader meets them, and this file does not
 repeat them: [`docs/tutorials/axscript/quickstart.md`](../docs/tutorials/axscript/quickstart.md) builds and runs a card as it ships,
 [`docs/tutorials/axscript/llm-huggingface.md`](../docs/tutorials/axscript/llm-huggingface.md) serves a built text or VLM artifact, and
 [`docs/tutorials/axscript/custom-weights.md`](../docs/tutorials/axscript/custom-weights.md) is the walkthrough for all three flags across the
-families. The last carries what each flag takes (a HuggingFace checkpoint LAYOUT, not a bare
+families. The last carries what each flag takes (a Hugging Face checkpoint LAYOUT, not a bare
 `state_dict`), how to save a head file the build can read, and how to read back what a build was
 given.
 
@@ -568,13 +613,13 @@ torch, and both eval legs are torch modules. Running a built artifact needs `num
 `axelera.runtime`; torch is an accelerator there rather than a requirement (the host lm_head
 takes its fp16 CPU gemv when present, about 14 ms per step against about 29 for the fp32
 alternative, and falls back to numpy when absent), and `transformers` is needed only if you
-drive the model through the HuggingFace API. A test holds that line by importing the run path
+drive the model through the Hugging Face API. A test holds that line by importing the run path
 with both libraries blocked. One gap remains:
 resolving a model by tag imports the torch reference models, so the command line above still
 needs torch even to run.
 
-**A text model also loads through the HuggingFace API.** A built LLM or VLM artifact is a
-HuggingFace model directory, so after one `register_auto()` (which teaches the Auto classes our
+**A text model also loads through the Hugging Face API.** A built LLM or VLM artifact is a
+Hugging Face model directory, so after one `register_auto()` (which teaches the Auto classes our
 model type, since a stock transformers cannot discover one another package defines)
 `AutoModelForCausalLM.from_pretrained(<artifact-dir>)` and
 `generate(..., top_p=..., min_p=...)` work, and the sampling, streaming and stopping are all
@@ -582,7 +627,7 @@ model type, since a stock transformers cannot discover one another package defin
 names none, so a second is added beside it rather than by changing the engine. Usage, what one
 device KV cache refuses, and the four primitives another front end would call are in
 [`docs/tutorials/axscript/llm-huggingface.md`](../docs/tutorials/axscript/llm-huggingface.md). A vision card has no such adapter: its output is a
-tensor its own `run` reports, and HuggingFace reaches vision on the other side of the build, as
+tensor its own `run` reports, and Hugging Face reaches vision on the other side of the build, as
 one place a card's weights come from. This file stays about authoring and adapting a card.
 
 `<input>` is what the family declared, not a convention: `run dinov2-vits14 <image> [image
@@ -595,9 +640,21 @@ a moment later.
 Calibration uses the GPU automatically; `--cal-device cpu` forces CPU and `--num-cal N`
 overrides the sample count, whatever the calibration data is.
 
+On the CPU, every AxScript build (LLM, VLM, vision, decision) calibrates at 8 torch threads,
+whatever the host has;
+`--cal-threads N` names another count. The count is fixed because it changes the result: a
+CPU sums in an order that depends on how many threads share the work, so two hosts at different
+counts calibrate the same model to different int8 weights and LUT ranges, and the artifacts
+answer differently. At one count, two CPUs with the same instruction set (both AVX2, say)
+calibrate identically. A GPU calibrates differently from a CPU, and AVX2 from AVX-512, so a
+build records what it calibrated on (device, threads, CPU kernels) under `calibration`: an LLM
+or VLM in `metadata.json`, a vision model in `meta.json`. The bundle cache that `llm.build`,
+the regression tiers and the eval suite reuse (`EvalContext`) is keyed on the thread count, so
+a count change recalibrates rather than reusing. `axzoo build --cal-threads N` passes the count on.
+
 The verb sets differ by family and the front door enforces that:
-an LLM honours all four verbs, including `eval`, whose regime is DECLARED so it takes
-`--tasks`; vision honours only `build`, `run` and `benchmark` here, and `eval` is refused by
+an LLM honors all four verbs, including `eval`, whose regime is DECLARED so it takes
+`--tasks`; vision honors only `build`, `run` and `benchmark` here, and `eval` is refused by
 name because scoring a vision card is `axzoo eval`, not a verb on this front door. A card
 ships ONE configuration, the input size or context length and the shard width its published
 numbers were measured at, and the front door runs that one.
@@ -610,7 +667,7 @@ score a vision card with `axzoo eval` (the "measure accuracy" row above).
 ```bash
 python -m model_axscript.llm.build                 --help   # compile any configuration
 python -m model_axscript.llm.evaluation.evaluate   --help   # lm-eval tasks on an artifact
-python -m model_axscript.llm.evaluation.chat       --help   # interactive REPL on an artifact
+python -m model_axscript.llm.chat                  --help   # interactive REPL on an artifact
 python -m model_axscript.llm.evaluation.regression --help   # perplexity and perf of an artifact,
                                                             # recorded once and compared later
 ```
@@ -620,4 +677,4 @@ disagree about what an artifact is; they disagree only about who chooses the con
 Quote a card's own numbers, not a developer module's.
 
 Each model folder's README gives its exact commands, its checkpoint, and any prerequisite such
-as a HuggingFace token for a gated one.
+as a Hugging Face token for a gated one.

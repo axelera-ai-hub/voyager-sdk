@@ -42,6 +42,7 @@ from ...quant import ActivationObserver, QuantLinear
 from ...quant import quantize_model as _quantize_model
 from ...quant import record_lut_ranges
 from ..architecture import LLMArchitecture, register_architecture
+from ..hf_rope import rope_parameters
 
 
 def _quant_linear_kwargs(config: "DomynConfig") -> dict:
@@ -185,12 +186,15 @@ class DomynConfig:
                 f"DomynForCausalLM models the squared-ReLU MLP; got hidden_act={act!r}"
             )
         for key in ("attention_bias", "mlp_bias"):
-            if cfg.get(key, False):
+            if cfg.get(key) not in (None, False):
                 raise ValueError(
                     f"{key}=True is unsupported: QuantLinear is bias-free, so the "
                     "checkpoint's biases would be silently discarded"
                 )
         head_dim = cfg.get("head_dim", cfg["hidden_size"] // cfg["num_attention_heads"])
+        # Either RoPE spelling (see ``hf_rope``); the rotary fraction lives in rope_parameters
+        # in the nested one, and a missing one would silently rotate every lane.
+        rope = rope_parameters(cfg)
         return cls(
             vocab_size=cfg["vocab_size"],
             hidden_size=cfg["hidden_size"],
@@ -202,8 +206,8 @@ class DomynConfig:
             max_position_embeddings=cfg["max_position_embeddings"],
             # Nemotron spells the norm epsilon "norm_eps" (Llama: "rms_norm_eps").
             norm_eps=cfg.get("norm_eps", cfg.get("rms_norm_eps", 1e-5)),
-            rope_theta=cfg["rope_theta"],
-            partial_rotary_factor=cfg.get("partial_rotary_factor", 1.0),
+            rope_theta=rope["rope_theta"],
+            partial_rotary_factor=rope.get("partial_rotary_factor", 1.0),
             tie_word_embeddings=cfg.get("tie_word_embeddings", False),
         )
 

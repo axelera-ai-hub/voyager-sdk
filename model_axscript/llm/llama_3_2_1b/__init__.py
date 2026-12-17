@@ -17,6 +17,10 @@ from pathlib import Path
 
 MODEL_TAG = "llama-3.2-1b"
 
+# The licence the checkpoint's publisher states (the card's `license`).
+LICENSE = "llama3.2"
+# Licence file: https://github.com/meta-llama/llama-models/blob/8d29d93fa5700a60532e0061a02ffa89d0acd3fc/models/llama3_2/LICENSE
+
 
 def make_config(artifact_dir, cal_device: str = ""):
     """Per-model build+run config (implementation, checkpoint, context length).
@@ -28,11 +32,7 @@ def make_config(artifact_dir, cal_device: str = ""):
 
     return GenerationConfig(
         implementation="llama-metis-multicore",
-        # NOTE: the committed golden llama3-1b was produced from the BASE model,
-        # while this model's axgraph sibling uses Llama-3.2-1B-Instruct and the 3B/8B
-        # AxScript cards are both Instruct. Matching the golden keeps the tolerance
-        # comparison valid; switching to Instruct would void it.
-        repo_id="unsloth/Llama-3.2-1B",
+        repo_id="unsloth/Llama-3.2-1B-Instruct",
         artifact_dir=Path(artifact_dir),
         # The default build: a 2048-token context, prefill ingested in 1024-token chunks,
         # sharded over 4 AI cores. The committed golden was measured at 4096 rather than this
@@ -41,8 +41,8 @@ def make_config(artifact_dir, cal_device: str = ""):
         # uses a 64-sample budget to keep a nightly run short, where a shipped build takes the full
         # mix.
         context_len=2048,
-        # 1024 and 2048 are declared so `axzoo report` measures this model at those three
-        # sizes: the verb sweeps the DECLARED set and never widens it, so a size absent from
+        # All six sizes are declared so `axzoo report` measures this model at each of them:
+        # the verb sweeps the DECLARED set and never widens it, so a size absent from
         # here is a size no report row can exist for. `context_len` is 2048: the size a
         # build gets when nobody passes `--seq-len`, chosen as the useful middle of the range
         # rather than its top, since the prefill mask grows with the SQUARE of it.
@@ -61,23 +61,16 @@ def make_config(artifact_dir, cal_device: str = ""):
         # differ. Establishing a 2048 golden retires the pin; that test fails if the golden
         # catches up and the pin is left behind.
         #
-        # MEASURED ON CHIP at all three sizes on 2026-09-06, on metis-0:1:0
-        # over 4 cores: `axzoo report llama-3.2-1b --backend axscript`. One row per
+        # MEASURED ON CHIP at all six sizes on 2026-11-12, on metis-0-1-0 over 4 cores:
+        # `axzoo report llama-3.2-1b --backend axscript --refresh-reference`. One row per
         # size, each carrying its own accuracy pair, in
         # `axelera_zoo/reports/llm/llama_3_2_1b.yaml`. The declared set and the measured
-        # evidence agree at those three sizes, which is what
+        # evidence agree, which is what
         # `test_declared_run_sizes_match_the_measured_evidence` checks.
-        #
-        # 128, 256 and 512 are declared too, so a build may be targeted at them
-        # (`--seq-len 128`); they are the cheap end of the range, strictly below the smallest
-        # size measured here. NO on-chip row exists for them yet -- `axzoo report` has not
-        # swept them -- so they are carried in the pending-measurement list in
-        # `axelera_zoo/tests/build/test_model_reports.py` and owe a row, exactly as the three
-        # above earned theirs.
         supported_context_lens=(128, 256, 512, 1024, 2048, 4096),
         # One chunk per declared size, positionally aligned with the set above. A prefill
         # graph is compiled for `chunk_len` query positions, so the 1024-wide chunk the three
-        # measured sizes run at is not merely slow at a 128-token context, it is wider than
+        # largest sizes run at is not merely slow at a 128-token context, it is wider than
         # the whole KV cache -- which is why the width has to follow the size rather than be
         # one number. 1024/2048/4096 KEEP 1024: that is what the committed golden and the
         # report rows were measured at, and both gates compare `chunk_len` field by field.

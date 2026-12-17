@@ -17,6 +17,25 @@ Cityscapes:
       - leftImg8bit/val/lindau/lindau_000000_000019_leftImg8bit.png
       drop_dirs: 0
       file: leftImg8bit_val.zip
+CrowdHuman:
+  description: CrowdHuman val in COCO JSON, as ByteTrack converts it (person detection)
+  download_hint: "CrowdHuman is for non-commercial research and education only, and\
+    \ we do not\nredistribute it. {split_files} is our own archive of the converted\
+    \ val split\n(4370 images). To make the same files yourself:\n  1. Get CrowdHuman_val.zip\
+    \ and annotation_val.odgt from\n     https://www.crowdhuman.org/download.html.\n\
+    \  2. In a checkout of https://github.com/FoundationVision/ByteTrack, place the\n\
+    \     images at datasets/crowdhuman/CrowdHuman_val/<ID>.jpg and the annotation\n\
+    \     at datasets/crowdhuman/annotation_val.odgt.\n  3. Set SPLITS = ['val'] in\
+    \ tools/convert_crowdhuman_to_coco.py and run it.\n     It writes datasets/crowdhuman/annotations/val.json.\n\
+    \  4. Place the images and val.json under ./data/CrowdHuman/ so the layout is:\n\
+    \       data/CrowdHuman/val/val.json\n       data/CrowdHuman/val/<ID>.jpg\n"
+  splits:
+    val:
+    - check_files:
+      - val/val.json
+      - val/273271,c9db000d5146c15.jpg
+      drop_dirs: 0
+      file: CrowdHuman_val2.zip
 DOTAv1DetectionOBBDataset:
   description: DOTAv1 for oriented bounding box (OBB) detection
   download_hint: "Download and setup DOTA-v1.0 dataset (run from voyager-sdk directory):\n\
@@ -64,11 +83,14 @@ DanceTrack_ReId:
       name: val
 ImageNet:
   description: ImageNet is a large-scale image dataset for image recognition.
-  download_hint: "To download the dataset, it is necessary to register at https://image-net.org/download-images.\n\
-    Then, please ensure that the files {split_files}\nare placed in the requested\
-    \ directory.\n\nThen rerun the command you were running.\n\nFurther information\
-    \ on dataset downloading can be found here:\n    https://pytorch.org/vision/main/generated/torchvision.datasets.ImageNet.html\n\
-    \    https://tensorflow.org/datasets/catalog/imagenet2012_subset\n"
+  download_hint: "image-net.org no longer serves downloads. The ImageNet files are\
+    \ on the HuggingFace hub:\n    https://huggingface.co/datasets/ILSVRC/imagenet-1k\n\
+    Log in to HuggingFace and accept the dataset terms on that page. The hub holds\
+    \ parquet\nshards, not archives: write each image of the split to\n<requested\
+    \ directory>/<split>/<wnid>/<image name>.JPEG (split `val` for the hub's\n`validation`\
+    \ shards). The hub's integer label i is the i-th WNID in sorted order\n(n01440764\
+    \ is 0). If you already have the files {split_files}, place them in the\nrequested\
+    \ directory instead.\n\nThen rerun the command you were running.\n"
   splits:
     subset:
     - drop_dirs: 0
@@ -83,7 +105,6 @@ ImageNet:
       file: ILSVRC2012_devkit_t12.tar.gz
     - check_files:
       - train/n01443537
-      - train/n01518878/ILSVRC2012_val_00010594.JPEG
       drop_dirs: 0
       extract: false
       file: ILSVRC2012_img_train.tar
@@ -97,6 +118,39 @@ ImageNet:
     - drop_dirs: 0
       extract: false
       file: ILSVRC2012_img_val.tar
+LFWPairs:
+  description: LFW Pair dataset for face recognition
+  download_hint: "LFW is published for research use. Its original site,\nvis-www.cs.umass.edu/lfw,\
+    \ no longer serves it. Get lfw-deepfunneled.tgz\n(md5 68331da3eb755a505a502b5aacb3c201),\
+    \ pairs.txt\n(md5 9f1ba174e4e1c508ff7cdf10ac338a7d) and people.txt from a copy\
+    \ of that\nrelease, and place them under ./data/LFW/lfw-py/, so that the layout\
+    \ becomes:\n  data/LFW/lfw-py/lfw-deepfunneled.tgz\n  data/LFW/lfw-py/pairs.txt\n\
+    \  data/LFW/lfw-py/people.txt\n"
+  splits:
+    val:
+    - check_files:
+      - lfw-py/lfw-deepfunneled.tgz
+      - lfw-py/pairs.txt
+      drop_dirs: 0
+      file: lfw-py.zip
+      name: val
+LFWPeople:
+  description: LFW People dataset for face recognition
+  download_hint: "LFW is published for research use. Its original site,\nvis-www.cs.umass.edu/lfw,\
+    \ no longer serves it. Get lfw-deepfunneled.tgz\n(md5 68331da3eb755a505a502b5aacb3c201),\
+    \ pairs.txt\n(md5 9f1ba174e4e1c508ff7cdf10ac338a7d), people.txt and lfw-names.txt\n\
+    (md5 a6d0a479bd074669f656265a6e693f6d) from a copy of that release, and\nplace\
+    \ them under ./data/LFW/lfw-py/, so that the layout becomes:\n  data/LFW/lfw-py/lfw-deepfunneled.tgz\n\
+    \  data/LFW/lfw-py/pairs.txt\n  data/LFW/lfw-py/people.txt\n  data/LFW/lfw-py/lfw-names.txt\n"
+  splits:
+    val:
+    - check_files:
+      - lfw-py/lfw-deepfunneled.tgz
+      - lfw-py/people.txt
+      - lfw-py/lfw-names.txt
+      drop_dirs: 0
+      file: lfw-py.zip
+      name: val
 MMLab-Cityscapes:
   description: Cityscapes dataset for semantic segmentation
   download_hint: 'Please ensure the dataset is correctly placed.
@@ -144,12 +198,26 @@ MSMT17ReIdDataset:
     - drop_dirs: 0
       file: ReID_msmt17.zip
       name: val
+Market1501ReIdDataset:
+  description: Market1501 for person re-identification
+  download_hint: "Market-1501 is for research use only and may not be redistributed.\
+    \ Download\nMarket-1501-v15.09.15.zip from the authors' page,\nhttps://zheng-lab-anu.github.io/Project/project_reid.html,\
+    \ and extract it\nunder ./data/reid/ so that the layout becomes:\n  data/reid/Market-1501-v15.09.15/bounding_box_test/...\n\
+    \  data/reid/Market-1501-v15.09.15/query/...\n"
+  splits:
+    val:
+    - check_files:
+      - Market-1501-v15.09.15/query/0001_c1s1_001051_00.jpg
+      - Market-1501-v15.09.15/bounding_box_test/0000_c1s1_000151_01.jpg
+      drop_dirs: 0
+      file: market1501.zip
+      name: val
 WiderFace:
   description: YOLO format WiderFace dataset for face detection
-  download_hint: "WiderFace is with Creative Common License (cc by-nc-nd).\nPlease\
-    \ prepare the dataset by following the instructions at the model source repository:\n\
-    https://github.com/biubug6/Pytorch_Retinaface?tab=readme-ov-file#data1\n\n Step\
-    \ 1: Download the organized dataset they used as in the \"Data1\" subsection.\n\
+  download_hint: "WiderFace is licensed CC BY-NC-ND 4.0: NON-COMMERCIAL USE ONLY,\
+    \ no derivatives.\nPlease prepare the dataset by following the instructions at\
+    \ the model source repository:\nhttps://github.com/biubug6/Pytorch_Retinaface?tab=readme-ov-file#data1\n\
+    \n Step 1: Download the organized dataset they used as in the \"Data1\" subsection.\n\
     \ Step 2: Download the annotations from https://media.axelera.ai/artifacts/data/retinaface_gt_labels.zip\
     \ and take the val/label.txt to the data/widerface/val folder.\n Step 3: Download\
     \ widerface mat files from https://github.com/biubug6/Pytorch_Retinaface/tree/master/widerface_evaluate/ground_truth\

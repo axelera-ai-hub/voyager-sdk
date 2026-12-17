@@ -18,6 +18,8 @@ from time import perf_counter
 
 import numpy as np
 
+from model_axscript.shared.hardware import DEFAULT_CAL_THREADS, calibration_record
+
 
 def _source(config):
     """The config's EncoderSource. A configuration that names none is an error, not a default.
@@ -92,36 +94,70 @@ def write_host_params(artifact_dir, base: dict, extra: dict | None) -> None:
 
 
 def write_pipeline_json(
-    artifact_dir, *, implementation: str, device_model_json: str, image_size: int, graphs
+    artifact_dir,
+    *,
+    implementation: str,
+    dpu_unroll: bool,
+    sdpa_weights_zero_point: int = 0,
+    device_model_json: str,
+    image_size: int,
+    graphs,
+    generation: str,
+    shard: int,
 ) -> None:
     """Save `pipeline.json`: the manifest `shared.artifact_contract` gates and the runtime loads.
 
     Each device graph becomes one device stage, so the contract's stages-within-graphs check
     holds. `image_size` is the COMPILED run size, recorded so the runtime can state what a
-    number is comparable at without re-reading the build configuration.
+    number is comparable at without re-reading the build configuration. `dpu_unroll` is recorded
+    beside `implementation` for the same reason `builder.is_built` reads both: an artifact
+    compiled under the other setting is a different build and must not be reused as this one.
+    `sdpa_weights_zero_point` likewise, written only when nonzero so other artifacts stay as they
+    were.
+    `generation` is the part the graphs were compiled for, the key `shared.runtime.RuntimeModel`
+    narrows its device pick by, and the one `builder.is_built` and `builder.as_built` read back
+    to decide whether a build serves a configuration. `shard` is the core count the graphs were
+    compiled across. Both read the span off the graph model itself (`builder.compiled_span`);
+    `as_built` falls back to this record only when the graph model cannot be read.
     """
     pipeline = {
         "implementation": implementation,
+        "dpu_unroll": bool(dpu_unroll),
         "host_params": "host_params.npz",
         "device_model_json": device_model_json,
         "image_size": int(image_size),
         "stages": [{"name": g, "placement": "device", "graphs": [g]} for g in graphs],
+        "generation": generation,
+        "shard": int(shard),
     }
+    if sdpa_weights_zero_point:
+        pipeline["sdpa_weights_zero_point"] = int(sdpa_weights_zero_point)
     (Path(artifact_dir) / "pipeline.json").write_text(json.dumps(pipeline, indent=2))
 
 
-def build_provenance(config) -> dict:
+_CONFIG_DEVICE = object()
+
+
+def build_provenance(config, *, cal_device=_CONFIG_DEVICE) -> dict:
     """What this build was GIVEN, so an artifact says whose weights it holds.
 
     `repo_id` already names the checkpoint; these are the other two inputs a caller can
     override, and without them a customer's build is indistinguishable from the shipped one.
     Both builders write it from here, so a fourth overridable input is one edit and not one
     per builder.
+
+    `cal_device` is the device the calibration actually ran on: the config's by default, and
+    None from a builder that never places it (axten), which must not claim the config's device.
     """
+    device = config.cal_device if cal_device is _CONFIG_DEVICE else cal_device
     return {
         "head_source": head_source(config),
         "calibration_dataset": config.calibration_dataset,
         "n_calib": int(config.n_calib),
+        # What the calibration ran on: two artifacts are comparable only when this matches.
+        "calibration": calibration_record(
+            device, getattr(config, "cal_threads", DEFAULT_CAL_THREADS)
+        ),
     }
 
 
@@ -177,9 +213,13 @@ def _write_contract_artifact(
     write_pipeline_json(
         artifact_dir,
         implementation=config.implementation,
+        dpu_unroll=config.dpu_unroll,
+        sdpa_weights_zero_point=config.sdpa_weights_zero_point,
         device_model_json="model.json",
         image_size=block_config.image_size,
         graphs=graphs,
+        generation=config.generation,
+        shard=config.shard,
     )
 
 

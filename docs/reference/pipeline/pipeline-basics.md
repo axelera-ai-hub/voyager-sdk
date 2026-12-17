@@ -3,6 +3,12 @@ title: "Pipelines"
 ---
 # Pipelines — How Inference Works
 
+> [!WARNING]
+> **Deprecated:** the YAML pipeline flow (`deploy.py`, `inference.py`, YAML network files and
+> `InferenceStream`). Build new applications with the
+> [Pipeline Builder](../pipeline-builder/README.md), starting from a Model Zoo recipe.
+> [Moving from YAML pipelines](../pipeline-builder/README.md#moving-from-yaml-pipelines) gives the replacement for each step.
+
 When you run `inference.py yolov5s-v7-coco usb:0`, you're running a **pipeline** — a chain of processing steps that takes video in and produces AI results out.
 
 ## What a pipeline does
@@ -28,7 +34,7 @@ The SDK supports three pipeline backends:
 | Pipeline | Flag | What it uses | Best for |
 |----------|------|-------------|----------|
 | GStreamer | `--pipe gst` (default) | GStreamer framework | Production use, best performance |
-| PyTorch | `--pipe torch` | PyTorch + ONNXRuntime | Debugging, CPU-only testing |
+| PyTorch | `--pipe torch` | PyTorch + ONNX Runtime | Debugging, CPU-only testing |
 | PyTorch+AIPU | `--pipe torch-aipu` | PyTorch with AIPU offload | Hybrid debugging |
 
 For most users, the default GStreamer pipeline is the right choice.
@@ -56,7 +62,7 @@ For the full list of operators with all options, see [GStreamer Operators](gst-o
 camera → resize → totensor → [AIPU] → decode → nms → draw → display
 ```
 
-Each operator receives data from the previous one and passes its output to the next. The SDK handles all of this automatically when you specify a model from the [Model Zoo](../models/model-zoo.md).
+Each operator receives data from the previous one and passes its output to the next. The SDK handles all of this automatically when you specify a model from the [Model Zoo](https://docs.axelera.ai/sdk/reference/models/model-zoo/).
 
 ## YAML pipeline files
 
@@ -75,7 +81,7 @@ You don't need to edit these for standard use. But if you want to customize beha
 You can run inference on multiple video sources simultaneously:
 
 ```bash
-./inference.py yolov5s-v7-coco usb:0 usb:1 media/traffic.mp4
+./inference.py yolov5s-v7-coco usb:0 usb:1 media/h265/traffic1_1080p.mp4
 ```
 
 Each source gets its own pipeline instance, sharing the AIPU for model execution. See [Video Sources](../../tutorials/video-sources.md) for all source types.
@@ -85,7 +91,7 @@ Each source gets its own pipeline instance, sharing the AIPU for model execution
 All GStreamer plugins live under the `operators/` directory. Build them with:
 
 ```bash
-source containerless.sh   # exports toolchain paths
+source venv_<version>/bin/activate   # exports toolchain paths
 make -C operators gst_ops_install
 ```
 
@@ -122,7 +128,7 @@ make -C operators CUDA_AVAILABLE=1 gst_ops_install
 
 - [First Inference](../../user-guides/first-inference.md) — run your first pipeline
 - [inference.py](../tools/inference-py.md) — command-line options for controlling pipelines
-- [Model Zoo](../models/model-zoo.md) — available models and their pipelines
+- [Model Zoo](https://docs.axelera.ai/sdk/reference/models/model-zoo/) — available models and their pipelines
 - [GStreamer Operators](gst-operators.md) — full reference for all built-in operators
 - [Model Formats](model-formats.md) — ONNX, .axmodel, model.json explained
 - [Glossary: Pipeline](../../glossary.md#pipeline) — definition

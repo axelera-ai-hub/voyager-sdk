@@ -56,10 +56,23 @@ def add_alpha_channel(format: str) -> str:
     return f'{format.lower()}'
 
 
+def vulkan_option(gst) -> str:
+    """The option that asks a CL operator to run its kernel on Vulkan compute.
+
+    Each CL operator appends this to its own options, so the request rides with
+    the element that runs the kernel rather than with the process.
+    """
+    caps = gst.getconfig()
+    return ';vulkan:1' if caps is not None and caps.vulkan else ''
+
+
 def insert_color_convert(gst, format, vaapi=False, opencl=False, opencv=True):
     color_format = add_alpha_channel(format)
     if bool(opencl) is True:
-        gst.axtransform(lib="libtransform_colorconvert_cl.so", options=f'format:{color_format}')
+        gst.axtransform(
+            lib="libtransform_colorconvert_cl.so",
+            options=f'format:{color_format}' + vulkan_option(gst),
+        )
     elif bool(vaapi) is True:
         # For grayscale, use videoconvert instead of vaapipostproc
         if color_format.lower() == 'gray8':

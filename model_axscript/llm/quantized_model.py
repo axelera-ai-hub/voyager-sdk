@@ -139,10 +139,13 @@ class QuantizedModel:
             else:
                 raise ValueError(f"unknown tensor group in key {key!r}")
 
-        from safetensors.torch import load_file
+        from safetensors import safe_open
 
-        for key, tensor in load_file(str(path / _TENSORS)).items():
-            place(key, tensor.reshape(()) if key in zero_dim else tensor)
+        # One get_tensor per key: load_file materialises the whole file at once.
+        with safe_open(str(path / _TENSORS), framework="pt") as f:
+            for key in f.keys():
+                tensor = f.get_tensor(key)
+                place(key, tensor.reshape(()) if key in zero_dim else tensor)
         for key, value in manifest.get("scalars", {}).items():
             place(key, value)
 

@@ -667,7 +667,8 @@ determine_height(const buffer_details &info, int which_channel)
       return info.actual_height;
     case AxVideoFormat::I420:
     case AxVideoFormat::NV12:
-      return which_channel == 0 ? info.actual_height : info.actual_height / 2;
+      //  Rounded up: an odd height's last luma row has a chroma row of its own.
+      return which_channel == 0 ? info.actual_height : (info.actual_height + 1) / 2;
     case AxVideoFormat::NV16:
     case AxVideoFormat::Y42B:
     case AxVideoFormat::Y444:

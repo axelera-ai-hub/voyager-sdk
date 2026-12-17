@@ -1,7 +1,8 @@
+// Copyright Axelera AI, 2024
+// Derived from OC-SORT (MIT), see licenses/LICENSE-oc-sort.txt
 #include "../include/Association.hpp"
 #include <iomanip>
 #include <iostream>
-#include <numeric>
 
 namespace ocsort
 {
@@ -103,9 +104,11 @@ giou_batch(const Eigen::MatrixXf &bboxes1, const Eigen::MatrixXf &bboxes2)
 }
 
 
+// `allowed`, when not empty, leaves the forbidden pairs out of the best and
+// second-best values each row and column compares.
 Eigen::MatrixXf
 compute_aw_new_metric(const Eigen::MatrixXf &emb_cost, float w_association_emb,
-    float max_diff = 0.5)
+    float max_diff, const Eigen::MatrixXf &allowed)
 {
   // Initialize w_emb with the same size as emb_cost, filled with w_association_emb
   Eigen::MatrixXf w_emb
@@ -118,8 +121,13 @@ compute_aw_new_metric(const Eigen::MatrixXf &emb_cost, float w_association_emb,
   if (emb_cost.cols() >= 2) { // Needs at least two columns to compute row weights
     for (int idx = 0; idx < emb_cost.rows(); ++idx) {
       // Sort indices of the row in descending order of values
-      std::vector<int> indices(emb_cost.cols());
-      std::iota(indices.begin(), indices.end(), 0); // Fill indices with 0, 1, ..., cols-1
+      std::vector<int> indices;
+      for (int j = 0; j < emb_cost.cols(); ++j) {
+        if (allowed.size() == 0 || allowed(idx, j) > 0)
+          indices.push_back(j);
+      }
+      if (indices.size() < 2)
+        continue;
       std::sort(indices.begin(), indices.end(),
           [&](int a, int b) { return emb_cost(idx, a) > emb_cost(idx, b); });
 
@@ -136,8 +144,13 @@ compute_aw_new_metric(const Eigen::MatrixXf &emb_cost, float w_association_emb,
   if (emb_cost.rows() >= 2) { // Needs at least two rows to compute column weights
     for (int idj = 0; idj < emb_cost.cols(); ++idj) {
       // Sort indices of the column in descending order of values
-      std::vector<int> indices(emb_cost.rows());
-      std::iota(indices.begin(), indices.end(), 0); // Fill indices with 0, 1, ..., rows-1
+      std::vector<int> indices;
+      for (int i = 0; i < emb_cost.rows(); ++i) {
+        if (allowed.size() == 0 || allowed(i, idj) > 0)
+          indices.push_back(i);
+      }
+      if (indices.size() < 2)
+        continue;
       std::sort(indices.begin(), indices.end(),
           [&](int a, int b) { return emb_cost(a, idj) > emb_cost(b, idj); });
 
@@ -158,7 +171,7 @@ std::tuple<std::vector<Eigen::Matrix<int, 1, 2>>, std::vector<int>, std::vector<
 associate(Eigen::MatrixXf detections, Eigen::MatrixXf trackers,
     Eigen::MatrixXf dets_embs, Eigen::MatrixXf trk_embs, float iou_threshold,
     Eigen::MatrixXf velocities, Eigen::MatrixXf previous_obs_, float vdc_weight,
-    float w_assoc_emb, bool aw_off, float aw_param)
+    float w_assoc_emb, bool aw_off, float aw_param, const Eigen::MatrixXf &allowed)
 {
   if (trackers.rows() == 0) {
     std::vector<int> unmatched_dets;
@@ -206,6 +219,8 @@ associate(Eigen::MatrixXf detections, Eigen::MatrixXf trackers,
   Eigen::Matrix<float, Eigen::Dynamic, 2> matched_indices(0, 2);
   if (std::min(iou_matrix.cols(), iou_matrix.rows()) > 0) {
     Eigen::MatrixXf a = (iou_matrix.array() > iou_threshold).cast<float>();
+    if (allowed.size() > 0)
+      a = a.cwiseProduct(allowed);
     float sum1 = (a.rowwise().sum()).maxCoeff();
     float sum0 = (a.colwise().sum()).maxCoeff();
     if ((fabs(sum1 - 1) < 1e-12) && (fabs(sum0 - 1) < 1e-12)) {
@@ -226,7 +241,8 @@ associate(Eigen::MatrixXf detections, Eigen::MatrixXf trackers,
       if (emb_cost.size() > 0) {
         if (!aw_off) {
           // Adaptive Weighting, 3.4 from https://arxiv.org/pdf/2302.11813
-          Eigen::MatrixXf w_matrix = compute_aw_new_metric(emb_cost, w_assoc_emb, aw_param);
+          Eigen::MatrixXf w_matrix
+              = compute_aw_new_metric(emb_cost, w_assoc_emb, aw_param, allowed);
           emb_cost_matrix = emb_cost.cwiseProduct(w_matrix);
         } else {
           emb_cost_matrix = emb_cost * w_assoc_emb;
@@ -240,7 +256,8 @@ associate(Eigen::MatrixXf detections, Eigen::MatrixXf trackers,
           cost_matrix.rows(), std::vector<float>(cost_matrix.cols()));
       for (int i = 0; i < cost_matrix.rows(); i++) {
         for (int j = 0; j < cost_matrix.cols(); j++) {
-          cost_iou_matrix[i][j] = -cost_matrix(i, j);
+          const bool may_match = allowed.size() == 0 || allowed(i, j) > 0;
+          cost_iou_matrix[i][j] = may_match ? -cost_matrix(i, j) : kForbiddenPairCost;
         }
       }
       std::vector<int> rowsol, colsol;

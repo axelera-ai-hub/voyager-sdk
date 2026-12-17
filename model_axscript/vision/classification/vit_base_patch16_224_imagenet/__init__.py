@@ -28,6 +28,9 @@ from ...shared.imagenet_vit import (  # noqa: F401 - the seams the vision driver
 # the timm checkpoint id would mint a second identity for one model.
 MODEL_TAG = "vit_base_patch16_224-imagenet"
 
+# The licence the checkpoint's publisher states (the card's `license`).
+LICENSE = "Apache-2.0"
+
 REPO_ID = "timm/vit_base_patch16_224.augreg_in21k_ft_in1k"
 
 

@@ -14,12 +14,22 @@ under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
 CONDITIONS OF ANY KIND, either express or implied. See the License for the
 specific language governing permissions and limitations under the License.
 
-The rotary position embedding and grouped-query key/value repetition helpers in
-llm/modules.py follow the reference implementation in the Hugging Face
-transformers library, Copyright 2018- The Hugging Face team, licensed under the
-Apache License, Version 2.0.
+Some functions in this directory follow or port third-party code licensed under
+the Apache License, Version 2.0. Each carries its upstream copyright where it is
+defined, and licenses/Credits.txt lists them all:
+
+- llm/modules.py, llm/models/qwen3vl/qwen3vl.py, llm/ops/gated_deltanet_chunk.py,
+  llm/models/lfm2vl/lfm2vl.py, llm/models/ministral3/ministral3.py and
+  llm/models/lfm3vl/lfm3vl.py follow the Hugging Face transformers library
+  (Copyright 2022 EleutherAI and the HuggingFace Inc. team; Copyright 2024 The
+  HuggingFace Team; Copyright 2025 The HuggingFace Inc. team; Copyright 2025 The
+  Qwen Team and The HuggingFace Inc. team) and the LiquidAI/LFM3-VL-2B processor
+  code (Copyright 2026 The HuggingFace Team).
+- decision/shared/kev.py ports Kev (github.com/jaredpalmer/kev),
+  Copyright 2026 Jared Palmer.
 
 This License covers the code in this directory only. The pretrained model
 weights each recipe downloads at build time are published by third parties
-under their own licences, and an artifact compiled from them is subject to
-those licences. See licenses/Credits.txt at the release root.
+under their own licenses, and an artifact compiled from them is subject to
+those licenses. See licenses/Credits.txt at the release root, or in this
+directory in a wheel install. The license texts it names are beside it.

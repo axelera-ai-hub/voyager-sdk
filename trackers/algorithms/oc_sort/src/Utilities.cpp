@@ -1,3 +1,5 @@
+// Copyright Axelera AI, 2024
+// Derived from OC-SORT (MIT), see licenses/LICENSE-oc-sort.txt
 #include "../include/Utilities.hpp"
 namespace ocsort
 {

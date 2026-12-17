@@ -123,6 +123,16 @@ ax_mm_f32(const float *a, uint64_t lda, const float *b, uint64_t ldb, float *c,
   }
 }
 
+// S row <- A_T S + e^c acc, the tail of the state update, once per blocked row.
+static inline void
+ax_state_fold(float *s, vfloat32m1_t acc, float ec, float a_t, size_t vl)
+{
+  __riscv_vse32_v_f32m1(s,
+      __riscv_vfmacc_vf_f32m1(__riscv_vfmul_vf_f32m1(acc, ec, vl), a_t,
+          __riscv_vle32_v_f32m1(s, vl), vl),
+      vl);
+}
+
 static int
 rvv_deltanet_chunk(cfunc_ctx_t *ctx)
 {
@@ -335,20 +345,64 @@ rvv_deltanet_chunk(cfunc_ctx_t *ctx)
       // taken out of K's rows and applied once to the whole product. The fp32
       // accumulator is the point of running this on RVV: the decay scales S down
       // every chunk, so in float18 the small increments were being rounded away.
+      //
+      // EIGHT rows of S at a time, all sharing one loaded Vnew row. This is a
+      // (dk, T) @ (T, dv) matmul and the one-accumulator form it replaced issued a
+      // vector load per FMA, where sharing issues one per eight -- ax_mm_f32's
+      // register blocking, written out rather than called because the left operand
+      // is khat's COLUMN (khat is built row-major by the vector scale that produces
+      // it, and transposing it costs more than the blocking saves).
+      //
+      // m1 where the rest of the kernel is m8: eight accumulators at m8 would want
+      // 64 of the 32 vector registers, and dv = 128 is exactly VLMAX at m1 anyway,
+      // so the wider group buys no elements per op and costs the registers the
+      // blocking needs. Each accumulator still sums i in ascending order, so this
+      // is bit-identical to the one-accumulator form it replaced, not merely
+      // equivalent to it.
       float a_t = at[t_n - 1];
-      for (uint64_t d = 0; d < dk; d++) {
+      uint64_t d = 0;
+      for (; d + 8 <= dk; d += 8) {
         for (uint64_t j = 0; j < dv;) {
-          size_t vl = __riscv_vsetvl_e32m8(dv - j);
-          vfloat32m8_t acc_s = __riscv_vfmv_v_f_f32m8(0.0f, vl);
+          size_t vl = __riscv_vsetvl_e32m1(dv - j);
+          vfloat32m1_t acc0 = __riscv_vfmv_v_f_f32m1(0.0f, vl);
+          vfloat32m1_t acc1 = acc0, acc2 = acc0, acc3 = acc0, acc4 = acc0;
+          vfloat32m1_t acc5 = acc0, acc6 = acc0, acc7 = acc0;
+          const float *kp = khat + d;
+          const float *vp = vnew + j;
           for (uint64_t i = 0; i < t_n; i++) {
-            acc_s = __riscv_vfmacc_vf_f32m8(acc_s, khat[i * dk + d],
-                __riscv_vle32_v_f32m8(vnew + i * dv + j, vl), vl);
+            vfloat32m1_t vb = __riscv_vle32_v_f32m1(vp, vl);
+            vp += dv;
+            acc0 = __riscv_vfmacc_vf_f32m1(acc0, kp[0], vb, vl);
+            acc1 = __riscv_vfmacc_vf_f32m1(acc1, kp[1], vb, vl);
+            acc2 = __riscv_vfmacc_vf_f32m1(acc2, kp[2], vb, vl);
+            acc3 = __riscv_vfmacc_vf_f32m1(acc3, kp[3], vb, vl);
+            acc4 = __riscv_vfmacc_vf_f32m1(acc4, kp[4], vb, vl);
+            acc5 = __riscv_vfmacc_vf_f32m1(acc5, kp[5], vb, vl);
+            acc6 = __riscv_vfmacc_vf_f32m1(acc6, kp[6], vb, vl);
+            acc7 = __riscv_vfmacc_vf_f32m1(acc7, kp[7], vb, vl);
+            kp += dk;
           }
-          acc_s = __riscv_vfmul_vf_f32m8(acc_s, ec, vl);
-          __riscv_vse32_v_f32m8(s + d * dv + j,
-              __riscv_vfmacc_vf_f32m8(
-                  acc_s, a_t, __riscv_vle32_v_f32m8(s + d * dv + j, vl), vl),
-              vl);
+          float *sr = s + d * dv + j;
+          ax_state_fold(sr, acc0, ec, a_t, vl);
+          ax_state_fold(sr + dv, acc1, ec, a_t, vl);
+          ax_state_fold(sr + 2 * dv, acc2, ec, a_t, vl);
+          ax_state_fold(sr + 3 * dv, acc3, ec, a_t, vl);
+          ax_state_fold(sr + 4 * dv, acc4, ec, a_t, vl);
+          ax_state_fold(sr + 5 * dv, acc5, ec, a_t, vl);
+          ax_state_fold(sr + 6 * dv, acc6, ec, a_t, vl);
+          ax_state_fold(sr + 7 * dv, acc7, ec, a_t, vl);
+          j += vl;
+        }
+      }
+      for (; d < dk; d++) { // dk is a PWORD multiple, so unreached
+        for (uint64_t j = 0; j < dv;) {
+          size_t vl = __riscv_vsetvl_e32m1(dv - j);
+          vfloat32m1_t acc_s = __riscv_vfmv_v_f_f32m1(0.0f, vl);
+          for (uint64_t i = 0; i < t_n; i++) {
+            acc_s = __riscv_vfmacc_vf_f32m1(acc_s, khat[i * dk + d],
+                __riscv_vle32_v_f32m1(vnew + i * dv + j, vl), vl);
+          }
+          ax_state_fold(s + d * dv + j, acc_s, ec, a_t, vl);
           j += vl;
         }
       }

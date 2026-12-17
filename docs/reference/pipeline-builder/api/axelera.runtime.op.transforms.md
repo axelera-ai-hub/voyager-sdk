@@ -32,14 +32,14 @@ Image transforms: Resize, CenterCrop, Letterbox, Normalize, etc.
 Resize an image to specified dimensions or scale.
 
 Takes an np.ndarray image with shape (H, W, C) or (H, W) and returns a
-resized np.ndarray.
+resized np.ndarray. A YUV image comes back RGB.
 
 **Args:**
 
 - **width**: Target width for exact size (must specify both width and height).
 - **height**: Target height for exact size (must specify both width and height).
 - **size**: Scale smaller edge to this size, preserving aspect ratio (alternative to width/height).
-- **half_pixel_centers**: Use half-pixel center alignment (default: False). Currently only True is implemented (uses OpenCV).
+- **half_pixel_centers**: Use half-pixel center alignment (default: True). Currently only True is implemented (uses OpenCV).
 - **interpolation**: Interpolation mode - 'nearest', 'bilinear', 'bicubic', 'lanczos' (default: 'bilinear').
 
 **Examples:**
@@ -69,8 +69,12 @@ Currently `half_pixel_centers=True` is required (only implemented mode).
 **Constructor:**
 
 ```python
-__init__(width: int = 0, height: int = 0, size: int = 0, half_pixel_centers: bool = True, interpolation: InterpolationMode = InterpolationMode.bilinear)
+__init__(width: int = 0, height: int = 0, size: int = 0, half_pixel_centers: bool = True, interpolation: InterpolationMode = InterpolationMode.bilinear, vulkan: bool = False, cpu: bool = False)
 ```
+
+**Properties:**
+
+- **`frame_geometry`** (`FrameGeometry`): A resample: SHORT_SIDE with `size`, else STRETCH to `(width, height)`.
 
 ---
 
@@ -117,6 +121,10 @@ op.seq(
 __init__(size: int | Sequence[int])
 ```
 
+**Properties:**
+
+- **`frame_geometry`** (`FrameGeometry`): A CROP of `size`, recorded as a 'resize' record of the crop's size.
+
 ---
 
 ### CropRoi
@@ -131,7 +139,7 @@ region as np.ndarray.
 
 **Args:**
 
-- **property**: Name of the attribute containing the BBox (typically 'bbox').
+- **property**: Name of the attribute containing the BBox. Default: the item's own `bbox` (a result object or an `op.to_boxes` row), or the item itself when it is a BBox.
 - **indices**: For tensor mode - tuple of (x0_idx, y0_idx, x1_idx, y1_idx).
 - **format**: Coordinate format when using indices (default: XYXY).
 
@@ -142,12 +150,18 @@ region as np.ndarray.
 op.for_each(
     'crops',
     op.crop_roi(property='bbox'),  # Extract each detected object's bbox
+    op.color_convert('RGB'),
     op.resize(size=256),
-    op.classify(...),
+    op.center_crop(224),
+    op.to_tensor(),
+    op.normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+    op.load('resnet50-imagenet.axm'),
+    op.softmax(),
+    op.ax_classification(class_id_type=op.ImagenetClasses),
 )
 # Input: DetectedObject -> Output: np.ndarray (cropped region)
 
-# Tensor mode for efficient cascade without object wrappers
+# Tensor mode, at the top level: one crop of one decoder row
 op.crop_roi(indices=(0, 1, 2, 3), format=CoordFormat.XYXY)
 ```
 
@@ -158,10 +172,19 @@ op.crop_roi(indices=(0, 1, 2, 3), format=CoordFormat.XYXY)
 
 **Note:**
 
-Object mode (property='bbox') expects bbox coords in PIXEL SPACE
-(already mapped to original image coordinates by AxDetection/Tracker).
-Tensor mode (indices=...) expects coords in MODEL SPACE and
-automatically maps them to original image space using frame context.
+Object mode (property='bbox') expects a bbox in normalized [0,1] frame
+coordinates, as AxDetection and the tracker produce them at every cascade
+depth; the crop is taken from the frame.
+Tensor mode (indices=...) expects coords in MODEL SPACE, the pixels of
+the resized or letterboxed model input, and maps them into the frame
+through the frame context's resize or letterbox. It runs at the top level
+only: inside an `op.for_each` item or a `batch()` cascade a row has no
+frame to be placed in, so it is refused; type or describe the rows first.
+
+A planar frame (NV12, I420, ...) is cut plane by plane and stays in its
+format. Its chroma is shared by two pixels, so the crop widens to even
+edges, by at most one pixel per edge; results inside an `op.for_each`
+still compose through the object's own box.
 
 **Constructor:**
 
@@ -205,20 +228,24 @@ op.for_each(
 
 Resize image to fit target size with padding to maintain aspect ratio.
 
-Takes an np.ndarray image with shape (H, W, C) or (H, W) and returns a
-letterboxed image with shape (height, width, C) or (height, width).
+Takes an image with shape (H, W, C) or (H, W) and returns a letterboxed Image
+with shape (height, width, C), or (height, width, 1) for one channel. A YUV image
+comes back RGB. The padding is the RGB `fill_color`, (114, 114, 114) by default,
+written in the image's own format: reversed for BGR, and the gray that converting
+it gives for one channel.
 
 **Args:**
 
 - **width**: Target width (padded dimension).
 - **height**: Target height (padded dimension).
+- **fill_color**: RGB padding color.
 
 **Examples:**
 
 ```python
 # Standard YOLO preprocessing
 op.letterbox(640, 640)
-# Input: (1080, 1920, 3) -> Output: (640, 640, 3) with black padding
+# Input: (1080, 1920, 3) -> Output: (640, 640, 3) with gray padding
 
 # Detection pipeline
 op.seq(
@@ -237,8 +264,12 @@ bounding boxes back to original image coordinates.
 **Constructor:**
 
 ```python
-__init__(width: int, height: int, fill_color=(114, 114, 114))
+__init__(width: int, height: int, vulkan: bool = False, cpu: bool = False, fill_color: tuple[int, int, int] = (114, 114, 114))
 ```
+
+**Properties:**
+
+- **`frame_geometry`** (`FrameGeometry`): A LETTERBOX resample to `(width, height)`.
 
 ---
 
@@ -298,8 +329,12 @@ to, and PACKED (unknown) input cannot be converted.
 **Constructor:**
 
 ```python
-__init__(dst: ColorFormat | str, src: ColorFormat | str | None = None)
+__init__(dst: ColorFormat | str, src: ColorFormat | str | None = None, vulkan: bool = False, cpu: bool = False)
 ```
+
+**Properties:**
+
+- **`frame_geometry`** (`FrameGeometry`): UNCHANGED: every pixel stays where it is.
 
 ---
 
@@ -334,6 +369,10 @@ Converts to the CHW format expected by most deep learning frameworks, and scales
 pixel values from [0, 255] to [0.0, 1.0]. Matches the behavior of the deprecated
 `torchvision.transforms.v2.ToTensor`.
 
+**Properties:**
+
+- **`frame_geometry`** (`FrameGeometry`): UNCHANGED: every pixel stays where it is.
+
 ---
 
 ### ToImageTensor
@@ -366,6 +405,10 @@ Transposes from HWC to CHW format without scaling values. Use with
 `ToDtype(scale=True)` to also scale values. Matches
 `torchvision.transforms.v2.ToImage` behavior.
 
+**Properties:**
+
+- **`frame_geometry`** (`FrameGeometry`): UNCHANGED: every pixel stays where it is.
+
 ---
 
 ### ToDtype
@@ -380,7 +423,7 @@ specified dtype, optionally scaled.
 
 **Args:**
 
-- **dtype**: Target numpy dtype (default: np.float32).
+- **dtype**: Target numpy dtype, as a type, a dtype or its name (default: np.float32).
 - **scale**: If True, scale values based on source dtype: uint8 [0, 255] -> float [0.0, 1.0], int16 [-32768, 32767] -> float [-1.0, 1.0], otherwise convert without scaling.
 
 **Examples:**
@@ -407,7 +450,7 @@ op.seq(
 **Note:**
 
 Applies appropriate scaling to normalize values to standard ranges. Matches
-`torchvision.transforms.v2.ToDtype` behavior -- `ToDtype(dtype=torch.float32,
+`torchvision.transforms.v2.ToDtype` behavior: `ToDtype(dtype=torch.float32,
 scale=True)` is the recommended replacement for `ConvertImageDtype`.
 
 **Constructor:**
@@ -415,6 +458,10 @@ scale=True)` is the recommended replacement for `ConvertImageDtype`.
 ```python
 __init__(dtype: type = np.float32, scale: bool = False)
 ```
+
+**Properties:**
+
+- **`frame_geometry`** (`FrameGeometry`): UNCHANGED: every pixel stays where it is.
 
 ---
 
@@ -428,7 +475,7 @@ Per-channel normalization: `(image - mean) / std`.
 
 - **mean**: Per-channel mean (e.g., `[0.485, 0.456, 0.406]`).
 - **std**: Per-channel standard deviation (e.g., `[0.229, 0.224, 0.225]`).
-- **layout**: ``'CHW'` (default, after `op.totensor()`) or `'HWC'` (for NHWC models that skip `totensor``).
+- **layout**: `'CHW'` (default, after `op.totensor()`) or `'HWC'` (for NHWC models that skip `totensor`).
 
 **Examples:**
 
@@ -455,6 +502,10 @@ op.seq(
 __init__(mean: tuple[float, ...], std: tuple[float, ...], layout: TensorLayout = TensorLayout.CHW)
 ```
 
+**Properties:**
+
+- **`frame_geometry`** (`FrameGeometry`): UNCHANGED: every pixel stays where it is.
+
 ---
 
 ### LinearScaling
@@ -464,7 +515,7 @@ __init__(mean: tuple[float, ...], std: tuple[float, ...], layout: TensorLayout =
 Linear scaling: `image / scale + shift` per channel.
 
 Computes `image / scale + shift`. Commonly used for TensorFlow-style
-preprocessing::
+preprocessing:
 
     # TF-mode: x / 127.5 - 1  (maps [0, 255] to [-1, 1])
     op.linearscaling(scale=[127.5], shift=[-1.0])
@@ -476,13 +527,17 @@ preprocessing::
 
 - **scale**: Per-channel divisor.
 - **shift**: Per-channel additive bias after division (default: `[0.0]`).
-- **layout**: ``'CHW'` (default) or `'HWC'``.
+- **layout**: `'CHW'` (default) or `'HWC'`.
 
 **Constructor:**
 
 ```python
 __init__(scale: tuple[float, ...], shift: tuple[float, ...] = (0.0,), layout: TensorLayout = TensorLayout.CHW)
 ```
+
+**Properties:**
+
+- **`frame_geometry`** (`FrameGeometry`): UNCHANGED: every pixel stays where it is.
 
 ---
 
@@ -494,3 +549,7 @@ Contrast stretching (min-max normalization) to [0, 1] range.
 
 Rescales each image so minimum maps to 0 and maximum maps to 1.
 Layout-agnostic. Output is always float32.
+
+**Properties:**
+
+- **`frame_geometry`** (`FrameGeometry`): UNCHANGED: every pixel stays where it is.

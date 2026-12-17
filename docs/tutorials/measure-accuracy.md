@@ -1,11 +1,20 @@
+---
+title: "Measure Accuracy"
+---
 # Measure Accuracy
 
-Benchmark a model's accuracy against its validation dataset to verify it performs correctly on Metis hardware.
+> [!WARNING]
+> **Deprecated:** the YAML pipeline flow (`deploy.py`, `inference.py`, YAML network files and
+> `InferenceStream`). Build new applications with the
+> [Pipeline Builder](../reference/pipeline-builder/README.md), starting from a Model Zoo recipe.
+> [Moving from YAML pipelines](../reference/pipeline-builder/README.md#moving-from-yaml-pipelines) gives the replacement for each step.
+
+Benchmark a model's accuracy against its validation dataset to verify it performs correctly on your Axelera AI device.
 
 ## Quickstart
 
 ```bash
-source venv/bin/activate
+source venv_<version>/bin/activate   # or axelera-env/bin/activate after a pip install
 ./inference.py yolov5s-v7-coco dataset --no-display
 ```
 
@@ -13,13 +22,13 @@ source venv/bin/activate
 
 ## Prerequisites
 
-- SDK installed and environment activated (see [Install the SDK](../user-guides/sdk-install.md))
+- SDK installed and environment activated (see [Install the Voyager SDK](../user-guides/sdk-install.md))
 - Internet connection (datasets are downloaded on first use)
 
 > [!CAUTION]
 > **Before every session**
 > ```bash
-> source venv/bin/activate
+> source venv_<version>/bin/activate   # or axelera-env/bin/activate after a pip install
 > ```
 
 
@@ -47,7 +56,7 @@ On completion, the mean average precision (mAP) is printed to the terminal:
   mAP@0.5:0.95: 0.XXX
 ```
 
-Compare these values against the expected accuracy listed in the [Model Zoo](../reference/models/model-zoo.md) to verify your hardware is performing correctly.
+Compare these values against the expected accuracy listed in the [Model Zoo](https://docs.axelera.ai/sdk/reference/models/model-zoo/) to verify your hardware is performing correctly.
 
 ## Step 3: Try other models
 
@@ -74,5 +83,5 @@ Compare these values against the expected accuracy listed in the [Model Zoo](../
 
 - [Accuracy Metrics](../reference/measurement/accuracy-metrics.md) — understanding mAP, precision, recall, and FPS
 - [Performance Metrics](../reference/measurement/performance.md) — measuring throughput and latency
-- [Model Zoo](../reference/models/model-zoo.md) — browse available models and expected accuracy values
+- [Model Zoo](https://docs.axelera.ai/sdk/reference/models/model-zoo/) — browse available models and expected accuracy values
 - [inference.py](../reference/tools/inference-py.md) — full command reference for benchmarking options

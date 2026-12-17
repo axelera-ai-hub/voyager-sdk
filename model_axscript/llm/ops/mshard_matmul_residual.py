@@ -59,7 +59,7 @@ def mshard_matmul_residual(
         out = quantized_matmul_activation(
             matrix_a, matrix_b, dequant_params, output=BufferInfo(dtype=resid_dtype), **kw_split
         )
-        return axol.atomic.add(residual, out, output=BufferInfo(dtype=out_dtype))
+        return axol.core.add(residual, out, output=BufferInfo(dtype=out_dtype))
 
     core_ids = tuple(range(cores))
     band = seq // cores
@@ -92,7 +92,7 @@ def mshard_matmul_residual(
                 stage_weight_l2=False,
                 **kw_split,
             )
-            axol.atomic.add(
+            axol.core.add(
                 slice_n(residual, 1, lo, hi), out_band, output=slice_n(out_bs, 1, lo, hi)
             )
             A.barrier(*core_ids)

@@ -3,14 +3,30 @@ title: "Model Compilation"
 ---
 # Model Compilation
 
-> [!NOTE]
-> **Beta.** The Pipeline Builder is in beta. See [Pipeline Builder](../../reference/pipeline-builder/README.md)
-> for what that means for your project.
-
-The Voyager SDK compiler quantizes your model to mixed-precision and compiles it for the Metis
-AIPU, producing an `.axm` file. This page covers two paths: through a supported third-party integration (e.g.
+The Voyager SDK compiler quantizes your model to mixed-precision and compiles it for the Axelera
+AIPU, producing an `.axm` file. This page covers two paths: through a supported third-party integration (e.g.,
 Ultralytics, where compilation is handled for you) or directly via the compiler
 API for any ONNX or PyTorch model.
+
+## Two Compilers
+
+The SDK has two compilers. Both write an `.axm` that `op.load()` reads, so the
+pipeline around the model is the same whichever one built it.
+
+| Compiler | Python package | Zoo backend | Use it for |
+|---|---|---|---|
+| Classic compiler | `axelera.compiler` | `axrelay` | ONNX and PyTorch models, one AIPU core per model copy |
+| Graph compiler | `axelera.graph_compiler` | `axgraph` | PyTorch models quantized with torchao, and models sharded over several cores |
+
+For production in this release, prefer the classic compiler (`axrelay`) for any model it
+supports: it is qualified for performance and accuracy. The graph compiler (`axgraph`) is
+where the SDK is heading, and it supports more models and operators. Use it today for a model
+the classic compiler cannot build, or to shard one frame over several cores.
+
+This page shows the classic compiler, which the Ultralytics exporter also uses. For
+the graph compiler, see
+[Quantizing for the axgraph Backend](../../user-guides/axgraph-quantization.md), and
+[Multi-Core Sharding](multi-core-sharding.md) to split one frame across cores.
 
 ## Ultralytics Integration
 
@@ -89,12 +105,16 @@ The exporter does two things your own code needs to handle manually:
 
 For models not trained with Ultralytics, use the compiler API directly.
 
-> **Required settings for the pipeline builder:**
+> **Required settings for the Pipeline Builder:**
 > `output_axm_format=True` must be set so the compiler produces an `.axm` file
-> that `op.load()` can consume. The pipeline builder supports
-> `aipu_cores_used=1` only: compile for one core, and the runtime spreads work
-> across the available cores at run time (see `core_allocation` in the
+> that `op.load()` can consume. With this compiler, set `aipu_cores_used=1`: the
+> Pipeline Builder runs one copy of the model per core and spreads frames across
+> them (see `core_allocation` in the
 > [Pipeline Overview](../../reference/pipeline-builder/pipeline-overview.md#loading-options)).
+> A model this compiler builds for several cores is a batch model, which the
+> Pipeline Builder refuses. To run one frame on several cores at once, build the
+> model with the graph compiler as described in
+> [Multi-Core Sharding](multi-core-sharding.md).
 
 ### From an ONNX Model
 
@@ -102,11 +122,13 @@ For models not trained with Ultralytics, use the compiler API directly.
 from pathlib import Path
 from axelera import compiler
 from axelera.compiler import CompilerConfig
+from axelera.compiler.config import HardwareGeneration
 
 config = CompilerConfig(
     model_name="my_detector",
+    generation=HardwareGeneration.OMEGA,  # OMEGA (Metis) or EUROPA: the .axm runs only on this generation
     aipu_cores_used=1,
-    resources_used=0.25,        # fraction of device memory to use
+    resources_used=0.25,        # fraction of device memory to use: one core's share is 0.25 on Metis, 0.125 on Europa
     output_axm_format=True,     # required for op.load()
 )
 
@@ -140,11 +162,13 @@ from pathlib import Path
 from torch.utils.data import DataLoader
 from axelera import compiler
 from axelera.compiler import CompilerConfig
+from axelera.compiler.config import HardwareGeneration
 
 config = CompilerConfig(
     model_name="my_classifier",
+    generation=HardwareGeneration.OMEGA,  # or EUROPA
     aipu_cores_used=1,
-    resources_used=0.25,
+    resources_used=0.25,        # 0.125 on Europa
     output_axm_format=True,     # required for op.load()
 )
 loader = DataLoader(my_dataset, batch_size=1)
@@ -188,6 +212,35 @@ file placement yourself.
 
 Once you have the `.axm`, see the [Pipeline Overview](../../reference/pipeline-builder/pipeline-overview.md)
 for how to build inference pipelines around it.
+
+## If `op.load()` Refuses the `.axm`
+
+When `op.load()` opens an `.axm`, it reads the model's execution plan: the
+description of the model's inputs and outputs and of the steps the host runs before
+and after the device (quantize, pad, layout changes, and the preamble and postamble
+graphs). For a model from the classic compiler, `op.load()` builds that plan from the
+archive's `manifest.json`, so there is nothing to set. The graph compiler writes the
+plan into the archive as `execution_plan.json` when `emit_execution_plan=True`.
+The graph compiler in this release turns it on by default, but set it explicitly, as
+the examples in these guides do, so that your build does not depend on that default.
+
+A graph compiler model built with `emit_execution_plan=False` (the setting for the
+older `axelera.app` YAML pipelines, which read `manifest.json`) still loads, with
+this warning:
+
+```
+'model.axm' predates execution_plan.json, so its boundary was recovered from manifest.json. Rebuild with the compiler's emit_execution_plan enabled.
+```
+
+A model whose archive carries no plan this runtime can read does not load:
+
+```
+RuntimeError: 'model.axm' carries no host boundary description that this runtime can read. Rebuild the model with the compiler's emit_execution_plan enabled.
+```
+
+In both cases the fix is the same: compile the model again with the graph compiler
+and `emit_execution_plan=True`, as in the
+[compile step of the axgraph guide](../../user-guides/axgraph-quantization.md#compile).
 
 ## Validate Before Deploying
 

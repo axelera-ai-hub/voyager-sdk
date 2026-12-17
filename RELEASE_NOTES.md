@@ -1,7 +1,6 @@
 # Voyager SDK release notes v1.9.0
 
 - [Voyager SDK release notes v1.9.0](#voyager-sdk-release-notes-v190)
-  - [Voyager SDK release notes v1.9.1](#voyager-sdk-release-notes-v191)
   - [Voyager SDK release notes v1.9.0](#voyager-sdk-release-notes-v190-1)
     - [Release Qualification](#release-qualification)
   - [Installation and Compatibility](#installation-and-compatibility)
@@ -18,7 +17,7 @@
       - [New models in the YAML zoo](#new-models-in-the-yaml-zoo)
       - [Beta: ViTs](#beta-vits)
       - [Beta: LLMs and VLMs](#beta-llms-and-vlms)
-    - [Beta: Pipeline Builder API](#beta-pipeline-builder-api)
+    - [Pipeline Builder API](#pipeline-builder-api)
       - [New task types and operators](#new-task-types-and-operators)
       - [Video decode and sources](#video-decode-and-sources)
       - [Display and rendering](#display-and-rendering)
@@ -44,12 +43,6 @@
   - [Further Support](#further-support)
 
 
-## Voyager SDK release notes v1.9.1
-
-v1.9.1 is a maintenance release. Its only change is how the build gets ONNX Runtime; nothing else changed since v1.9.0.
-
-- **ONNX Runtime download fixed.** The GitHub release page for ONNX Runtime now returns `404 Not Found`, so `make operators` failed on fresh builds. `operators/Makefile` now downloads the same ONNX Runtime version (1.17.1) from Microsoft's NuGet packages and checks it against a pinned SHA-256 checksum. The installed files keep the same layout. Building the operators now requires `unzip`.
-
 ## Voyager SDK release notes v1.9.0
 Voyager SDK v1.9.0 is a content rich release: it greatly improves the Model Zoo coverage with a single build/run/eval/report workflow, makes the Pipeline Builder substantially faster and more capable, ships a native Windows runtime and re-brands the Metis product line.
 
@@ -57,11 +50,11 @@ Voyager SDK v1.9.0 is a content rich release: it greatly improves the Model Zoo 
   - **AxScript:** a Python-based Domain Specific Language which can be used to program Axelera AI platforms at a low level, giving the developer full power and flexibility. AxScript can be used to implement Generative AI models, CNNs, ViTs etc. directly (either by hand, or with the help of an AI agent). See [Axelera script blog](https://axelera.ai/blog/axelerascript-one-language-every-inference-workload-solved) for an overview and benefits and the [AxScript Language Guide](docs/reference/axscript/axelerascript_guide.md) included in this release.
   - **AxGraph**: our new Graph Compiler based on MLIR, with preliminary support for generative AI and transformer-based models is Experimental.
   - The existing compiler is now referred to as **AxRelay**, in all documentation and code examples. It supports CNNs and is still the recommended production path for the models it supports.
-  - The release adds support for several state-of-the-art LLMs, VLMs and ViTs. See [Model Zoo](docs/reference/models/model-zoo.md).
-- **Pipeline Builder API matures to Beta** offering better stability, higher performance and a wealth of new features. For example, native post-processing kernels replace the onnxruntime "postamble" tail, a new fusion pass runs pre-processing as a single fused OpenCL kernel (up to 10x faster than OpenCV), new scheduler defaults raise YOLOv8n 720p throughput from 377 to 682 fps on 4 cores, and a portable `.axe` pipeline format records a pipeline end to end.
+  - The release adds support for several state-of-the-art LLMs, VLMs and ViTs. See [Model Zoo](https://docs.axelera.ai/sdk/reference/models/model-zoo/).
+- **Pipeline Builder API is stable** (`axelera-runtime2` 1.0.0), with higher performance and a wealth of new features. For example, native post-processing kernels replace the onnxruntime "postamble" tail, a new fusion pass runs pre-processing as a single fused OpenCL kernel (up to 10x faster than OpenCV), new scheduler defaults raise YOLOv8n 720p throughput from 377 to 682 fps on 4 cores, and a portable `.axe` pipeline format records a pipeline end to end.
 See [Pipeline Builder API documentaion](docs/reference/pipeline-builder/api/README.md) 
 - **Model Zoo migration to the Pipeline Builder API**: The zoo's models now reach you as standalone Python recipes instead of YAML, in `model_recipes/`. One file per model, self-contained, showing the whole path a production deployment takes: calibration, quantization, compilation with the model's tuned settings, and the end-to-end inference pipeline wired in a few lines with Pipeline Builder. Nothing is hidden in a catalog, so every knob that shaped the published numbers is a line you can read and change.
-  - **Run it, measure it, reproduce it.** Run a recipe to get throughput and a rendered result window straight away. Add `--eval`, with `pip install axelera-zoo[eval]`, to reproduce the published accuracy on the same scoring path the figures were taken with.
+  - **Run it, measure it, reproduce it.** Run a recipe to get throughput and a rendered result window straight away. Add `--eval`, with `pip install axelera-evalsuite`, to reproduce the published accuracy on the same scoring path the figures were taken with.
   - **Start from the closest model.** `axzoo list` shows the catalog, `axzoo info <model>` shows where a model comes from upstream and how it is exported, and `axzoo fork <model>` copies the recipe, its config or its export script into your own project, so a reference model becomes the starting point for your own weights.
 - **AxScript models ship as code**, in `model_axscript/`, one Python package per model with its kernels. A `model_recipes/` file is a model's resolved configuration; an AxScript recipe is its implementation, so the part you change is the kernel. Build, run, benchmark and eval with `python -m model_axscript.vision` or `python -m model_axscript.llm`, and since quantization runs on your machine from the published checkpoint, a fine-tune of a shipped architecture rebuilds by changing one line. See [Model Recipes documentation](model_recipes/README.md).
 - **Native Windows support for the Pipeline Builder**: an MSVC `win_amd64` wheel of `axelera-runtime2` (Python 3.10 to 3.14). Includes a Vulkan-based renderer, and trackers are supported. Pipelines run natively; model compilation remains Linux/WSL2.
@@ -78,7 +71,7 @@ This is a production-ready release of Voyager SDK. Software components and featu
 
 ## Installation and Compatibility
 
-**IMPORTANT — Driver upgrade is mandatory**
+**IMPORTANT: Driver upgrade is mandatory**
 
 The minimum supported PCIe driver is raised on both Linux and Windows. Older drivers are rejected by the runtime.
 
@@ -94,7 +87,7 @@ The minimum supported PCIe driver is raised on both Linux and Windows. Older dri
 - `pip` must stay below 26.2 in SDK environments (26.2 breaks `.pth`-based isolated builds); the SDK images and constraints pin it.
 - **Classic installer** `install.sh` moved from pipenv to uv. `--gen-pipfile` is a deprecated alias for `--gen-uv-input`. `uv` is now an installer prerequisite. The classic installer remains deprecated.
 
-> **Deprecation notice**: the classic SDK Installer (`install.sh`) has been deprecated and is no longer available. Installation via `pip` is the supported path for both new deployments and existing environments.
+> **Deprecation notice**: The classic SDK installer (`install.sh`) is deprecated and still shipped in 1.10.0. Installation via `pip` is the supported path for new and existing environments; the installer will be removed in a later release.
 
 ### Deployed model compatibility
 
@@ -133,7 +126,7 @@ Voyager SDK model zoo includes computer vision tasks and LLMs. The model zoo is 
 
 #### Beta: axzoo and model recipes
 
-The Python model zoo introduced in v1.8 as an Alpha is now the primary way models are built, run and evaluated.
+The Python model zoo introduced in v1.8 as an Alpha is now a public beta (`axelera-zoo` 0.9.0) and the primary way models are built, run and evaluated.
 
 - **Recipes:**
   - An `axzoo` model recipe replaces a YAML declaration with the code that runs. Nothing is resolved behind a schema: the calibration, the compiler call and the pipeline are lines you read, change and diff.
@@ -164,7 +157,7 @@ See [AxScript LLM/VLM toolchain](#alpha-axscript-llmvlm-toolkit) for `axzoo` fea
 
 #### New models in the YAML zoo
 
-For a full list of supported YAML zoo models and data about their performance and accuracy see [here](https://github.com/axelera-ai-hub/voyager-sdk/blob/latest/docs/reference/models/model-zoo.md).
+For a full list of supported YAML zoo models and data about their performance and accuracy see [here](https://docs.axelera.ai/sdk/reference/models/model-zoo/).
 
 Models that are supported but not included in the model zoo are documented [here](https://github.com/axelera-ai-hub/voyager-sdk/blob/latest/docs/reference/models/additional-models.md).
 
@@ -173,7 +166,7 @@ Models that are supported but not included in the model zoo are documented [here
 | YOLACT ResNet-50 (yolact-resnet50-coco-onnx) | 550x550 | ONNX |
 | YOLO26 {n,s,m,l,x} depth (yolo26*-depth-nyudepthv2-onnx) | 640x640 | ONNX |
 
-> **Warning:** The YAML-based model zoo, along with `deploy.py` and `inference.py` will be deprecated in a future release; existing scripts and application code should be migrated to use model recipes and the Pipeline Builder API. The deprecation will not happen before the Pipeline Builder API is GA (Generally Available).
+> **Warning:** The YAML-based model zoo, along with `deploy.py` and `inference.py` will be deprecated in a future release; existing scripts and application code should be migrated to use model recipes and the Pipeline Builder API. The Pipeline Builder API that replaces them is stable (`axelera-runtime2` 1.0.0).
 
 - MobileNetV4-small accuracy. Activations feeding depthwise convolutions are now observed per channel, cutting the int8 top-1 loss from 3.25 to 1.51 points (72.23 against a 73.74 FP32 reference, full ImageNet validation split).
 - YOLO26 semantic segmentation now tracks the current Ultralytics export. The recipes pin 8.4.146, where Ultralytics reduces the class axis inside the graph, so the model declares a (1, 1024, 1024) uint8 class map instead of (1, 19, 1024, 1024) float32 logits. Same weights, same accuracy; what changes is the tail the postamble reproduces. `yolo26n-sem-cityscapes-logits` stays on the 8.4.52 export for consumers that need the per-class scores.
@@ -224,20 +217,20 @@ The following models are available as AxScript models. Run with `python -m model
 
 See **Generative-model enablement** below for the model table.
 
-### Beta: Pipeline Builder API
+### Pipeline Builder API
 
-This release brings the Pipeline Builder API to Beta level of maturity, stability and a wealth of new features. The Pipeline Builder API generates pipelines which are faster end-to-end and gives the developer control over the kernels implementing the model postamble.
+This release makes the Pipeline Builder API stable (`axelera-runtime2` 1.0.0) and brings a wealth of new features. The Pipeline Builder API generates pipelines which are faster end-to-end and gives the developer control over the kernels implementing the model postamble.
 
 Highlights:
 
-- **Native kernels for the model's postamble.** Previously model postamble subgraph ran in onnxruntime; in this release the developer can supply their own kernels via the `using_postable` parameter of `op.load()`.
-- **Pre-process fusion:** `.optimized()` folds color conversion, resize, letterbox, centre-crop, normalization and quantization into one kernel resulting in up to 10.4x higher performance; `--optimize {auto,cl,simd,none}` forces a backend, and a forced kernel that could not be applied now warns instead of quietly running on the CPU; `collect_declines()` tells you why fusion could not be applied.
+- **Native kernels for the model's postamble.** Previously model postamble subgraph ran in onnxruntime; in this release the developer can supply their own kernels via the `using_postamble` parameter of `op.load()`.
+- **Pre-process fusion:** `.optimized()` folds color conversion, resize, letterbox, center-crop, normalization and quantization into one kernel resulting in up to 10.4x higher performance; `--optimize {auto,cl,simd,none}` forces a backend, and a forced kernel that could not be applied now warns instead of quietly running on the CPU; `collect_declines()` tells you why fusion could not be applied.
 - **Improved pipeline scheduling and throughput.** Default queue depths are now tuned per AIPU core, with asynchronous frame submission/completion resulting in higher throughput, for example +81% for yolov8n-coco at 720p.
 - **Improved multi-threaded scaling.** Kernel operators no longer serialize on the Python interpreter lock (GIL). An 8-thread preprocessing workload at 640x640 improved from 0.2x to 7.8x scaling. OpenCL operators are also now safe to share across threads.
-- **Improved video pipelining** through zero-copy buffer import. Image resize from 1080p → 640x640 and 4K -> 640x640 is 3x faster.
+- **Improved video pipelining** through zero-copy buffer import. Image resize from 1080p to 640x640 and 4K to 640x640 is 3x faster.
 - **Multi-stream**: `Scheduler.as_available`, `round_robin`, `with_callback` and `multistream` share one core pool across streams. A new `multipipeline_multimodel` example runs five models across five streams on one core pool.
 - **Profiling**: A new profiler attributes each operator to its model and its role, preamble or postamble, instead of merging same-named ops from different models into one row; it adds a Faults column to separate work from waiting and reports device occupancy, host cores used and achieved in-flight depth.
-- **Packaged pipelines (.axe)**: A pipeline can be saved to a file and loaded back with its real input shape and format, its per-task metadata, and the custom operators it needs declared and checked at load time. See `examples/pipeline_builder/axe.py`.
+- **Packaged pipelines (.axe)**: A pipeline can be saved to a file and loaded back with its real input shape and format, its per-task metadata, and the custom operators it needs declared and checked at load time. See `examples/pipeline_builder/axe.py`. Every parameter is written, default or not, so a default changed in a later release no longer retunes a saved package; `save_axe(provenance=)` records what built the model and `[kernel_info]` the kernel ABI it was compiled against; a package that cannot be rebuilt names the axelera-rt release to install, and one from another release that does load logs a warning naming both releases. See [Model Formats](docs/reference/pipeline-builder/model-formats.md).
 - **Loading**: `op.load` takes an unpacked `.axm` directory, the only form the native runtime loads on Windows. An empty or corrupted `.axm`, typically a failed download, is detected and re-fetched.
 
 #### New task types and operators
@@ -248,7 +241,9 @@ Highlights:
 - **Fast NMS**: `op.nms(algo='fast', top_k=N)`, a different suppression algorithm rather than an approximation, resulting in 1.6x against numpy at 17k-29k rows, 4.5x at 3200.
 - **Decoders for every shipped head**: `op.DecodeDetections`, `op.DecodeSegmentation`, `op.DecodeSsd`, `op.DecodeRetinaFace`, `op.AxPose(keypoint_stride=)`, `op.DecodeYolact`, and `op.DecodeSemanticSegmentation`, with `tensor_roles` to disambiguate aliasing tensor shapes.
 - **Lens and viewpoint correction**: `op.perspective()` and `op.barrel_correct()` in OpenCL with a CPU fallback.
-- **Fused preprocess kernel**. `ResizeClOperator` does color conversion, resize or letterbox, and normalise or quantize in one OpenCL pass; `AxResizeCl` folds resize and centre-crop together.
+- **Tiling over raw rows**: an `op.tiled` body can end in rows instead of a result operator. `op.tiled(point_columns=pose.point_columns)` names the point columns of a wider row, `merge='adjacent'` works on 6-column detection rows, and `batch()` accepts 1-D detection rows as items. `merge='adjacent'` also rejoins instance masks a tile edge cut, where it used to raise.
+- **Cascades over raw arrays**: `op.to_boxes(columns=, format=)` describes rows you keep as numpy by their box, after `op.to_image_space()`; each becomes a `BoxedRow` with `.bbox` and `.row`, so `op.for_each` places what its body builds in the frame as it does for `op.ax_detection()` results, and `op.crop_roi()` with no argument cuts the item's own box.
+- **Fused preprocess kernel**. `ResizeClOperator` does color conversion, resize or letterbox, and normalize or quantize in one OpenCL pass; `AxResizeCl` folds resize and center-crop together.
 
 #### Video decode and sources
 
@@ -279,7 +274,7 @@ Highlights:
 | `examples/pipeline_builder/perspective_yolo.py` | Perspective correction before detection. |
 | `examples/pipeline_builder/barrel_correct_yolo.py` | Lens (barrel) correction before detection. |
 
-New documentation: three AxScript tutorials (quickstart, HuggingFace API, custom weights), the `.axe` format reference, API pages for the postamble, profiler, bench and image-preprocess operators, a C++ axruntime reference, and an LLM and VLM guide. Removed: `examples/llm/llm_compile.py` and `llm_run.py`, replaced by `axzoo build` and the LLM recipes.
+New documentation: three AxScript tutorials (quickstart, Hugging Face API, custom weights), the `.axe` format reference, API pages for the postamble, profiler, bench and image-preprocess operators, a C++ axruntime reference, and an LLM and VLM guide. Removed: `examples/llm/llm_compile.py` and `llm_run.py`, replaced by `axzoo build` and the LLM recipes.
 
 ### Model Compiler
 
@@ -315,7 +310,7 @@ AxScript is also the third build backend of the model zoo (`axzoo build --backen
 #### Alpha: AxScript LLM/VLM toolkit
 
 - `model_axscript/` brings AxScript-based LLMs into the model zoo as a third `axzoo` backend, with its own command lines: `python -m model_axscript.llm {list,build,run,benchmark,eval} <tag>` and `python -m model_axscript.vision {list,build,run,benchmark} <tag>`. Vision scoring goes through `axzoo eval <card>`, where the metric lives.
-- **HuggingFace-style API**: `register_auto()` teaches the Auto classes our model type (`ax_causal_lm`), after which `AutoModelForCausalLM.from_pretrained(<artifact>)` uses transformers' own `generate`; `AutoModelForImageTextToText` does the same for VLMs. Engine primitives `Implementation.ingest_prompt` / `decode_step` / `compute_logits` are available directly, and there is a torch-free run path.
+- **Hugging Face-style API**: `register_auto()` teaches the Auto classes our model type (`ax_causal_lm`), after which `AutoModelForCausalLM.from_pretrained(<artifact>)` uses transformers' own `generate`; `AutoModelForImageTextToText` does the same for VLMs. Engine primitives `Implementation.ingest_prompt` / `decode_step` / `compute_logits` are available directly, and there is a torch-free run path.
 - **Custom weights**: `--weights`, `--head` (segmentation/depth heads), `--calibration`, `--cal-device cuda` GPU calibration, keyed customer artifacts. Tutorials: `axscript-quickstart.md`, `axscript-llm-huggingface.md`, `axscript-custom-weights.md`.
 - **Multi-core chunked prefill** provides top performance by dividing compute across multiple AI cores
 - **Multi context lengths support** - 128, 256 and 512 join the existing 1024, 2048 and 4096.
@@ -351,11 +346,21 @@ AxScript is also the third build backend of the model zoo (`axzoo build --backen
 
 - **Board names re-branded.** Update scripts that parse `axdevice` output due to the change documented in [Tools](#tools).
 - **Minimum supported PCIe driver raised.** For Linux from 1.6.2 to **1.7.0** (1.7.15 recommended) and for Windows from 1.3.14 to **1.4.0** (1.4.1 recommended). Host user space, driver and device firmware must come from the same release (HDIF context-area ABI 1.0, `CMD_HW_GEN` removed).
-- `--metis` is deprecated in favour of `--board` in `axelera.app`; `config.Metis` is an alias of `config.Board`, `get/detect_metis_type` became `get/detect_board_type`, `override_metis=` is `override_board=` (no alias).
-- `op.nms` defaults changed: backend native (pass `backend='opencv'|'torch'` for the old behaviour); oriented boxes default to `algo='fast'` (about 12 % fewer boxes; `algo='greedy'` restores); `xywhr` with `iou_metric='iou'` needs `backend='opencv'`; `max_boxes` semantics differ per algorithm.
+- `--metis` is deprecated in favor of `--board` in `axelera.app`; `config.Metis` is an alias of `config.Board`, `get/detect_metis_type` became `get/detect_board_type`, `override_metis=` is `override_board=` (no alias).
+- `op.nms` defaults changed: backend native (pass `backend='opencv'|'torch'` for the old behavior); oriented boxes default to `algo='fast'` (about 12 % fewer boxes; `algo='greedy'` restores); `xywhr` with `iou_metric='iou'` needs `backend='opencv'`; `max_boxes` semantics differ per algorithm.
 - **Postamble kernels require** `num_classes`; softmax auto-detection was removed (declare `ClassificationPostamble`); `SemanticSegmentationDecode` was removed; `DecodeDetections` raises when width and algo contradict.
 - **Pipeline Builder runtime defaults**: scheduler defaults (2 workers, 2 frames per core, asynchronous submission, batch 1 only on the async path) raise dmabuf residency about 4x; live-source `buffer_size` default 30 to 2; Vulkan is the default renderer in runtime2 and `axelera.runtime2` is required to render from `inference.py`; `Seq.optimized(None)` is deprecated; `save_axe` refuses optimized pipelines; `Perspective`/`BarrelCorrect` moved to `op.img_preprocess`.
+- **Pipeline Builder coordinates**: a result built inside an `op.for_each` body is frame-relative, so its `bbox` is normalized to the frame, not to the crop; `BBox._frame` and the crop-relative reading are gone. A predicate such as `op.filter(fn=lambda o: o.bbox.width > 0.5)` or a custom step calling `bbox.to_pixels(crop_w, crop_h)` inside a cascade now gets frame numbers with no error; express such a threshold as a fraction of the frame, or map the box into the crop yourself.
+- **Pipeline Builder crops of decoder frames**: `op.crop_roi`, `op.center_crop` and `op.tiled` cut an NV12, I420, NV16, Y42B or Y444 frame plane by plane and keep its format and colorimetry, instead of slicing the stacked planes. Where chroma is subsampled a `crop_roi` or tile box widens to even edges, by at most one pixel per edge; `center_crop` shifts by at most one pixel instead and refuses an odd size on such a frame, and a planar frame whose planes do not divide evenly is refused.
+- **Packaged pipelines (.axe) move to schema 2.0.** A package saved by this release does not load on axelera-rt 1.9 or earlier, which read only schema 1.0; a 1.0 package still loads. `save_axe()` refuses, naming the step and the parameter, what would not load back as the pipeline that was saved: a value TOML cannot hold; a class, enum, namedtuple or step defined in a script or inside a function, or a type that does not resolve back to itself; a constructor that cannot take a parameter back by keyword (stored under another name, positional-only, or taken as `*args`); a container parameter the container does not write; a value of the wrong declared type, such as `op.letterbox(640.0, 640)`; any step that rebuilds differently from how it was saved; an observer that no real step follows in the same sequence, `op.for_each` or `op.tiled` body (the last step of a body, the whole of a body or of the pipeline an `op.inference_rate` holds, a branch of an `op.par`), or one with a `save` name; a pipeline `.optimized()` rewrote, including a container it rebuilt; and a read-only package already at the path, which a save used to overwrite. An observer that a real step follows in the same body is still left out, now with a warning. A load that fails on an `OSError` or `MemoryError` raises it as it is, and one whose cause no release explains names both releases without telling you what to install. Loading a 2.x package refuses a field on an operator or postamble that the release does not read, a tag that names nothing or something of another kind, a postamble kernel named by a `"module:Name"` string, a parameter stated both as a value and as unset, and a damaged manifest. `IncompatibleAxeError` takes `(message, written_by, installed, *, remedy=True)` and exposes `written_by` and `installed`; `file_version`, `supported_version` and `message` are gone.
+- **`op.nms` has no `backend` parameter.** Suppression always runs the native kernel: `op.nms(backend=...)` raises `TypeError`, and a 2.x `.axe` that states `backend` fails to load with `IncompatibleAxeError`. The opencv and torch paths and exact rotated-rectangle IoU are gone, so `box_format='xywhr'` needs `iou_metric='probiou'`. This withdraws the advice above to pass `backend='opencv'|'torch'`.
+- **Pipeline Builder tensor-mode crops**: `op.crop_roi(indices=)` reads its columns as model pixels and maps them through the frame context's resize or letterbox; a frame that recorded neither now raises `ValueError`, as does a row with a non-finite value. It runs at the top level only: inside an `op.for_each` item or a `batch()` cascade it raises `ValueError`, because a raw row has no frame to place its crop in; describe the rows first (`op.to_image_space()`, then `op.to_boxes()` or `op.ax_detection()`) and cut each item with `op.crop_roi()`. Each `op.par` branch now starts from the resize or letterbox the `par` was given, and nothing after the `par` sees a branch's own. Put `op.to_image_space` in the same `par` branch as the preprocess it maps through. When a resize and a letterbox were both recorded, the one written last describes the model pixels.
+- **Pipeline Builder `op.to_image_space`**: `op.to_image_space` raises `ValueError` when its stage recorded no `op.resize` or `op.letterbox`. It used to return model pixels unchanged.
+- **Pipeline Builder tiling**: `op.gather` is no longer public, so `op.tiled(...)` is the only fan-in, and a saved pipeline that names `gather` no longer loads.
+- **Pipeline Builder `op.decode_lprnet` is `op.ctc_decode`.** `DecodeLPRNet` and its aliases `decode_lprnet` and `decode_lpr_net` are gone, and a saved pipeline that names them no longer loads. `op.ctc_decode` requires `blank_index` (the old default was `len(charset)`) and `class_axis` (1, 2, or `None` for `(B, T)` class ids that the model took the argmax of). It always collapses repeats and drops the blank. For a model with a second confidence output, put `op.pack(), op.itemgetter(0)` before it.
 - **Model Zoo CLI**: `--pipe` became `--engine {host,aipu}`; `--cores` became `--in-flight`; recipes require explicit `--build`, `--cal-device` and `CALIBRATION_DIR`; `axelera.zoo.passes` and zoo helpers were removed from the recipe surface; compiler TOMLs renamed per family
+- **Pipeline Builder `op.load` of a package (`.axe`) refuses model options.** `op.load('pipeline.axe', ...)` now raises `ValueError` when `core_allocation`, `device_config`, `using_preamble` or `using_postamble` is given, where it used to ignore them; passing `None` is still accepted, and a region of the wrong kind (a `Preamble` as `using_postamble`, say) now raises `TypeError`, before the package is opened. A package carries the options each of its models was loaded with, so a script that shares one `op.load(path, core_allocation=..., device_config=...)` call between `.axm` and `.axe` files must leave these options out for the `.axe`. To change them, state them on the `op.load` of the `.axm` and save the package again with `save_axe()`. To set board settings for one run without saving again, pass `device_config` to the scheduler (`scheduler.create(device_config=...)`), which overrides the one a model was loaded with.
+- **Pipeline Builder resize and letterbox on OpenCL keep a frame of unknown channel order unknown.** On the OpenCL path `op.resize` and `op.letterbox` returned a PACKED frame (a bare array, or a tile cut from one) tagged RGB; they now keep it PACKED, as the CPU path always did. A later `op.color_convert(src='bgr')` therefore swaps the channels on the OpenCL path too, where before it skipped the swap there, so the two paths now give the same output.
 - **libaxmonitor protocol** 1.3 to 1.6: `AxeHostMessage.class` renamed `msg_class` in the `.proto` (wire-compatible).
 
 ## Fixed Issues Since v1.8.0
@@ -371,6 +376,9 @@ AxScript is also the third build backend of the model zoo (`axzoo build --backen
 - Fixed YAML pipeline defects: cascade caps negotiation, the YOLO26 decoder for 5 to 63 classes, `--tiled` crash on yolo26/yolov10, `resize_cl` letterbox padding and YUV tint, dmabuf fd ownership, OpenGL grid positions, YOLACT mask placement.
 - Fixed Model Zoo defects: `--optimize` dropped on eval, `show-config` crash, `--seq-len`/`--num-cal` silently ignored, device not released between report sizes
 - Fix memory leak for cascade pipelines by using YAML/GStreamer
+- Fixed `op.color_convert(src=...)` ignoring `src` for a PACKED `Image`, such as a tile that `op.tiled` cuts from a bare NumPy array; inside `op.tiled` such a body raised `Cannot determine input color format`. `src` now names the format of a PACKED `Image` as it does for a bare array.
+- Fixed `fusion_report()` naming a runtime2 enum or class parameter by its private module path; a runtime2 class, enum or namedtuple type is now named by its class name, as a runtime2 operator already was. Any other type, and a runtime2 class whose name two runtime2 modules define, keeps its full `module:QualName` address. So does a class that its name does not lead back to, such as an enum `op.load_classes` made or a class built inside a function; such an enum also lists its members, so two label files report apart. A member of such an enum names it by its address and a digest of its members, and a namedtuple of such a class by its address. A class, enum member or namedtuple inside another value is now tagged the same way rather than shown as text or a bare value, and a report made while a package is written is the one made in memory.
+- Fixed the Model Zoo weight-download error pointing to a publish step that a customer install does not have; it now tells you to point `AXZOO_ENDPOINT` at a location that holds the weight.
 
 ## Known Issues and Limitations
 
@@ -384,7 +392,7 @@ Unchanged from v1.8.0: pipelines that decode H.264 in software through GStreamer
 
 ### Pipeline Builder
 
-- Optimizations in pipeline builder API such as fusing the model tail and the pipeline's decode are not included in this release.
+- `.optimized()` folds the model tail and the pipeline's decode into one kernel only for the tails listed under `tail_absorb` in [Optimization](docs/reference/pipeline-builder/optimization.md#tail_absorb). `UltralyticsYoloPostamble` with `boxes_and_scores=True` has no fused kernel, so its decode runs as written.
 - Asynchronous mode in Executor v2 is on by default, but its depth is not yet auto-tuned. The default suits larger models; on small, fast models the limitation is higher latency and for high number of streams higher buffer memory per stream.
 - OpenCL preprocess operators do not scale across host threads. The cause is in the driver and is unresolved; adding threads to an OpenCL-heavy preprocess does not add throughput.
 
@@ -395,7 +403,7 @@ Unchanged from v1.8.0: pipelines that decode H.264 in software through GStreamer
 
 ### Other
 
-- Metis Compute Board video output rendering is choppy (1–2 FPS). This impacts rendering to display only; inference performance is not impacted.
+- Metis Compute Board video output rendering is choppy (1 to 2 FPS). This impacts rendering to display only; inference performance is not impacted.
 - MobileNetV3 may yield degraded accuracy on some combinations of hosts and cards.
 - Device monitoring with AxMonitor is not supported on single-MSI hosts (for example Arduino Portenta X8 Mini).
 

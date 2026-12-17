@@ -1,8 +1,11 @@
+---
+title: "Post-Processing with ONNX Postamble Graphs"
+---
 # Post-Processing with ONNX Postamble Graphs
 
 ## Overview
 
-This guide explains how to handle postamble graphs with the low-level `axelera.runtime` Python API. When models are compiled for Axelera's Metis AIPU, the compiler may split the model graph to extract operations that are not efficient to run on the AIPU (like certain pooling, regression, or normalization operations). These extracted operations typically appear at the beginning or end of the model, and are available as preamble and postamble ONNX graphs along with other compiled model artifacts. If you do not handle the processing of the operations in these graphs, you will get incorrect output from your model. This guide explains how to incorporate the post-processing graphs correctly with your application so you get the results you expect.
+This guide explains how to handle postamble graphs with the low-level `axelera.runtime` Python API. When models are compiled for an Axelera AIPU, the compiler may split the model graph to extract operations that are not efficient to run on the AIPU (like certain pooling, regression, or normalization operations). These extracted operations typically appear at the beginning or end of the model, and are available as preamble and postamble ONNX graphs along with other compiled model artifacts. If you do not handle the processing of the operations in these graphs, you will get incorrect output from your model. This guide explains how to incorporate the post-processing graphs correctly with your application so you get the results you expect.
 
 When using the low-level API, you must manually handle postamble processing that higher-level APIs (Pipeline Builder `op.load`, InferenceStream, AxInferenceNet) manage automatically. If you haven't completed the [Quick Start](axruntime-python-quickstart.md) yet, start there to understand basic inference execution and tensor transformations.
 
@@ -17,7 +20,7 @@ For most models, the pre-processing "preamble" ONNX graph is empty, meaning all 
 - Completed [Quick Start](axruntime-python-quickstart.md) and [Basic Usage Tutorial](basic-usage-tutorial.md)
 - Understand TensorInfo, quantization, padding, and tensor transformations
 - ONNX Runtime installed (included with SDK)
-- SDK activated: `source venv/bin/activate`
+- SDK activated: `source venv_<version>/bin/activate`
 
 ---
 
@@ -32,7 +35,7 @@ You can check your compiled model for a postamble graph in two ways:
 import json
 from pathlib import Path
 
-model_dir = Path("build/yolo11s-coco-onnx")
+model_dir = Path("build/yolo11s-coco-onnx/yolo11s-coco-onnx/1")
 manifest_path = model_dir / "manifest.json"
 
 if manifest_path.exists():
@@ -194,7 +197,7 @@ from axelera.runtime import Context
 from pathlib import Path
 
 # Model path (passed from command line)
-model_path = Path("build/yolo11s-coco-onnx/model.json")
+model_path = Path("build/yolo11s-coco-onnx/yolo11s-coco-onnx/1/model.json")
 
 # Existing initialization
 ctx = Context()
@@ -294,12 +297,12 @@ Instead of using ONNX Runtime, you can manually implement the postamble operatio
 **For YOLO11s**, the postamble contains the detection head operations. The manual implementation in [yolo_utils.py](../../../examples/axruntime/python/utils/yolo_utils.py) shows:
 
 ```python
-# Stage 1: Axelera transformations (lines 280-288)
+# Stage 1: Axelera transformations (postprocess_yolo_detection, lines 371-379)
 depadded = axelera_depad(output, info.padding)
 dequantized = axelera_dequantize(depadded, info.scale, info.zero_point)
 features_nchw = np.transpose(dequantized, (0, 3, 1, 2))
 
-# Stage 2: Manual postamble operations (lines 106-187)
+# Stage 2: Manual postamble operations (decode_yolo_detections, lines 192-272)
 # Implements DFL, sigmoid, anchor generation, box decoding
 decoded_boxes = decode_yolo_detections(features_nchw, ...)
 
@@ -378,9 +381,9 @@ Two complete examples are provided showing both approaches:
 
 **Manual Implementation Approach**: [axruntime_yolo11.py](../../../examples/axruntime/python/axruntime_yolo11.py)
 - Manually implements postamble operations in numpy (see [yolo_utils.py](../../../examples/axruntime/python/utils/yolo_utils.py))
-- Depad/transpose/dequantize in `yolo_utils.postprocess_yolo_detection()` (lines 280-288)
-- Manual DFL + sigmoid + box decoding in `yolo_utils.decode_yolo_detections()` (lines 106-187)
-- NMS in `yolo_utils.apply_nms()` (lines 189-249)
+- Depad/transpose/dequantize in [`yolo_utils.postprocess_yolo_detection()`](../../../examples/axruntime/python/utils/yolo_utils.py#L339-L400)
+- Manual DFL + sigmoid + box decoding in [`yolo_utils.decode_yolo_detections()`](../../../examples/axruntime/python/utils/yolo_utils.py#L192-L272)
+- NMS in [`yolo_utils.apply_nms()`](../../../examples/axruntime/python/utils/yolo_utils.py#L275-L336)
 
 Both examples produce identical detection results. The ONNX Runtime version is simpler to implement, while the manual version provides more control over the implementation.
 
@@ -405,7 +408,3 @@ This approach ensures exact output matching your original ONNX model while lever
 - [Basic Usage Tutorial](basic-usage-tutorial.md) - Understanding TensorInfo and quantization
 - [Postambles in Pipeline Builder](../../reference/pipeline-builder/postamble.md) - Running the postamble with `op.load`, and writing a native kernel for it
 - [API Reference](../../reference/apis/axruntime-py.md) - Complete API documentation
-
----
-
-**Last Updated**: 2026-02-11

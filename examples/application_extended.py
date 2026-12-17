@@ -18,8 +18,8 @@ tracers = inf_tracers.create_tracers('core_temp', 'end_to_end_fps', 'cpu_usage',
 stream = create_inference_stream(
     network="yolov5m-v7-coco-tracker",
     sources=[
-        str(framework / "media/traffic1_1080p.mp4"),
-        str(framework / "media/traffic2_1080p.mp4"),
+        str(framework / "media/h265/traffic1_1080p.mp4"),
+        str(framework / "media/h265/traffic2_1080p.mp4"),
     ],
     pipe_type='gst',
     log_level=logging_utils.INFO,  # INFO, DEBUG, TRACE

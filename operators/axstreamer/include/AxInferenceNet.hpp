@@ -36,9 +36,9 @@ struct InferenceProperties {
   int max_buffers{ 0 };
 
   // Used only when inference is dispatched via axruntime's async (non-blocking)
-  // executor, which is selected automatically for batch-size-1 models (see
-  // Ax::create_inference). Controls how many frames may be in flight per
-  // instance concurrently.
+  // executor, which is selected automatically when a completion callback is
+  // given (see Ax::create_inference). Controls how many batches may be in
+  // flight per instance concurrently.
   int max_inflight{ 4 };
   int max_pending{ 8 };
 };
@@ -181,6 +181,9 @@ std::unique_ptr<InferenceNet> create_inference_net(const InferenceNetProperties 
 /// @param allocation_context - If non-null then it is used to create plugins
 /// that can avoid copying buffers that are created in axtransform operators
 /// and passed to AxInferenceNet.
+/// @throws std::runtime_error if a plugin fails to load, or if a preproc or
+/// postproc entry has a lib after an entry without one (the lists must not
+/// have gaps).
 LoadedInferenceNetProperties load_inferencenet_plugins(const InferenceNetProperties &properties,
     Ax::Logger &logger, AxAllocationContext *allocation_context);
 

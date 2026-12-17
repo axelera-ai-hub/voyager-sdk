@@ -86,7 +86,20 @@ def _lane_pack(x) -> np.ndarray:
     return np.ascontiguousarray(x.reshape(*x.shape[:-1], x.shape[-1] // PWORD, PWORD))
 
 
-def cached_reference(repo_id, layer, seq, calib_budget, cal_device, cache_dir):
+#: `--impl` -> the registered implementation whose kernel is measured, and whose load flags
+#: (`Implementation.load_overrides`) the calibrated reference is loaded with.
+_IMPLEMENTATIONS = {"europa": "qwen3.5-europa-multicore", "metis": "qwen3.5-metis"}
+
+
+def cached_reference(
+    repo_id,
+    layer,
+    seq,
+    calib_budget,
+    cal_device,
+    cache_dir,
+    implementation=_IMPLEMENTATIONS["europa"],
+):
     """(bundle, layer_in, layer_out) -- calibrating and running torch ONCE, then reusing.
 
     Calibration (~2-3 min) and the torch reference (~1 min: the deltanet layers ahead of
@@ -94,11 +107,12 @@ def cached_reference(repo_id, layer, seq, calib_budget, cal_device, cache_dir):
     the compile. Caching them turns an iteration into compile+device-run, which is what makes
     bisecting the kernel practical. Keyed by everything either output depends on, so a changed
     seq/layer/budget cannot silently reuse the wrong tensors -- note the KERNEL is deliberately
-    NOT part of the key: recompiling it is exactly what we are iterating on.
+    NOT part of the key: recompiling it is exactly what we are iterating on. The implementation
+    IS: its load flags decide which model is calibrated (the Metis kernel binds a float conv).
     """
     from ..quantized_model import QuantizedModel
 
-    key = f"{repo_id.replace('/', '_')}_L{layer}_s{seq}_cb{calib_budget}"
+    key = f"{repo_id.replace('/', '_')}_{implementation}_L{layer}_s{seq}_cb{calib_budget}"
     root = Path(cache_dir) / key
     refs, bundle_dir = root / "refs.npz", root / "bundle"
     if refs.is_file() and (bundle_dir / "quantized_model.json").is_file():
@@ -108,7 +122,9 @@ def cached_reference(repo_id, layer, seq, calib_budget, cal_device, cache_dir):
 
     import torch
 
-    model, bundle, _ = load_quantized_pair(repo_id, cal_device, calib_budget, seq)
+    model, bundle, _ = load_quantized_pair(
+        repo_id, cal_device, calib_budget, seq, implementation=implementation
+    )
     from ..generate import load_tokenizer
 
     ids = _calibration_text(load_tokenizer(repo_id), seq)
@@ -126,15 +142,26 @@ def cached_reference(repo_id, layer, seq, calib_budget, cal_device, cache_dir):
     return bundle, li, lo
 
 
-def load_quantized_pair(repo_id: str, cal_device: str, calib_budget: int, context_len: int):
-    """(torch fakequant model, exported bundle, config) -- one calibration, so scales agree."""
+def load_quantized_pair(
+    repo_id: str,
+    cal_device: str,
+    calib_budget: int,
+    context_len: int,
+    implementation: str = _IMPLEMENTATIONS["europa"],
+):
+    """(torch fakequant model, exported bundle, config) -- one calibration, so scales agree.
+
+    Loaded with `implementation`'s own load flags, so the reference is the model that
+    implementation's kernel binds.
+    """
     import torch
 
     from ..generate import GenerationConfig, _tokenize_calibration, build_quantized_model
+    from ..implementation import get_implementation
     from ..models.architecture import get_architecture
 
     cfg = GenerationConfig(
-        implementation="qwen3.5-europa-multicore",
+        implementation=implementation,
         repo_id=repo_id,
         context_len=context_len,
         cal_device=cal_device,
@@ -142,9 +169,11 @@ def load_quantized_pair(repo_id: str, cal_device: str, calib_budget: int, contex
     )
     arch = get_architecture("qwen3.5")
     _logger.info("loading %s on %s ...", repo_id, cal_device)
-    model = arch.load_pretrained(
-        repo_id, dtype=torch.float32, device=cal_device, quantize_attention=True
-    )
+    overrides = {**get_implementation(implementation).load_overrides, "quantize_attention": True}
+    model = arch.load_pretrained(repo_id, dtype=torch.float32, device=cal_device, **overrides)
+    from ..quant import apply_down_proj_clip
+
+    apply_down_proj_clip(model, "qwen3.5", cfg.clip_down_proj)  # as the build does
     calib = _tokenize_calibration(cfg)
     _logger.info("calibrating + quantizing (%d samples) ...", len(calib))
     arch.quantize(model, calib, smooth_alpha=cfg.smooth_alpha, qk_alpha=cfg.qk_alpha)
@@ -192,6 +221,7 @@ def run_device_layer(
     from axelera.compiler.alto.compiler.config import AltoConfig, HardwareGeneration, Target
     from axelera.compiler.alto.compiler.driver import compile as alto_compile
 
+    from ..host_inputs import make_pad_mask, make_valid_len
     from ..implementation import make_causal_mask, make_mask_query_positions, make_seq_pos
     from ..layout import extract_layer_buffer_spec
 
@@ -242,7 +272,6 @@ def run_device_layer(
         generation=generation,
         target=Target.DEVICE,
         num_cores=cores if which == "europa" else 1,
-        enable_tiling_injection=True,
         enable_buffer_promotion=False,
         # enable_datapath_fusion is deliberately left unset: AltoConfig defaults it to
         # False, which is what both qwen3.5 kernels want and what the production compile
@@ -277,6 +306,9 @@ def run_device_layer(
         # metis layer takes the dense mask. Offer both; only the declared one is bound.
         "attn_mask_positions": make_mask_query_positions(positions),
         "attn_mask": make_causal_mask(positions, model_config.num_attention_heads, seq),
+        # The metis DeltaNet prefill takes which rows are real: all of them here.
+        "pad_mask": make_pad_mask(np.ones((1, seq), bool)),
+        "valid_len": make_valid_len(seq),
     }
     prim = mod["main"]  # inputs are positional, in prim_func parameter order
     inputs, missing = [], []
@@ -366,7 +398,7 @@ def main(argv=None) -> int:
     args = p.parse_args(argv)
     logging.basicConfig(level=args.log_level)
 
-    from ..implementation import _REGISTRY
+    from ..implementation import get_implementation
     from ..models.architecture import get_architecture
 
     bundle, layer_in, layer_out = cached_reference(
@@ -376,6 +408,7 @@ def main(argv=None) -> int:
         args.calib_budget,
         args.cal_device,
         args.cache_dir,
+        implementation=_IMPLEMENTATIONS[args.impl],
     )
     model_config = get_architecture("qwen3.5").config_from_dict(bundle.config)
 
@@ -383,7 +416,7 @@ def main(argv=None) -> int:
     device_out, emulated = run_device_layer(
         bundle,
         model_config,
-        _REGISTRY["qwen3.5-europa-multicore"],
+        get_implementation("qwen3.5-europa-multicore"),
         args.layer,
         args.seq,
         args.cores,

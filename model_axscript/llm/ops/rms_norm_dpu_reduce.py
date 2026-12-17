@@ -37,11 +37,10 @@ Otherwise it tiles N_dims[1] (the axis after batch), keeping the inner N
 axes whole per tile, so the Datapath count is B x ceil(N_dims[1]/tile)
 rather than prod(N_dims[:-1]) -- it does not blow up per-head.
 """
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 import math
 
 from axelera.compiler.alto.axol import atomic
-from axelera.compiler.alto.axol.common import buffer_slice_with_defaults
 from axelera.compiler.alto.axol.utils import to_int_tuple, to_tuple
 from axelera.compiler.alto.axol.utils.lut_chain import ChainedLUTMethod, chained_lut_dpu
 from axelera.compiler.alto.compiler.config import HardwareGeneration
@@ -57,9 +56,10 @@ from tvm import tir
 # mypy: disable-error-code="attr-defined, index, arg-type"
 # flake8: noqa: C901
 
-# Fraction of L1 the single-dispatch path may consume for input+output combined.
-# EnforceMemoryConstraints starts complaining as total data nears L1; 0.55 keeps
-# a safety cushion. Cells beyond that fall through to the tiled path.
+# Fraction of L1 the input+output of a single dispatch may consume.
+# EnforceMemoryConstraints counts every buffer live beside them, so a dispatch sized to the
+# whole L1 fails as soon as anything else is resident; 0.55 keeps a safety cushion.
+# Cells beyond that fall through to the tiled path, whose tile size the compiler picks.
 _SINGLE_DISPATCH_RATIO = 0.55
 
 
@@ -92,7 +92,9 @@ def _compute_tile_size(
     """
     mem_per_unit = inner_n_count * D_blocks * (_vec_bytes(input_dtype) + _vec_bytes(output_dtype))
     fixed_overhead = num_consts * PWORD * 4 + extra_l1_bytes
-    l1_budget = MEMORY_SIZES[generation][MemoryScope.L1] - fixed_overhead
+    l1_budget = (
+        int(MEMORY_SIZES[generation][MemoryScope.L1] * _SINGLE_DISPATCH_RATIO) - fixed_overhead
+    )
     if mem_per_unit <= 0 or l1_budget <= 0:
         raise ValueError(
             f"dpu_reduce: invalid memory budget (inner_n_count={inner_n_count}, "
@@ -168,6 +170,13 @@ class RMSNormDPUReduce(ScriptOp):
         "With rope_trig the params are instead held in registers, since IFD1 carries only one "
         "per-row operand (see quant_resident).",
     )
+    affine_output = Arg(
+        bool,
+        default=False,
+        kw=True,
+        description="Apply ``quant_params`` as a float affine epilogue (out * scale + bias), "
+        "not an int8 quantize: a weight too wide to hold in DPU registers.",
+    )
     rope_trig = Arg(
         MetisTypes[tir.Buffer, "..."] | None,
         default=None,
@@ -176,6 +185,7 @@ class RMSNormDPUReduce(ScriptOp):
         "(fuses norm->rope->quantize for the q/k head tensors). Shape (1, seq, D_blocks): per "
         "position, [:D_blocks//2] = sin, [D_blocks//2:] = cos. Streamed per row indexed by the LAST "
         "N (position) axis; the reduction (head_dim) must split into a sin/cos half (D_blocks even). "
+        "A (batch, seq, D_blocks) trig is also indexed by the first N (batch) axis. "
         "The full-seq trig is staged in L1 once and its footprint is reserved in the tile-size "
         "budget (extra_l1_bytes), so it works on both the single-dispatch and tiled paths. NB the "
         "DPU keeps fp18 through norm->rope->quant in registers (vs the unfused chain widening to "
@@ -274,7 +284,7 @@ class RMSNormDPUReduce(ScriptOp):
                     f"quant_params must have 2*{D_blocks} = {2 * D_blocks} PWORD blocks "
                     f"(interleaved scale,zp per D block), got shape {tuple(self.quant_params.shape)}."
                 )
-            if self.output is not None:
+            if self.output is not None and not self.affine_output:
                 out_dtype = (
                     self.output.dtype
                     if hasattr(self.output, "dtype")
@@ -285,7 +295,8 @@ class RMSNormDPUReduce(ScriptOp):
 
     def infer_outputs(self) -> dict[str, BufferInfo]:
         # Fused quantize emits int8; otherwise the output matches the input dtype.
-        dtype = "int8x64" if self.quant_params is not None else self.input.dtype
+        quant = self.quant_params is not None and not self.affine_output
+        dtype = "int8x64" if quant else self.input.dtype
         return {
             "output": BufferInfo(
                 shape=tuple(self.input.shape),
@@ -342,11 +353,17 @@ class RMSNormDPUReduce(ScriptOp):
             _data_bytes(N_dims, D_blocks, input_dtype, output_dtype)
             <= int(l1_size * _SINGLE_DISPATCH_RATIO) - trig_l1_bytes
         )
+        trig_rows = int(rope_trig.shape[0]) if has_rope else 1
+        if trig_rows > 1 and (not fits_in_one_dispatch or int(N_dims[0]) != trig_rows):
+            raise NotImplementedError(
+                f"a per-row rope_trig ({trig_rows} rows) needs the single-dispatch path and the "
+                f"input's first N axis to be the batch (got N dims {tuple(N_dims)})"
+            )
 
         # Per-Datapath kernel. in_source/out_dest are buffer-likes
         # (DDR-resident for single-dispatch, L1 tiles otherwise);
         # n_grid_extents is the N grid for this dispatch.
-        def _run_kernel(in_source, out_dest, n_grid_extents):
+        def _run_kernel(in_source, out_dest, n_grid_extents, trig_source=trig_l1):
             with A.Datapath():
                 with (
                     A.decl_stream(input_dtype) as input_stream,
@@ -402,12 +419,15 @@ class RMSNormDPUReduce(ScriptOp):
                         # Per-row RoPE trig, indexed by POSITION (the last N axis): for each
                         # N-row push its (sin || cos) blocks. rope_trig is (1, seq, D_blocks);
                         # trig[0, pos, :] -- re-read per head (broadcast across heads).
+                        # A per-row trig (batch, seq, D_blocks) is indexed by the FIRST N axis
+                        # too (the batch row; single-dispatch only, where it is global).
                         with A.grid(*n_grid_extents) as n_loop_vars:
                             n_loop_vars = to_tuple(n_loop_vars)
                             pos = n_loop_vars[-1]
+                            row = n_loop_vars[0] if trig_rows > 1 else 0
                             with A.grid(D_blocks) as kk:
                                 with A.IFD(num=1):
-                                    A.stream_push(trig_stream, trig_l1[0, pos, kk])
+                                    A.stream_push(trig_stream, trig_source[row, pos, kk])
 
                     with A.grid(*n_grid_extents):
                         with A.DPU():
@@ -484,15 +504,15 @@ class RMSNormDPUReduce(ScriptOp):
                                     x_buf, A.cast(input_stream.pop(), "float18x64"), (k,)
                                 )
 
-                            A.buffer_store(sum_sq, x_buf[0] * x_buf[0], (0,))
+                            A.buffer_store(sum_sq, x_buf[0] * x_buf[0])
                             if D_blocks > 1:
                                 with A.unroll(1, D_blocks) as k:
-                                    A.buffer_store(sq_tmp, x_buf[k] * x_buf[k], (0,))
-                                    A.buffer_store(sum_sq, sum_sq[0] + sq_tmp[0], (0,))
+                                    A.buffer_store(sq_tmp, x_buf[k] * x_buf[k])
+                                    A.buffer_store(sum_sq, sum_sq + sq_tmp)
 
-                            A.buffer_store(sum_sq, A.dpu.ops.add_reduce(sum_sq[0]), (0,))
+                            A.buffer_store(sum_sq, A.dpu.ops.add_reduce(sum_sq))
 
-                            A.buffer_store(mean_plus_eps, sum_sq[0] * one_over_d_reg[0], (0,))
+                            A.buffer_store(mean_plus_eps, sum_sq * one_over_d_reg[0], (0,))
                             A.buffer_store(mean_plus_eps, mean_plus_eps[0] + eps_reg[0], (0,))
 
                             invsqrt_dst = invsqrt_pre if newton_const is not None else one_over_rms
@@ -510,10 +530,10 @@ class RMSNormDPUReduce(ScriptOp):
                             )
 
                             if newton_const is not None:
-                                A.buffer_store(newton_tmp, invsqrt_pre[0] * invsqrt_pre[0], (0,))
-                                A.buffer_store(newton_tmp, mean_plus_eps[0] * newton_tmp[0], (0,))
-                                A.buffer_store(newton_tmp, newton_regs[0] - newton_tmp[0], (0,))
-                                A.buffer_store(invsqrt_pre, invsqrt_pre[0] * newton_tmp[0], (0,))
+                                A.buffer_store(newton_tmp, invsqrt_pre[0] * invsqrt_pre[0])
+                                A.buffer_store(newton_tmp, mean_plus_eps[0] * newton_tmp)
+                                A.buffer_store(newton_tmp, newton_regs[0] - newton_tmp)
+                                A.buffer_store(invsqrt_pre, invsqrt_pre[0] * newton_tmp, (0,))
                                 A.buffer_store(one_over_rms, invsqrt_pre[0] * newton_regs[1], (0,))
 
                             if has_rope:
@@ -538,50 +558,44 @@ class RMSNormDPUReduce(ScriptOp):
                                 #    (the DPU lowers a*b then -/+ , not a compound a*b - c*d);
                                 #    read both halves before storing back.
                                 with A.unroll(0, rope_half) as k:
-                                    A.buffer_store(out_tmp, norm_buf[k] * cos_r[k], (0,))
+                                    A.buffer_store(out_tmp, norm_buf[k] * cos_r[k])
+                                    A.buffer_store(rope_t1, norm_buf[k + rope_half] * sin_r[k])
+                                    A.buffer_store(rope_t2, out_tmp - rope_t1)  # y_k
+                                    A.buffer_store(out_tmp, norm_buf[k + rope_half] * cos_r[k])
+                                    A.buffer_store(rope_t1, norm_buf[k] * sin_r[k])
                                     A.buffer_store(
-                                        rope_t1, norm_buf[k + rope_half] * sin_r[k], (0,)
-                                    )
-                                    A.buffer_store(rope_t2, out_tmp[0] - rope_t1[0], (0,))  # y_k
-                                    A.buffer_store(
-                                        out_tmp, norm_buf[k + rope_half] * cos_r[k], (0,)
-                                    )
-                                    A.buffer_store(rope_t1, norm_buf[k] * sin_r[k], (0,))
-                                    A.buffer_store(
-                                        norm_buf, out_tmp[0] + rope_t1[0], (k + rope_half,)
+                                        norm_buf, out_tmp + rope_t1, (k + rope_half,)
                                     )  # y_{k+h}
-                                    A.buffer_store(norm_buf, rope_t2[0], (k,))
+                                    A.buffer_store(norm_buf, rope_t2, (k,))
                                 # 4. per-channel quantize + int8 cast, in block order.
                                 with A.unroll(0, D_blocks) as k:
-                                    A.buffer_store(out_tmp, norm_buf[k], (0,))
+                                    A.buffer_store(out_tmp, norm_buf[k])
                                     if has_quant:
-                                        A.buffer_store(out_tmp, out_tmp[0] * qp_regs[2 * k], (0,))
-                                        A.buffer_store(
-                                            out_tmp, out_tmp[0] + qp_regs[2 * k + 1], (0,)
-                                        )
+                                        A.buffer_store(out_tmp, out_tmp * qp_regs[2 * k])
+                                        A.buffer_store(out_tmp, out_tmp + qp_regs[2 * k + 1])
                                     A.stream_push(
-                                        output_stream, A.cast(out_tmp[0], output_buffer.dtype)
+                                        output_stream, A.cast(out_tmp, output_buffer.dtype)
                                     )
                             else:
                                 with A.unroll(0, D_blocks) as k:
-                                    A.buffer_store(out_tmp, x_buf[k] * one_over_rms[0], (0,))
+                                    A.buffer_store(out_tmp, x_buf[k] * one_over_rms[0])
                                     if has_weight:
                                         # lane j of block k == D-index k*64+j, lane-aligned.
-                                        A.buffer_store(out_tmp, out_tmp[0] * weight_regs[k], (0,))
+                                        A.buffer_store(out_tmp, out_tmp * weight_regs[k])
                                     if has_quant:
                                         # Fused per-channel quantize: out * scale + zero_point,
                                         # params streamed (popped) per block; the int8 cast below
                                         # rounds + clips to [-128, 127].
                                         A.buffer_store(
-                                            qs_tmp, A.cast(qp_stream.pop(), "float18x64"), (0,)
+                                            qs_tmp, A.cast(qp_stream.pop(), "float18x64")
                                         )
                                         A.buffer_store(
-                                            qz_tmp, A.cast(qp_stream.pop(), "float18x64"), (0,)
+                                            qz_tmp, A.cast(qp_stream.pop(), "float18x64")
                                         )
-                                        A.buffer_store(out_tmp, out_tmp[0] * qs_tmp[0], (0,))
-                                        A.buffer_store(out_tmp, out_tmp[0] + qz_tmp[0], (0,))
+                                        A.buffer_store(out_tmp, out_tmp * qs_tmp)
+                                        A.buffer_store(out_tmp, out_tmp + qz_tmp)
                                     A.stream_push(
-                                        output_stream, A.cast(out_tmp[0], output_buffer.dtype)
+                                        output_stream, A.cast(out_tmp, output_buffer.dtype)
                                     )
 
                     # ODR: drain to the destination buffer.
@@ -601,17 +615,16 @@ class RMSNormDPUReduce(ScriptOp):
             _run_kernel(input, output_buffer, N_dims)
             return
 
-        # Tiled path: tile N_dims[1] (the axis after batch); keep inner N
-        # axes whole per tile.  Walk outward if the inner-N slab doesn't fit,
-        # until _compute_tile_size succeeds.
-        def _try_tile_axis(idx):
-            leading = N_dims[:idx]
+        # Tiled path: tile N_dims[1] (the axis after batch), one leading index at a time, and
+        # keep the inner N axes whole per tile. Walk inward while one row of the tiled axis
+        # does not fit. The tile size is left to the compiler, which sizes it against every
+        # buffer live beside it.
+        def _unit_fits(idx):
             inner = N_dims[idx + 1 :]
-            inner_count = math.prod(inner) if inner else 1
             try:
-                ts, nft, rem = _compute_tile_size(
+                _compute_tile_size(
                     N_dims[idx],
-                    inner_count,
+                    math.prod(inner) if inner else 1,
                     D_blocks,
                     input_dtype,
                     output_dtype,
@@ -620,61 +633,37 @@ class RMSNormDPUReduce(ScriptOp):
                     extra_l1_bytes=trig_l1_bytes,
                 )
             except ValueError:
-                return None
-            return leading, inner, ts, nft, rem
+                return False
+            return True
 
-        chosen = None
-        if len(N_dims) >= 2:
-            for tile_idx in range(1, len(N_dims)):
-                chosen = _try_tile_axis(tile_idx)
-                if chosen is not None:
-                    break
-
-        if chosen is None:
-            leading_N_dims = ()
-            inner_N_dims = ()
-            tile_size, num_full_tiles, remainder = _compute_tile_size(
-                N_dims[0],
-                1,
-                D_blocks,
-                input_dtype,
-                output_dtype,
-                num_consts,
-                generation,
-                extra_l1_bytes=trig_l1_bytes,
+        tiled_axes = range(1, len(N_dims)) if len(N_dims) >= 2 else ()
+        tile_axis = next((idx for idx in tiled_axes if _unit_fits(idx)), 0)
+        if tile_axis == 0 and not _unit_fits(0):
+            budget = int(l1_size * _SINGLE_DISPATCH_RATIO) - num_consts * PWORD * 4 - trig_l1_bytes
+            trig = ", + trig" if trig_l1_bytes else ""
+            raise ValueError(
+                f"dpu_reduce: one N position ({D_blocks} D blocks{trig}) exceeds the L1 budget "
+                f"({budget} bytes)"
             )
-        else:
-            leading_N_dims, inner_N_dims, tile_size, num_full_tiles, remainder = chosen
 
-        def _process_tile(leading_indices, tile_start, tile_count):
-            tile_idx = (
-                leading_indices
-                + (slice(tile_start, tile_start + tile_count),)
-                + (slice(None),) * len(inner_N_dims)
-                + (slice(None),) * len(D_outer_dims)
-            )
-            input_tile_l1 = atomic.copy(input[tile_idx], scope=A.L1)
-            output_tile_l1, _ = buffer_slice_with_defaults(
-                None,
-                shape=(tile_count,) + inner_N_dims + D_outer_dims,
-                dtype=output_buffer.dtype,
-                scope=A.L1,
-            )
-            _run_kernel(input_tile_l1, output_tile_l1, (tile_count,) + inner_N_dims)
-            atomic.copy(output_tile_l1, output=output_buffer[tile_idx])
-
-        def _dispatch_tiles(leading_indices):
-            if num_full_tiles > 0:
-                with A.grid(num_full_tiles) as t:
-                    _process_tile(leading_indices, t * tile_size, tile_size)
-            if remainder > 0:
-                _process_tile(leading_indices, num_full_tiles * tile_size, remainder)
-
-        if leading_N_dims:
-            with A.grid(*leading_N_dims) as leading_vars:
-                _dispatch_tiles(to_tuple(leading_vars))
-        else:
-            _dispatch_tiles(())
+        in_l1 = A.alloc_buffer(to_int_tuple(input.shape), input.dtype, scope=A.L1)
+        out_l1 = A.alloc_buffer(to_int_tuple(output_buffer.shape), output_buffer.dtype, scope=A.L1)
+        with ExitStack() as loops:
+            src, in_view, out_view, dst = input, in_l1, out_l1, output_buffer
+            trig_view = trig_l1
+            for axis in range(tile_axis + 1):
+                extent = N_dims[axis]
+                tile = loops.enter_context(
+                    A.tiles(extent, num_tiles=extent if axis < tile_axis else None)
+                )
+                src, in_view = src.tile(tile, dim=axis), in_view.tile(tile, dim=axis)
+                out_view, dst = out_view.tile(tile, dim=axis), dst.tile(tile, dim=axis)
+                if has_rope and axis == len(N_dims) - 1:
+                    # A seq tile reads the trig rows of its own positions.
+                    trig_view = trig_view.tile(tile, dim=1)
+            atomic.copy(src, output=in_view)
+            _run_kernel(in_view, out_view, tuple(in_view.shape[: len(N_dims)]), trig_view)
+            atomic.copy(out_view, output=dst)
 
     # ------------------------------------------------------------------ #
 
@@ -716,12 +705,15 @@ class RMSNormDPUReduce(ScriptOp):
         if self.rope_trig is not None:
             # Half-rotation RoPE, per-row by position (last N axis -> row r maps to pos
             # r % seq for the (heads, seq) layout). trig (1, seq, D): [:d/2]=sin, [d/2:]=cos.
-            seq = int(self.rope_trig.shape[1])
-            trig = self.rope_trig.astype(np.float32).reshape(seq, d)
+            # A per-row trig (batch, seq, D) indexes the batch row too (r // rows-per-row).
+            trig_rows, seq = int(self.rope_trig.shape[0]), int(self.rope_trig.shape[1])
+            trig = self.rope_trig.astype(np.float32).reshape(trig_rows, seq, d)
             half = d // 2
-            pos = np.arange(normalized.shape[0]) % seq
-            sin = emu.rf18(trig[:, :half][pos])
-            cos = emu.rf18(trig[:, half:][pos])
+            r = np.arange(normalized.shape[0])
+            pos = r % seq
+            row = r // (normalized.shape[0] // trig_rows)
+            sin = emu.rf18(trig[row, pos, :half])
+            cos = emu.rf18(trig[row, pos, half:])
             x1, x2 = normalized[:, :half], normalized[:, half:]
             y1 = emu.rf18(emu.rf18(x1 * cos) - emu.rf18(x2 * sin))
             y2 = emu.rf18(emu.rf18(x2 * cos) + emu.rf18(x1 * sin))

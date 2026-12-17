@@ -149,6 +149,12 @@ def _to_type(t, allow_variable=True, allow_sentinel=False, existing=None, use_en
                 use_enum_values=use_enum_values,
             )
         else:
+            # typing caches a Union by its set of members, so the declared order can come back
+            # changed (Union[int, bool] as Union[bool, int]). StrictYAML tries the members in
+            # order and Bool accepts 0 and 1, so plain scalars get a fixed order.
+            scalar_order = {int: 0, float: 1, bool: 2, str: 3}
+            if all(a in scalar_order for a in args):
+                args = sorted(args, key=scalar_order.get)
             cast = Union[
                 [
                     _to_type(

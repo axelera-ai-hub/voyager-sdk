@@ -1,13 +1,11 @@
 // Copyright Axelera AI, 2024
 #include "unittest_ax_common.h"
 
-extern bool has_opencl_platform();
-
 namespace
 {
 TEST(resize_cl, two2one)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -119,7 +117,7 @@ TEST(resize_cl, two2one)
 
 TEST(resize_cl, two2one_pillow_bilinear)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   // Verifies pillow_bilinear antialiased downscale (2:1). Unlike the legacy
@@ -164,7 +162,7 @@ TEST(resize_cl, two2one_pillow_bilinear)
 
 TEST(resize_cl, four2one)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -198,7 +196,7 @@ TEST(resize_cl, four2one)
 
 TEST(resize_cl, four2one_rgb)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -232,7 +230,7 @@ TEST(resize_cl, four2one_rgb)
 
 TEST(resize_cl, scale_up)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -259,7 +257,7 @@ TEST(resize_cl, scale_up)
 
 TEST(resize_cl, no_scale_up)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -293,7 +291,7 @@ TEST(resize_cl, no_scale_up)
 
 TEST(resize_cl, halfpixel_centres_upscale)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -338,7 +336,7 @@ TEST(resize_cl, halfpixel_centres_upscale)
 
 TEST(resize_cl, no_resize_with_normalize)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -381,7 +379,7 @@ TEST(resize_cl, no_resize_with_normalize)
 
 TEST(resize_cl, yuyvrgb)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -423,7 +421,7 @@ TEST(resize_cl, yuyvrgb)
 
 TEST(resize_cl, i4202rgb)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -470,7 +468,7 @@ TEST(resize_cl, i4202rgb)
 
 TEST(resize_cl, yuyvrgb_i420)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -546,7 +544,7 @@ TEST(resize_cl, yuyvrgb_i420)
 
 TEST(resize_cl, nv12torgb)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -591,7 +589,7 @@ TEST(resize_cl, nv12torgb)
 
 TEST(resize_cl, nv12torgb_2_planes)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -644,7 +642,7 @@ TEST(resize_cl, nv12torgb_2_planes)
 
 TEST(resize_cl, i4202rgb_2_planes)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -698,7 +696,7 @@ TEST(resize_cl, i4202rgb_2_planes)
 
 TEST(resize_cl, i4202rgb_3_planes)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -756,7 +754,7 @@ TEST(resize_cl, i4202rgb_3_planes)
 
 TEST(resize_cl, y4442rgb)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -809,7 +807,7 @@ TEST(resize_cl, norm_rgba)
 {
   // Verifies that normalisation produces signed int8 stored as two's-complement
   // uint8: values below 128 in the fused output become > 127 when reinterpreted.
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -856,7 +854,7 @@ TEST(resize_cl, norm_rgba)
 
 TEST(resize_cl, y4442rgb_3_planes)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -918,7 +916,7 @@ TEST(resize_cl, y4442rgb_3_planes)
 
 TEST(resize_cl, norm_gray_positive)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -946,7 +944,7 @@ TEST(resize_cl, norm_gray_positive)
 
 TEST(resize_cl, y4442rgb_2_planes)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -1004,7 +1002,7 @@ TEST(resize_cl, y4442rgb_2_planes)
 
 TEST(resize_cl, norm_gray_negative)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -1032,7 +1030,7 @@ TEST(resize_cl, norm_gray_negative)
 
 TEST(resize_cl, aipu_padding_output_shape)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -1051,7 +1049,7 @@ TEST(resize_cl, aipu_padding_output_shape)
 
 TEST(resize_cl, aipu_padding_rgba)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   // No scaling (input size == target size), so the AIPU border is the only
@@ -1102,7 +1100,7 @@ TEST(resize_cl, aipu_padding_rgba)
 
 TEST(resize_cl, y42b2rgb)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -1159,7 +1157,7 @@ TEST(resize_cl, y42b2rgb)
 // U0=0x00 and U1=0x80 are chosen so the expected blend weights land on exact integers.
 TEST(resize_cl, y42b2rgb_pillow_bilinear_chroma)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -1212,7 +1210,7 @@ TEST(resize_cl, y42b2rgb_pillow_bilinear_chroma)
 // -- is identical to y42b2rgb_pillow_bilinear_chroma.
 TEST(resize_cl, nv12torgb_pillow_bilinear_chroma)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -1259,6 +1257,47 @@ TEST(resize_cl, nv12torgb_pillow_bilinear_chroma)
   ASSERT_EQ(out_buf, expected);
 }
 
+// An odd-height NV12 frame has (h + 1) / 2 chroma rows, and the sampler reads
+// the last one, so a host frame must upload it: at its own size a 4x3 frame
+// converts as the same frame made 4x4 does.
+TEST(resize_cl, nv12_odd_height_uploads_its_last_chroma_row)
+{
+  if (!have_backend_for_cl_operators()) {
+    GTEST_SKIP();
+  }
+  auto run = [](int height, std::vector<uint8_t> in_buf) {
+    std::unordered_map<std::string, std::string> input = {
+      { "width", "4" },
+      { "height", std::to_string(height) },
+      { "interpolation", "1" },
+    };
+    auto xform = Ax::LoadTransform("resize_cl", input);
+    auto out_buf = std::vector<uint8_t>(4 * height * 4, 0xAA);
+    std::vector<size_t> strides{ 4, 4 };
+    std::vector<size_t> offsets{ 0, size_t(4 * height) };
+    auto in = AxVideoInterface{ { 4, height, int(strides[0]), 0, AxVideoFormat::NV12 },
+      in_buf.data(), strides, offsets, -1 };
+    auto out = AxVideoInterface{ { 4, height, 4 * 4, 0, AxVideoFormat::RGBA },
+      out_buf.data(), { 4 * 4 }, { 0 }, -1 };
+    Ax::MetaMap metadata;
+    xform->transform(in, out, 0, 1, metadata);
+    return out_buf;
+  };
+  auto luma = std::vector<uint8_t>{ 40, 80, 120, 160, 60, 100, 140, 180, 200, 170, 90, 50 };
+  auto chroma = std::vector<uint8_t>{ 60, 200, 90, 170, 220, 30, 240, 20 };
+
+  auto odd = luma;
+  odd.insert(odd.end(), chroma.begin(), chroma.end());
+  auto even = luma;
+  even.insert(even.end(), luma.end() - 4, luma.end());
+  even.insert(even.end(), chroma.begin(), chroma.end());
+
+  auto got = run(3, odd);
+  auto expected = run(4, even);
+  expected.resize(got.size());
+  ASSERT_EQ(got, expected);
+}
+
 // Regression test: resizing a zero-copy cropped sub-frame (AxVideoInfo::cropped
 // + x_offset/y_offset, as produced by roicrop) used to return a solid
 // fill-colour image because `image_dims` (the sampler's source-bounds check)
@@ -1269,7 +1308,7 @@ TEST(resize_cl, nv12torgb_pillow_bilinear_chroma)
 // degenerates to an exact identity mapping of the cropped window.
 TEST(resize_cl, gray_cropped_subframe)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -1320,7 +1359,7 @@ TEST(resize_cl, gray_cropped_subframe)
 // past the crop origin and would pull in sentinel data if the clamp regressed.
 TEST(resize_cl, gray_cropped_subframe_upscale)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -1380,7 +1419,7 @@ TEST(resize_cl, gray_cropped_subframe_upscale)
 // matching what the model saw during training/calibration.
 TEST(resize_cl, letterbox_padding_matches_quantization)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -1437,7 +1476,7 @@ TEST(resize_cl, letterbox_padding_matches_quantization)
 // must come out numerically identical for the padding pixels.
 TEST(resize_cl, letterbox_padding_neutral_for_yuv_input)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -1487,7 +1526,7 @@ TEST(resize_cl, letterbox_padding_neutral_for_yuv_input)
 // the letterbox logic.
 TEST(resize_cl, aipu_padding_with_letterbox)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -1531,4 +1570,239 @@ TEST(resize_cl, aipu_padding_with_letterbox)
   ASSERT_EQ(out_buf, expected);
 }
 
+//  The pipeline folds the model input's padding op into a quantizing resize, so
+//  the resize with aipu_padding has to write exactly what resize then padding
+//  wrote: the zero point's int8 byte, in every channel of the border.
+void
+expect_aipu_padding_matches_padding_op(AxVideoFormat format, const std::string &mean,
+    const std::string &std, const std::string &zeropoint, const std::string &fill_byte)
+{
+  const int in_w = 8, in_h = 6, w = 4, h = 3;
+  const int top = 1, bottom = 2, left = 3, right = 4;
+  const int channels = format == AxVideoFormat::GRAY8 ? 1 : 4;
+  std::unordered_map<std::string, std::string> options = {
+    { "width", std::to_string(w) },
+    { "height", std::to_string(h) },
+    { "to_tensor", "1" },
+    { "mean", mean },
+    { "std", std },
+    { "quant_scale", "0.01863" },
+    { "quant_zeropoint", zeropoint },
+  };
+  std::vector<uint8_t> in_buf(in_w * in_h * channels);
+  for (size_t i = 0; i < in_buf.size(); ++i) {
+    in_buf[i] = channels == 4 && i % 4 == 3 ? 255 : uint8_t(i * 37 % 251);
+  }
+  auto in = AxVideoInterface{ { in_w, in_h, in_w * channels, 0, format },
+    in_buf.data(), { size_t(in_w * channels) }, { 0 }, -1 };
+  Ax::MetaMap metadata;
+
+  auto resize = Ax::LoadTransform("resize_cl", options);
+  std::vector<uint8_t> resized(w * h * channels, 0xAA);
+  AxTensorsInterface resized_tensor{ { { 1, h, w, channels }, 1, resized.data() } };
+  resize->transform(in, resized_tensor, 0, 1, metadata);
+  auto padding = Ax::LoadTransform("padding",
+      { { "padding", "0,0," + std::to_string(top) + "," + std::to_string(bottom) + ","
+                         + std::to_string(left) + "," + std::to_string(right) + ",0,0" },
+          { "fill", zeropoint } });
+  const int out_w = w + left + right, out_h = h + top + bottom;
+  std::vector<uint8_t> expected(out_w * out_h * channels, 0xAA);
+  AxTensorsInterface expected_tensor{ { { 1, out_h, out_w, channels }, 1,
+      expected.data() } };
+  padding->transform(resized_tensor, expected_tensor, 0, 1, metadata);
+
+  options["aipu_padding"] = std::to_string(top) + "," + std::to_string(bottom) + ","
+                            + std::to_string(left) + "," + std::to_string(right);
+  options["aipu_fill"] = fill_byte;
+  auto folded = Ax::LoadTransform("resize_cl", options);
+  std::vector<uint8_t> out_buf(expected.size(), 0x55);
+  AxTensorsInterface out{ { { 1, out_h, out_w, channels }, 1, out_buf.data() } };
+  folded->transform(in, out, 0, 1, metadata);
+  ASSERT_EQ(out_buf, expected);
+}
+
+TEST(resize_cl, quantized_aipu_padding_matches_padding_op_rgba)
+{
+  if (!have_backend_for_cl_operators()) {
+    GTEST_SKIP();
+  }
+  expect_aipu_padding_matches_padding_op(AxVideoFormat::RGBA,
+      "0.485,0.456,0.406", "0.229,0.224,0.225", "-14", "242");
+}
+
+TEST(resize_cl, quantized_aipu_padding_matches_padding_op_gray)
+{
+  if (!have_backend_for_cl_operators()) {
+    GTEST_SKIP();
+  }
+  expect_aipu_padding_matches_padding_op(AxVideoFormat::GRAY8, "0.456", "0.224", "12", "12");
+}
+
 } // namespace
+
+//  Every input format and interpolation the operator accepts has to produce a
+//  kernel that compiles. Three Y42B nearest-neighbour samplers indexed a
+//  float2 as an array subscript, which no OpenCL compiler accepts, and nothing
+//  noticed because no test built those variants.
+namespace
+{
+//  Single-buffer plane layout per input format: the kernel finds the chroma
+//  planes through offsets, which is how a frame arrives in one allocation.
+struct frame_layout {
+  std::vector<size_t> strides;
+  std::vector<size_t> offsets;
+  size_t size;
+};
+
+frame_layout
+layout_for(AxVideoFormat format, int width, int height)
+{
+  const size_t luma = size_t(width) * height;
+  switch (format) {
+    case AxVideoFormat::GRAY8:
+      return { { size_t(width) }, { 0 }, luma };
+    case AxVideoFormat::RGB:
+    case AxVideoFormat::BGR:
+      return { { size_t(width) * 3 }, { 0 }, luma * 3 };
+    case AxVideoFormat::RGBA:
+    case AxVideoFormat::RGBx:
+    case AxVideoFormat::BGRA:
+    case AxVideoFormat::BGRx:
+      return { { size_t(width) * 4 }, { 0 }, luma * 4 };
+    case AxVideoFormat::YUY2:
+      return { { size_t(width) * 2 }, { 0 }, luma * 2 };
+    case AxVideoFormat::NV12: // Y then interleaved UV at half height
+      return { { size_t(width), size_t(width) }, { 0, luma }, luma * 3 / 2 };
+    case AxVideoFormat::NV16: // Y then interleaved UV at full height
+      return { { size_t(width), size_t(width) }, { 0, luma }, luma * 2 };
+    case AxVideoFormat::I420: // Y, U, V; chroma quartered
+      return { { size_t(width), size_t(width / 2), size_t(width / 2) },
+        { 0, luma, luma + luma / 4 }, luma * 3 / 2 };
+    case AxVideoFormat::Y42B: // Y, U, V; chroma half width, full height
+      return { { size_t(width), size_t(width / 2), size_t(width / 2) },
+        { 0, luma, luma + luma / 2 }, luma * 2 };
+    case AxVideoFormat::Y444: // Y, U, V; all full size
+      return { { size_t(width), size_t(width), size_t(width) },
+        { 0, luma, luma * 2 }, luma * 3 };
+    default:
+      return {};
+  }
+}
+
+const std::vector<std::pair<AxVideoFormat, const char *>> input_formats = {
+  { AxVideoFormat::RGB, "RGB" },
+  { AxVideoFormat::RGBA, "RGBA" },
+  { AxVideoFormat::RGBx, "RGBx" },
+  { AxVideoFormat::BGR, "BGR" },
+  { AxVideoFormat::BGRA, "BGRA" },
+  { AxVideoFormat::BGRx, "BGRx" },
+  { AxVideoFormat::GRAY8, "GRAY8" },
+  { AxVideoFormat::NV12, "NV12" },
+  { AxVideoFormat::NV16, "NV16" },
+  { AxVideoFormat::I420, "I420" },
+  { AxVideoFormat::Y42B, "Y42B" },
+  { AxVideoFormat::Y444, "Y444" },
+  { AxVideoFormat::YUY2, "YUY2" },
+};
+} // namespace
+
+TEST(resize_cl, every_input_format_and_interpolation_builds_a_kernel)
+{
+  if (!has_opencl_platform()) {
+    GTEST_SKIP();
+  }
+  constexpr int in_w = 32, in_h = 32, out_w = 16, out_h = 16;
+  const char *interpolations[] = { "0", "1", "2" };
+  const char *interpolation_names[] = { "nearest", "bilinear", "pillow_bilinear" };
+
+  for (const auto &[format, format_name] : input_formats) {
+    const auto layout = layout_for(format, in_w, in_h);
+    ASSERT_FALSE(layout.strides.empty()) << "no layout for " << format_name;
+
+    for (int i = 0; i < 3; ++i) {
+      std::unordered_map<std::string, std::string> properties = {
+        { "width", std::to_string(out_w) },
+        { "height", std::to_string(out_h) },
+        { "interpolation", interpolations[i] },
+      };
+      auto xform = Ax::LoadTransform("resize_cl", properties);
+
+      std::vector<uint8_t> in_buf(layout.size);
+      std::iota(in_buf.begin(), in_buf.end(), 0);
+      std::vector<uint8_t> out_buf(size_t(out_w) * out_h * 4);
+
+      auto in = AxVideoInterface{ { in_w, in_h, int(layout.strides[0]), 0, format },
+        in_buf.data(), layout.strides, layout.offsets };
+      auto out = AxVideoInterface{ { out_w, out_h, out_w * 4, 0, AxVideoFormat::RGBA },
+        out_buf.data(), { size_t(out_w) * 4 }, { 0 } };
+
+      Ax::MetaMap metadata;
+      //  A format the operator does not support is a clean refusal and not
+      //  what this is testing; a kernel that does not compile is the defect.
+      try {
+        xform->transform(in, out, 0, 1, metadata);
+      } catch (const std::exception &e) {
+        const std::string what = e.what();
+        const bool build_failure = what.find("program") != std::string::npos
+                                   || what.find("kernel") != std::string::npos
+                                   || what.find("build") != std::string::npos;
+        EXPECT_FALSE(build_failure) << format_name << " + " << interpolation_names[i]
+                                    << " does not compile: " << what;
+      }
+    }
+  }
+}
+
+//  The same frames split into one allocation per plane, and into luma plus one
+//  chroma allocation, which is what selects the _three_plane and _two_plane
+//  sampler variants.
+TEST(resize_cl, every_multi_plane_input_and_interpolation_builds_a_kernel)
+{
+  if (!has_opencl_platform()) {
+    GTEST_SKIP();
+  }
+  constexpr int in_w = 32, in_h = 32, out_w = 16, out_h = 16;
+  for (const auto &[format, format_name] : input_formats) {
+    const auto layout = layout_for(format, in_w, in_h);
+    const size_t n = layout.offsets.size();
+    if (n < 2) {
+      continue;
+    }
+    std::vector<uint8_t> frame(layout.size);
+    std::iota(frame.begin(), frame.end(), 0);
+    auto plane = [&](size_t first, size_t last) {
+      const size_t end = last < n ? layout.offsets[last] : layout.size;
+      return std::vector<uint8_t>(
+          frame.begin() + layout.offsets[first], frame.begin() + end);
+    };
+    std::vector<std::pair<std::vector<std::vector<uint8_t>>, std::vector<size_t>>> splits;
+    if (n == 3) {
+      splits.push_back({ { plane(0, 1), plane(1, 2), plane(2, 3) }, { 0, 0, 0 } });
+      splits.push_back({ { plane(0, 1), plane(1, 3) },
+          { 0, 0, layout.offsets[2] - layout.offsets[1] } });
+    } else {
+      splits.push_back({ { plane(0, 1), plane(1, 2) }, { 0, 0 } });
+    }
+    for (auto &[mem_planes, offsets] : splits) {
+      for (const char *interpolation : { "0", "1", "2" }) {
+        std::unordered_map<std::string, std::string> properties = {
+          { "width", std::to_string(out_w) },
+          { "height", std::to_string(out_h) },
+          { "interpolation", interpolation },
+        };
+        auto xform = Ax::LoadTransform("resize_cl", properties);
+        Ax::buffer_planes cl_planes{ mem_planes };
+        opencl_planes planes = cl_planes.get_planes();
+        std::vector<uint8_t> out_buf(size_t(out_w) * out_h * 4);
+        auto in = AxVideoInterface{ { in_w, in_h, int(layout.strides[0]), 0, format },
+          nullptr, layout.strides, offsets, -1, &planes };
+        auto out = AxVideoInterface{ { out_w, out_h, out_w * 4, 0, AxVideoFormat::RGBA },
+          out_buf.data(), { size_t(out_w) * 4 }, { 0 }, -1 };
+        Ax::MetaMap metadata;
+        EXPECT_NO_THROW(xform->transform(in, out, 0, 1, metadata))
+            << format_name << ", " << mem_planes.size()
+            << " planes, interpolation " << interpolation;
+      }
+    }
+  }
+}

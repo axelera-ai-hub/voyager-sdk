@@ -36,18 +36,22 @@ natural_layout(int width, int height, AxVideoFormat format)
 {
   auto w = static_cast<size_t>(width);
   auto ysize = w * static_cast<size_t>(height);
+  //  4:2:0 and 4:2:2 rows are padded_chroma_width wide, so an odd frame keeps
+  //  its last chroma column.
+  auto pw = static_cast<size_t>(padded_chroma_width(width));
+  auto pysize = pw * static_cast<size_t>(height);
   if (format == AxVideoFormat::NV12 || format == AxVideoFormat::NV16) {
-    return { { w, w }, { 0, ysize } };
+    return { { pw, pw }, { 0, pysize } };
   }
   if (format == AxVideoFormat::I420) {
-    auto uvw = w / 2;
-    return { { w, uvw, uvw }, { 0, ysize, ysize + uvw * static_cast<size_t>(height / 2) } };
+    auto uvw = pw / 2;
+    return { { pw, uvw, uvw },
+      { 0, pysize, pysize + uvw * static_cast<size_t>(chroma_420_rows(height)) } };
   }
   if (format == AxVideoFormat::Y42B) {
     // 4:2:2 planar: chroma is half width but full height
-    auto uvw = w / 2;
-    auto uvsize = uvw * static_cast<size_t>(height);
-    return { { w, uvw, uvw }, { 0, ysize, ysize + uvsize } };
+    auto uvw = pw / 2;
+    return { { pw, uvw, uvw }, { 0, pysize, pysize + uvw * static_cast<size_t>(height) } };
   }
   if (format == AxVideoFormat::Y444) {
     return { { w, w, w }, { 0, ysize, ysize * 2 } };
@@ -65,16 +69,13 @@ natural_layout(int width, int height, AxVideoFormat format)
 size_t
 get_buffer_size(int width, int height, AxVideoFormat format)
 {
-  if (format == AxVideoFormat::I420) {
-    return width * (height + height / 2);
-  } else if (format == AxVideoFormat::Y42B) {
-    return width * height * 2;
+  if (format == AxVideoFormat::I420 || format == AxVideoFormat::NV12) {
+    return static_cast<size_t>(padded_chroma_width(width))
+           * (height + chroma_420_rows(height));
+  } else if (format == AxVideoFormat::Y42B || format == AxVideoFormat::NV16) {
+    return static_cast<size_t>(padded_chroma_width(width)) * height * 2;
   } else if (format == AxVideoFormat::Y444) {
     return width * height * 3;
-  } else if (format == AxVideoFormat::NV12) {
-    return width * (height + height / 2);
-  } else if (format == AxVideoFormat::NV16) {
-    return width * height * 2;
   } else if (format == AxVideoFormat::RGB || format == AxVideoFormat::BGR) {
     return width * height * 3;
   } else if (format == AxVideoFormat::RGBA || format == AxVideoFormat::BGRA) {
@@ -138,12 +139,12 @@ VideoBuffer::to_cvmat()
     return cv::Mat(height_ * 3, width_, CV_8UC1, buffer_.get());
   }
   if (format_ == AxVideoFormat::Y42B || format_ == AxVideoFormat::NV16) {
-    // 4:2:2 (planar Y42B or semi-planar NV16): total samples = 2 * W * H
-    return cv::Mat(height_ * 2, width_, CV_8UC1, buffer_.get());
+    // 4:2:2 (planar Y42B or semi-planar NV16): the luma rows then the chroma rows
+    return cv::Mat(height_ * 2, padded_chroma_width(width_), CV_8UC1, buffer_.get());
   }
-  // NV12/I420: 4:2:0 subsampling gives height * 1.5
-  int mat_height = height_ + height_ / 2;
-  return cv::Mat(mat_height, width_, CV_8UC1, buffer_.get());
+  // NV12/I420: the luma rows then the chroma rows
+  return cv::Mat(height_ + chroma_420_rows(height_),
+      padded_chroma_width(width_), CV_8UC1, buffer_.get());
 }
 
 AxVideoInterface
@@ -178,28 +179,10 @@ VideoBuffer::from_video_interface(const AxVideoInterface &video)
 
   // Check if source is contiguous
   bool is_contiguous = false;
-  if (video.info.format == AxVideoFormat::I420) {
-    is_contiguous
-        = (video.strides.size() == 3) && (video.offsets.size() == 3)
-          && (video.strides[0] == static_cast<size_t>(video.info.width))
-          && (video.strides[1] == static_cast<size_t>(video.info.width / 2))
-          && (video.strides[2] == static_cast<size_t>(video.info.width / 2))
-          && (video.offsets[0] == 0)
-          && (video.offsets[1] == video.info.width * video.info.height)
-          && (video.offsets[2]
-              == video.info.width * video.info.height
-                     + (video.info.width / 2) * (video.info.height / 2));
-  } else if (video.info.format == AxVideoFormat::Y42B) {
-    is_contiguous
-        = (video.strides.size() == 3) && (video.offsets.size() == 3)
-          && (video.strides[0] == static_cast<size_t>(video.info.width))
-          && (video.strides[1] == static_cast<size_t>(video.info.width / 2))
-          && (video.strides[2] == static_cast<size_t>(video.info.width / 2))
-          && (video.offsets[0] == 0)
-          && (video.offsets[1] == video.info.width * video.info.height)
-          && (video.offsets[2]
-              == video.info.width * video.info.height
-                     + (video.info.width / 2) * video.info.height);
+  if (video.info.format == AxVideoFormat::I420 || video.info.format == AxVideoFormat::NV12
+      || video.info.format == AxVideoFormat::Y42B
+      || video.info.format == AxVideoFormat::NV16) {
+    is_contiguous = video.strides == result.strides_ && video.offsets == result.offsets_;
   } else if (video.info.format == AxVideoFormat::Y444) {
     is_contiguous
         = (video.strides.size() == 3) && (video.offsets.size() == 3)
@@ -211,13 +194,6 @@ VideoBuffer::from_video_interface(const AxVideoInterface &video)
               == static_cast<size_t>(video.info.width * video.info.height))
           && (video.offsets[2]
               == static_cast<size_t>(video.info.width * video.info.height * 2));
-  } else if (video.info.format == AxVideoFormat::NV12
-             || video.info.format == AxVideoFormat::NV16) {
-    is_contiguous = (video.strides.size() == 2) && (video.offsets.size() == 2)
-                    && (video.strides[0] == static_cast<size_t>(video.info.width))
-                    && (video.strides[1] == static_cast<size_t>(video.info.width))
-                    && (video.offsets[0] == 0)
-                    && (video.offsets[1] == video.info.width * video.info.height);
   } else if (video.info.format == AxVideoFormat::RGB
              || video.info.format == AxVideoFormat::BGR) {
     is_contiguous = (video.strides.size() == 1) && (video.offsets.size() == 1)
@@ -238,33 +214,43 @@ VideoBuffer::from_video_interface(const AxVideoInterface &video)
     std::memcpy(result.data(), video.data, result.size());
   } else {
     const uint8_t *src = static_cast<const uint8_t *>(video.data);
+    const size_t pitch = result.strides_[0];
+    //  4:2:0 and 4:2:2 luma rows are padded to even; the padding column
+    //  repeats the edge pixel.
+    const auto copy_luma = [&]() {
+      for (int y = 0; y < video.info.height; y++) {
+        uint8_t *row = result.y_plane() + y * pitch;
+        std::memcpy(row, src + video.offsets[0] + y * video.strides[0],
+            video.info.width);
+        if (pitch > static_cast<size_t>(video.info.width)) {
+          row[video.info.width] = row[video.info.width - 1];
+        }
+      }
+    };
 
     if (video.info.format == AxVideoFormat::I420) {
-      for (int y = 0; y < video.info.height; y++) {
-        std::memcpy(result.y_plane() + y * video.info.width,
-            src + video.offsets[0] + y * video.strides[0], video.info.width);
+      const size_t uv_pitch = result.strides_[1];
+      const int uv_width = (video.info.width + 1) / 2;
+      copy_luma();
+      for (int y = 0; y < chroma_420_rows(video.info.height); y++) {
+        std::memcpy(result.u_plane() + y * uv_pitch,
+            src + video.offsets[1] + y * video.strides[1], uv_width);
       }
-      for (int y = 0; y < video.info.height / 2; y++) {
-        std::memcpy(result.u_plane() + y * (video.info.width / 2),
-            src + video.offsets[1] + y * video.strides[1], video.info.width / 2);
-      }
-      for (int y = 0; y < video.info.height / 2; y++) {
-        std::memcpy(result.v_plane() + y * (video.info.width / 2),
-            src + video.offsets[2] + y * video.strides[2], video.info.width / 2);
+      for (int y = 0; y < chroma_420_rows(video.info.height); y++) {
+        std::memcpy(result.v_plane() + y * uv_pitch,
+            src + video.offsets[2] + y * video.strides[2], uv_width);
       }
     } else if (video.info.format == AxVideoFormat::Y42B) {
       // 4:2:2 planar: chroma planes are half width but full height
+      const size_t uv_pitch = result.strides_[1];
+      copy_luma();
       for (int y = 0; y < video.info.height; y++) {
-        std::memcpy(result.y_plane() + y * video.info.width,
-            src + video.offsets[0] + y * video.strides[0], video.info.width);
+        std::memcpy(result.u_plane() + y * uv_pitch,
+            src + video.offsets[1] + y * video.strides[1], uv_pitch);
       }
       for (int y = 0; y < video.info.height; y++) {
-        std::memcpy(result.u_plane() + y * (video.info.width / 2),
-            src + video.offsets[1] + y * video.strides[1], video.info.width / 2);
-      }
-      for (int y = 0; y < video.info.height; y++) {
-        std::memcpy(result.v_plane() + y * (video.info.width / 2),
-            src + video.offsets[2] + y * video.strides[2], video.info.width / 2);
+        std::memcpy(result.v_plane() + y * uv_pitch,
+            src + video.offsets[2] + y * video.strides[2], uv_pitch);
       }
     } else if (video.info.format == AxVideoFormat::Y444) {
       for (int y = 0; y < video.info.height; y++) {
@@ -280,22 +266,17 @@ VideoBuffer::from_video_interface(const AxVideoInterface &video)
             src + video.offsets[2] + y * video.strides[2], video.info.width);
       }
     } else if (video.info.format == AxVideoFormat::NV12) {
-      for (int y = 0; y < video.info.height; y++) {
-        std::memcpy(result.y_plane() + y * video.info.width,
-            src + video.offsets[0] + y * video.strides[0], video.info.width);
-      }
-      for (int y = 0; y < video.info.height / 2; y++) {
-        std::memcpy(result.u_plane() + y * video.info.width,
-            src + video.offsets[1] + y * video.strides[1], video.info.width);
+      //  A chroma row is whole UV pairs, one more byte than an odd luma row.
+      copy_luma();
+      for (int y = 0; y < chroma_420_rows(video.info.height); y++) {
+        std::memcpy(result.u_plane() + y * pitch,
+            src + video.offsets[1] + y * video.strides[1], pitch);
       }
     } else if (video.info.format == AxVideoFormat::NV16) {
+      copy_luma();
       for (int y = 0; y < video.info.height; y++) {
-        std::memcpy(result.y_plane() + y * video.info.width,
-            src + video.offsets[0] + y * video.strides[0], video.info.width);
-      }
-      for (int y = 0; y < video.info.height; y++) {
-        std::memcpy(result.u_plane() + y * video.info.width,
-            src + video.offsets[1] + y * video.strides[1], video.info.width);
+        std::memcpy(result.u_plane() + y * pitch,
+            src + video.offsets[1] + y * video.strides[1], pitch);
       }
     } else if (video.info.format == AxVideoFormat::RGB
                || video.info.format == AxVideoFormat::BGR) {
@@ -348,9 +329,9 @@ VideoBuffer::wrap_external(uint8_t *data, int width, int height,
     result.offsets_ = offsets;
     // Compute buffer size from the last plane's extent
     if (format == AxVideoFormat::I420) {
-      result.buffer_size_ = offsets[2] + strides[2] * (height / 2);
+      result.buffer_size_ = offsets[2] + strides[2] * chroma_420_rows(height);
     } else if (format == AxVideoFormat::NV12) {
-      result.buffer_size_ = offsets[1] + strides[1] * (height / 2);
+      result.buffer_size_ = offsets[1] + strides[1] * chroma_420_rows(height);
     } else if (format == AxVideoFormat::NV16) {
       result.buffer_size_ = offsets[1] + strides[1] * height;
     } else if (format == AxVideoFormat::Y42B || format == AxVideoFormat::Y444) {

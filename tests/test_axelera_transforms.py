@@ -1,5 +1,6 @@
 # Copyright Axelera AI, 2023
 
+import dataclasses
 from fractions import Fraction
 
 import pytest
@@ -121,6 +122,21 @@ def test_colorconvert_with_crop_via_run_all():
         operators.preprocessing.Crop(left=320, top=180, width=640, height=640),
     ]
     transforms.run_all_transformers(got, hardware_caps=config.HardwareCaps.OPENCL)
+    assert got == [
+        operators.preprocessing.Crop(left=320, top=180, width=640, height=640),
+        operators.ConvertColorInput(format=types.ColorFormat.RGBA),
+    ]
+
+
+def test_colorconvert_with_crop_via_run_all_vulkan_only():
+    # The CL transformers host the Vulkan backend, so asking for Vulkan must
+    # select them even with OpenCL disabled.
+    got = [
+        operators.ConvertColorInput(format=types.ColorFormat.RGBA),
+        operators.preprocessing.Crop(left=320, top=180, width=640, height=640),
+    ]
+    caps = dataclasses.replace(config.HardwareCaps.NONE, vulkan=config.HardwareEnable.enable)
+    transforms.run_all_transformers(got, hardware_caps=caps)
     assert got == [
         operators.preprocessing.Crop(left=320, top=180, width=640, height=640),
         operators.ConvertColorInput(format=types.ColorFormat.RGBA),
@@ -589,3 +605,114 @@ def test_adjacent_color_convert_resize_to_tensor_2normalise():
             format=types.ColorFormat.BGR,
         ),
     ]
+
+
+def _inner_resizes(ops):
+    '''Expand mega operators and return the Resize instances the pipeline will actually run.'''
+    found = []
+    for op in ops:
+        subs = getattr(op, '_operators', None)
+        if subs:
+            found.extend(_inner_resizes(subs))
+        elif isinstance(op, operators.Resize):
+            found.append(op)
+    return found
+
+
+def _classification_preproc(**resize_args):
+    # the shape shared by the tensorflow and caffe imagenet templates
+    return [
+        operators.Resize(size=256, **resize_args),
+        operators.CenterCrop(width=224, height=224),
+        operators.ToTensor(),
+        operators.PermuteChannels('NHWC', 'NCHW'),
+        operators.TypeCast(datatype='float32'),
+        operators.LinearScaling(mean='127.5', shift='-1', tensor_layout=types.TensorLayout.NCHW),
+    ]
+
+
+def _detection_preproc(**resize_args):
+    # the shape of the ssd-tensorflow template
+    return [
+        operators.Resize(width=300, height=300, **resize_args),
+        operators.ToTensor(),
+        operators.PermuteChannels('NHWC', 'NCHW'),
+        operators.TypeCast(datatype='float32'),
+        operators.LinearScaling(mean='127.5', shift='-1', tensor_layout=types.TensorLayout.NCHW),
+    ]
+
+
+@pytest.mark.parametrize(
+    'build, caps',
+    [
+        (_classification_preproc, config.HardwareCaps.NONE),
+        (_classification_preproc, config.HardwareCaps.OPENCL),
+        # without OpenCL nothing fuses a Resize followed by ToTensor
+        (_detection_preproc, config.HardwareCaps.OPENCL),
+    ],
+)
+def test_fusion_preserves_half_pixel_centers(build, caps):
+    got = build(half_pixel_centers=True)
+    transforms.run_all_transformers(got, hardware_caps=caps)
+    resizes = _inner_resizes(got)
+    assert resizes, 'fusion dropped the resize entirely'
+    assert all(r.half_pixel_centers for r in resizes)
+
+
+@pytest.mark.parametrize(
+    'mega, extra',
+    [
+        (operators.mega.ResizeAndConvert, {}),
+        (operators.mega.OpenCLBarrelDistortionCorrectionResize, {'format': 'rgb'}),
+        (operators.mega.CroppedResizeWithExtraCrop, {}),
+        (operators.mega.OpenCLResize, {}),
+        (operators.mega.OpenCLCroppedResizeWithExtraCrop, {}),
+        (operators.mega.OpenCLCroppedResizeWithExtraCropWithColor, {}),
+        (operators.mega.OpenCLColorConvertCroppedResizeWithExtraCropAndNormalize, {}),
+        (operators.mega.OpenCLCroppedResizeWithExtraCropAndNormalize, {}),
+        (operators.mega.OpenCLResizeColorConverToTensorAndNormalize, {}),
+        (operators.mega.OpenCLResizeToTensorAndLinearScaling, {}),
+        (operators.mega.OpenCLColorConvertResizeToTensorAndLinearScaling, {}),
+    ],
+    ids=lambda x: x.__name__ if isinstance(x, type) else '',
+)
+@pytest.mark.parametrize(
+    'resize',
+    [
+        operators.Resize(size=256, half_pixel_centers=True),
+        operators.Resize(width=300, height=200, half_pixel_centers=True),
+    ],
+    ids=['size', 'width_height'],
+)
+def test_mega_rebuilds_the_resize_it_absorbed(mega, extra, resize):
+    got = mega(**transforms.fused_resize_args(resize), **extra)
+    assert _inner_resizes([got]) == [resize]
+
+
+def test_fusion_reports_interpolation_it_cannot_honour(caplog):
+    got = _classification_preproc(interpolation='bicubic')
+    transforms.run_all_transformers(got, hardware_caps=config.HardwareCaps.NONE)
+    assert [r.interpolation for r in _inner_resizes(got)] == [operators.InterpolationMode.bilinear]
+    assert 'bicubic' in caplog.text
+
+
+def test_resize_and_convert_keeps_aspect_preserving_size():
+    # size means "scale the smaller edge", which is not the same as width=height=size
+    got = [
+        operators.Resize(size=256),
+        operators.ConvertColor(format='RGB2BGR'),
+    ]
+    transforms.resize_and_convert_transform(got)
+    assert _inner_resizes(got) == [operators.Resize(size=256)]
+
+
+def test_every_resize_rule_routes_through_fused_resize_args():
+    # a new rule that hand-copies fields would silently reset the rest of the Resize
+    import inspect
+
+    rules = [t for t in transforms.builtin_transformers if operators.Resize in t.classes]
+    assert rules
+    missing = [
+        t.func.__name__ for t in rules if 'fused_resize_args' not in inspect.getsource(t.func)
+    ]
+    assert not missing

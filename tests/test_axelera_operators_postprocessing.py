@@ -12,7 +12,14 @@ import pytest
 from axelera.app import meta, network
 from axelera.app.model_utils import embeddings
 from axelera.app.operators.base import EvalMode
-from axelera.app.operators.postprocessing import Recognition, TopK, _reorder_embeddings_by_names
+from axelera.app.operators.context import PipelineContext
+from axelera.app.operators.postprocessing import (
+    DecodeEmbeddings,
+    GetRawTensor,
+    Recognition,
+    TopK,
+    _reorder_embeddings_by_names,
+)
 
 
 class MockAxMeta:
@@ -1208,3 +1215,20 @@ def test_object_access_for_cascaded_pipeline():
 
     assert retrieved_meta1 is classification_meta1
     assert retrieved_meta2 is classification_meta2
+
+
+@pytest.mark.parametrize('op_class', [DecodeEmbeddings, GetRawTensor])
+def test_configure_accepts_the_base_signature_by_keyword(op_class):
+    task_graph = MagicMock()
+    task_graph.get_master.return_value = 'master'
+    op = op_class()
+    op.configure_model_and_context_info(
+        model_info=MagicMock(),
+        context=PipelineContext(),
+        task_name='task',
+        taskn=1,
+        compiled_model_dir=Path('/compiled'),
+        task_graph=task_graph,
+    )
+    assert op._where == 'master'
+    assert op._compiled_model_dir == Path('/compiled')

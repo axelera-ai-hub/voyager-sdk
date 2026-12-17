@@ -3,6 +3,12 @@ title: "Multiple Pipelines with Dynamic Switching"
 ---
 # Multiple Pipelines with Dynamic Switching
 
+> [!WARNING]
+> **Deprecated:** the YAML pipeline flow (`deploy.py`, `inference.py`, YAML network files and
+> `InferenceStream`). Build new applications with the
+> [Pipeline Builder](../../reference/pipeline-builder/README.md), starting from a Model Zoo recipe.
+> [Moving from YAML pipelines](../../reference/pipeline-builder/README.md#moving-from-yaml-pipelines) gives the replacement for each step.
+
 This example demonstrates how to run multiple inference pipelines simultaneously and dynamically swap them at runtime. It starts four pipelines with different YOLOv8 variants (detection, pose estimation, segmentation) on RTSP sources, then periodically removes and re-adds pipelines with different networks, showing hot-swapping of models without restarting the application.
 
 Use this for multi-camera deployments where you need to change models on the fly, or for testing different network configurations against the same video sources.
@@ -128,7 +134,7 @@ if __name__ == '__main__':
         add_new_pipeline(stream, next(_networks), s)
 
     with display.App(
-        render=args.display,
+        renderer=args.display,
         opengl=stream.hardware_caps.opengl,
         buffering=not stream.is_single_image(),
     ) as app:

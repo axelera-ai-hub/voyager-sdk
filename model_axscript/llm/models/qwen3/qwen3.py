@@ -32,6 +32,7 @@ from ...quant import ActivationObserver, QuantLinear
 from ...quant import quantize_model as _quantize_model
 from ...quant import record_lut_ranges
 from ..architecture import LLMArchitecture, register_architecture
+from ..hf_rope import rope_parameters
 
 
 def _quant_linear_kwargs(config: "Qwen3Config") -> dict:
@@ -126,7 +127,8 @@ class Qwen3Config:
 
     @classmethod
     def from_hf_dict(cls, cfg: dict) -> "Qwen3Config":
-        """Builds a Qwen3Config from a HuggingFace config.json dict."""
+        """Builds a Qwen3Config from a HuggingFace config.json dict (either RoPE spelling,
+        see ``hf_rope``)."""
         return cls(
             vocab_size=cfg["vocab_size"],
             hidden_size=cfg["hidden_size"],
@@ -137,7 +139,7 @@ class Qwen3Config:
             head_dim=cfg["head_dim"],
             max_position_embeddings=cfg["max_position_embeddings"],
             rms_norm_eps=cfg["rms_norm_eps"],
-            rope_theta=cfg["rope_theta"],
+            rope_theta=rope_parameters(cfg)["rope_theta"],
             tie_word_embeddings=cfg["tie_word_embeddings"],
         )
 
@@ -272,10 +274,14 @@ class Qwen3Model(nn.Module):
 class Qwen3ForCausalLM(nn.Module):
     """Qwen3 with a language-modeling head."""
 
+    config_cls = Qwen3Config
+    model_cls = Qwen3Model
+    renames: tuple[tuple[str, str], ...] = ()
+
     def __init__(self, config: Qwen3Config) -> None:
         super().__init__()
         self.config = config
-        self.model = Qwen3Model(config)
+        self.model = self.model_cls(config)
         if config.quantize_lm_head:
             self.lm_head = QuantLinear(
                 config.hidden_size, config.vocab_size, **_quant_linear_kwargs(config)
@@ -323,7 +329,7 @@ class Qwen3ForCausalLM(nn.Module):
         from ...checkpoint import repo_file
 
         with open(repo_file(repo_id, "config.json")) as f:
-            config = Qwen3Config.from_hf_dict(json.load(f))
+            config = cls.config_cls.from_hf_dict(json.load(f))
         if config_overrides:
             config = dataclasses.replace(config, **config_overrides)
 
@@ -334,6 +340,8 @@ class Qwen3ForCausalLM(nn.Module):
         # weights resident there, ~2x peak that OOMs a fp32 ~2B-param model on a 12GB GPU.
         # (llama / qwen3_5 load_pretrained already stage on CPU for the same reason.)
         state_dict = load_hf_safetensors(repo_id, device="cpu", dtype=dtype)
+        for old, new in cls.renames:
+            state_dict = {k.replace(old, new): v for k, v in state_dict.items()}
 
         # Tied checkpoints omit lm_head.weight (already shared with the
         # embedding) and observers add buffers absent from the checkpoint, so
@@ -370,7 +378,16 @@ class Qwen3Architecture(LLMArchitecture):
     def load_pretrained(self, repo_id, **kwargs):
         return Qwen3ForCausalLM.from_pretrained(repo_id, **kwargs)
 
-    def quantize(self, model, calibration, *, smooth_alpha=0.8, qk_alpha=0.5):
+    def quantize(
+        self,
+        model,
+        calibration,
+        *,
+        smooth_alpha=0.8,
+        qk_alpha=0.5,
+        hessian_device=None,
+        hessian_dtype="float32",
+    ):
         quantize_model(model, calibration, smooth_alpha=smooth_alpha, qk_alpha=qk_alpha)
 
     def record_lut_ranges(self, model, calibration):

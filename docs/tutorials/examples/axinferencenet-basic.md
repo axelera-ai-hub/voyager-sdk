@@ -22,8 +22,9 @@ This example demonstrates how to use the `AxInferenceNet` class to run end-to-en
 
 ## Building
 
+From the SDK root:
+
 ```bash
-cd $AXELERA_FRAMEWORK
 make examples
 ```
 
@@ -58,8 +59,7 @@ make examples
 #include "AxFFMpegVideoDecoder.hpp"
 #include "AxOpenCVVideoDecoder.hpp"
 
-using namespace std::string_literals;
-constexpr auto DEFAULT_LABELS = "ax_datasets/labels/coco.names";
+// DEFAULT_LABELS (ax_datasets/labels/coco.names in the SDK) is set by CMakeLists.txt
 
 namespace
 {
@@ -120,13 +120,12 @@ parse_args(int argc, char **argv)
         << "\n"
         << "This will create a file yolov8s-coco-onnx.axnet in the build directory:\n"
         << "\n"
-        << "  examples/bin/axinferencenet_example build/yolov8s-coco-onnx/yolov8s-coco-onnx.axnet media/traffic3_480p.mp4\n"
+        << "  examples/bin/axinferencenet_example build/yolov8s-coco-onnx/yolov8s-coco-onnx.axnet media/h265/traffic3_480p.mp4\n"
         << std::endl;
     std::exit(1);
   }
   if (labels.empty()) {
-    const auto root = std::getenv("AXELERA_FRAMEWORK");
-    labels = read_labels(root[0] == '\0' ? DEFAULT_LABELS : root + "/"s + DEFAULT_LABELS);
+    labels = read_labels(DEFAULT_LABELS);
   }
 
   return { model_properties, labels, input };

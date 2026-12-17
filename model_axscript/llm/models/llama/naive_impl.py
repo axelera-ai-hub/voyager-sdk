@@ -32,13 +32,6 @@ if TYPE_CHECKING:
     from .llama import LlamaConfig
 
 PWORD = 64
-# Llama 3.2 RoPE wavelength rescaling (used by the host RoPE tables at run time).
-_LLAMA32_ROPE_SCALING = {
-    "factor": 32.0,
-    "low_freq_factor": 1.0,
-    "high_freq_factor": 4.0,
-    "original_max_position_embeddings": 8192,
-}
 
 
 def _design_p_dims(head_dim: int) -> dict:
@@ -59,16 +52,25 @@ def _design_p_dims(head_dim: int) -> dict:
     }
 
 
-def make_layer_kernel(config: "LlamaConfig", ctx_len: int, phase: str):
+def make_layer_kernel(config: "LlamaConfig", ctx_len: int, phase: str, batch_size: int = 1):
     """Build the LlamaLayerFunctional IRModule for one Llama decoder layer.
 
     Dims come from config; head_dim is padded per design P. ctx_len sizes the KV
     cache / mask; phase is "decode" (seq_len 1) or "prefill" (seq_len = ctx_len).
+
+    batch_size>1 processes that many sequences per call: the per-sequence IO
+    (hidden_states / residual_in, the q/k RoPE trig, attn_mask) and the KV cache carry a
+    batch axis, while the norms and the projection / MLP matmuls see batch_size*seq_len
+    rows (see models.batching) so their weights stream once per call rather than once per
+    sequence.
     """
     from axelera.compiler.alto import axol
     from axelera.compiler.alto import script as A
     from axelera.compiler.alto.axol.common import BufferInfo
     from axelera.compiler.alto.axol.utils.lut_chain import ChainedLUTMethod
+
+    from ...ops.call_liveness import update_kv_cache as update_kv_cache_live
+    from ..batching_helpers import batch_view, rows_view
 
     hidden_dim = config.hidden_size
     num_q_heads = config.num_attention_heads
@@ -90,13 +92,17 @@ def make_layer_kernel(config: "LlamaConfig", ctx_len: int, phase: str):
 
     context_len = ctx_len
     seq_len = 1 if phase == "decode" else ctx_len
+    # The two views of the batch: `batch` for the per-sequence (attention) side, `rows` for
+    # the token-parallel (norm / matmul) side. Both are 1 / seq_len at batch_size=1.
+    batch = batch_size
+    rows = batch_size * seq_len
 
     @A.ir_module
     class LlamaLayerFunctional:
         @A.prim_func
         def main(
             seq_pos: A.Buffer((1,), "uint64x64", scope=A.DDR),
-            hidden_states: A.Buffer((1, seq_len, hidden_dim_pw), "float32x64", scope=A.DDR),
+            hidden_states: A.Buffer((batch, seq_len, hidden_dim_pw), "float32x64", scope=A.DDR),
             rms1_w: A.Buffer((hidden_dim,), "float32x64", scope=A.DDR),
             rms1_lut: A.Buffer((2,), "float32x64", scope=A.DDR),
             q_proj_qs: A.Buffer((1, 1, hidden_dim_pw), "float32x64", scope=A.DDR),
@@ -114,16 +120,20 @@ def make_layer_kernel(config: "LlamaConfig", ctx_len: int, phase: str):
             v_proj_w: A.Buffer((hidden_dim, kv_out_dim_pw), "int8x64", scope=A.DDR),
             v_proj_dz: A.Buffer((1, 1, kv_out_dim_pw), "float32x64", scope=A.DDR),
             v_proj_ds: A.Buffer((1, 1, kv_out_dim_pw), "float32x64", scope=A.DDR),
-            k_rope_sin: A.Buffer((1, seq_len, rope_dim_pw), "float32x64", scope=A.DDR),
-            k_rope_cos: A.Buffer((1, seq_len, rope_dim_pw), "float32x64", scope=A.DDR),
-            q_rope_sin: A.Buffer((1, seq_len, rope_dim_pw), "float32x64", scope=A.DDR),
-            q_rope_cos: A.Buffer((1, seq_len, rope_dim_pw), "float32x64", scope=A.DDR),
+            k_rope_sin: A.Buffer((batch, seq_len, rope_dim_pw), "float32x64", scope=A.DDR),
+            k_rope_cos: A.Buffer((batch, seq_len, rope_dim_pw), "float32x64", scope=A.DDR),
+            q_rope_sin: A.Buffer((batch, seq_len, rope_dim_pw), "float32x64", scope=A.DDR),
+            q_rope_cos: A.Buffer((batch, seq_len, rope_dim_pw), "float32x64", scope=A.DDR),
             k_cache_qs: A.Buffer((1, 1, 1, head_dim_pw), "float32x64", scope=A.DDR),
             k_cache_qz: A.Buffer((1, 1, 1, head_dim_pw), "float32x64", scope=A.DDR),
             v_cache_qs: A.Buffer((1, 1, 1, head_dim_pw), "float16x64", scope=A.DDR),
             v_cache_qz: A.Buffer((1, 1, 1, head_dim_pw), "float16x64", scope=A.DDR),
-            k_cache: A.Buffer((1, num_kv_heads, context_len, head_dim_pw), "int8x64", scope=A.DDR),
-            v_cache: A.Buffer((1, num_kv_heads, context_len, head_dim_pw), "int8x64", scope=A.DDR),
+            k_cache: A.Buffer(
+                (batch, num_kv_heads, context_len, head_dim_pw), "int8x64", scope=A.DDR
+            ),
+            v_cache: A.Buffer(
+                (batch, num_kv_heads, context_len, head_dim_pw), "int8x64", scope=A.DDR
+            ),
             q_attn_qs: A.Buffer((1, 1, 1, head_dim_pw), "float32x64", scope=A.DDR),
             q_attn_qz: A.Buffer((1, 1, 1, head_dim_pw), "float32x64", scope=A.DDR),
             sdpa_exp_lut: A.Buffer((2,), "float32x64", scope=A.DDR),
@@ -132,14 +142,14 @@ def make_layer_kernel(config: "LlamaConfig", ctx_len: int, phase: str):
             sdpa_weights_q_scale: A.Buffer((1, 1, 1, 1), "float32x64", scope=A.DDR),
             sdpa_output_dq_scale: A.Buffer((1, 1, 1, 1), "float32x64", scope=A.DDR),
             attn_mask: A.Buffer(
-                (1, num_q_heads, seq_len, context_len // 64), "float32x64", scope=A.DDR
+                (batch, num_q_heads, seq_len, context_len // 64), "float32x64", scope=A.DDR
             ),
             o_proj_qs: A.Buffer((1, 1, q_out_dim_pw), "float16x64", scope=A.DDR),
             o_proj_qz: A.Buffer((1, 1, q_out_dim_pw), "float16x64", scope=A.DDR),
             o_proj_w: A.Buffer((q_out_dim, hidden_dim_pw), "int8x64", scope=A.DDR),
             o_proj_dz: A.Buffer((1, 1, hidden_dim_pw), "float32x64", scope=A.DDR),
             o_proj_ds: A.Buffer((1, 1, hidden_dim_pw), "float32x64", scope=A.DDR),
-            residual_in: A.Buffer((1, seq_len, hidden_dim_pw), "float32x64", scope=A.DDR),
+            residual_in: A.Buffer((batch, seq_len, hidden_dim_pw), "float32x64", scope=A.DDR),
             rms2_w: A.Buffer((hidden_dim,), "float32x64", scope=A.DDR),
             rms2_lut: A.Buffer((2,), "float32x64", scope=A.DDR),
             gate_proj_qs: A.Buffer((1, 1, hidden_dim_pw), "float32x64", scope=A.DDR),
@@ -179,8 +189,13 @@ def make_layer_kernel(config: "LlamaConfig", ctx_len: int, phase: str):
             )
 
             # RMS Norm 1
+            # Token-parallel from here to the q/k/v split: the batch is folded into the
+            # matmul M axis (rows = batch*seq_len) so the norm and q/k/v_proj load their
+            # weights once per call. Inlined rather than bound to a local -- binding a view
+            # of an INPUT renames that input away from the logical name the descriptor
+            # classifies IO by (see models.batching).
             rms1 = axol.core.rms_norm_kahan(
-                hidden_states,
+                rows_view(hidden_states, rows, hidden_dim_pw),
                 rms1_lut,
                 eps_const[0:1],
                 (hidden_dim,),
@@ -189,42 +204,48 @@ def make_layer_kernel(config: "LlamaConfig", ctx_len: int, phase: str):
             )
 
             # Q projection (output padded to head_dim_pw per head)
-            q0 = axol.atomic.mul(rms1, q_proj_qs)
-            q1 = axol.atomic.add(q0, q_proj_qz)
-            q2 = axol.atomic.dpu_cast(q1, output=BufferInfo(dtype="int8x64"))
+            q0 = axol.core.mul(rms1, q_proj_qs)
+            q1 = axol.core.add(q0, q_proj_qz)
+            q2 = axol.core.dpu_cast(q1, output=BufferInfo(dtype="int8x64"))
             q3 = axol.core.matmul(q2, q_proj_w)
-            q4 = axol.atomic.sub(q3, q_proj_dz)
-            q5 = axol.atomic.mul(q4, q_proj_ds)
+            q4 = axol.core.sub(q3, q_proj_dz)
+            q5 = axol.core.mul(q4, q_proj_ds)
             q5_4d = A.alloc_buffer(
-                (1, seq_len, num_q_heads, head_dim_pw), "float32x64", data=q5.data, scope=A.DDR
+                (batch, seq_len, num_q_heads, head_dim_pw), "float32x64", data=q5.data, scope=A.DDR
             )
-            q6 = axol.atomic.dpu_cast(q5_4d, output=BufferInfo(dtype="float16x64"))
+            q6 = axol.core.dpu_cast(q5_4d, output=BufferInfo(dtype="float16x64"))
             q_heads = axol.core.transpose(q6, dims=(0, 2, 1, 3))
 
             # K projection
-            k0 = axol.atomic.mul(rms1, k_proj_qs)
-            k1 = axol.atomic.add(k0, k_proj_qz)
-            k2 = axol.atomic.dpu_cast(k1, output=BufferInfo(dtype="int8x64"))
+            k0 = axol.core.mul(rms1, k_proj_qs)
+            k1 = axol.core.add(k0, k_proj_qz)
+            k2 = axol.core.dpu_cast(k1, output=BufferInfo(dtype="int8x64"))
             k3 = axol.core.matmul(k2, k_proj_w)
-            k4 = axol.atomic.sub(k3, k_proj_dz)
-            k5 = axol.atomic.mul(k4, k_proj_ds)
+            k4 = axol.core.sub(k3, k_proj_dz)
+            k5 = axol.core.mul(k4, k_proj_ds)
             k5_4d = A.alloc_buffer(
-                (1, seq_len, num_kv_heads, head_dim_pw), "float32x64", data=k5.data, scope=A.DDR
+                (batch, seq_len, num_kv_heads, head_dim_pw),
+                "float32x64",
+                data=k5.data,
+                scope=A.DDR,
             )
-            k6 = axol.atomic.dpu_cast(k5_4d, output=BufferInfo(dtype="float16x64"))
+            k6 = axol.core.dpu_cast(k5_4d, output=BufferInfo(dtype="float16x64"))
             k_heads = axol.core.transpose(k6, dims=(0, 2, 1, 3))
 
             # V projection
-            v0 = axol.atomic.mul(rms1, v_proj_qs)
-            v1 = axol.atomic.add(v0, v_proj_qz)
-            v2 = axol.atomic.dpu_cast(v1, output=BufferInfo(dtype="int8x64"))
+            v0 = axol.core.mul(rms1, v_proj_qs)
+            v1 = axol.core.add(v0, v_proj_qz)
+            v2 = axol.core.dpu_cast(v1, output=BufferInfo(dtype="int8x64"))
             v3 = axol.core.matmul(v2, v_proj_w)
-            v4 = axol.atomic.sub(v3, v_proj_dz)
-            v5 = axol.atomic.mul(v4, v_proj_ds)
+            v4 = axol.core.sub(v3, v_proj_dz)
+            v5 = axol.core.mul(v4, v_proj_ds)
             v5_4d = A.alloc_buffer(
-                (1, seq_len, num_kv_heads, head_dim_pw), "float32x64", data=v5.data, scope=A.DDR
+                (batch, seq_len, num_kv_heads, head_dim_pw),
+                "float32x64",
+                data=v5.data,
+                scope=A.DDR,
             )
-            v6 = axol.atomic.dpu_cast(v5_4d, output=BufferInfo(dtype="float16x64"))
+            v6 = axol.core.dpu_cast(v5_4d, output=BufferInfo(dtype="float16x64"))
             v_heads = axol.core.transpose(v6, dims=(0, 2, 1, 3))
 
             # RoPE (no QK-Norm for Llama). trig: [sin_block | cos_block], head_dim/2
@@ -235,22 +256,22 @@ def make_layer_kernel(config: "LlamaConfig", ctx_len: int, phase: str):
             q_rope = axol.core.rope(q_heads, trig_q)
 
             # Quantize K for cache (zero-pinned: pad lanes stay zero)
-            kq0 = axol.atomic.mul(k_rope, k_cache_qs)
-            kq1 = axol.atomic.add(kq0, k_cache_qz)
-            k_update = axol.atomic.dpu_cast(kq1, output=BufferInfo(dtype="int8x64"))
+            kq0 = axol.core.mul(k_rope, k_cache_qs)
+            kq1 = axol.core.add(kq0, k_cache_qz)
+            k_update = axol.core.dpu_cast(kq1, output=BufferInfo(dtype="int8x64"))
 
             # Quantize V for cache
-            vq0 = axol.atomic.mul(v_heads, v_cache_qs)
-            vq1 = axol.atomic.add(vq0, v_cache_qz)
-            vq2 = axol.atomic.dpu_cast(vq1)
-            v_update = axol.atomic.dpu_cast(vq2, output=BufferInfo(dtype="int8x64"))
+            vq0 = axol.core.mul(v_heads, v_cache_qs)
+            vq1 = axol.core.add(vq0, v_cache_qz)
+            vq2 = axol.core.dpu_cast(vq1)
+            v_update = axol.core.dpu_cast(vq2, output=BufferInfo(dtype="int8x64"))
 
-            k_out, v_out = axol.core.update_kv_cache(k_update, v_update, k_cache, v_cache, seq_pos)
+            k_out, v_out = update_kv_cache_live(k_update, v_update, k_cache, v_cache, seq_pos)
 
             # Quantize Q for attention
-            qq0 = axol.atomic.mul(q_rope, q_attn_qs)
-            qq1 = axol.atomic.add(qq0, q_attn_qz)
-            q_attn = axol.atomic.dpu_cast(qq1, output=BufferInfo(dtype="int8x64"))
+            qq0 = axol.core.mul(q_rope, q_attn_qs)
+            qq1 = axol.core.add(qq0, q_attn_qz)
+            q_attn = axol.core.dpu_cast(qq1, output=BufferInfo(dtype="int8x64"))
 
             # SDPA — scale uses the LOGICAL head_dim (padding adds only zeros).
             attn_out = axol.core.scaled_dot_product_attention(
@@ -276,25 +297,28 @@ def make_layer_kernel(config: "LlamaConfig", ctx_len: int, phase: str):
             )
 
             attn_t = axol.core.transpose(attn_out, dims=(0, 2, 1, 3))
-            attn_c = axol.atomic.dpu_cast(attn_t, output=BufferInfo(dtype="float16x64"))
+            attn_c = axol.core.dpu_cast(attn_t, output=BufferInfo(dtype="float16x64"))
             attn_flat = A.alloc_buffer(
-                (1, seq_len, q_out_dim_pw), "float16x64", data=attn_c.data, scope=A.DDR
+                (1, rows, q_out_dim_pw), "float16x64", data=attn_c.data, scope=A.DDR
             )
 
             # Output projection (input padded; pad columns are zeroed in packing)
-            o0 = axol.atomic.mul(attn_flat, o_proj_qs)
-            o1 = axol.atomic.add(o0, o_proj_qz)
-            o2 = axol.atomic.dpu_cast(o1, output=BufferInfo(dtype="float32x64"))
-            o3 = axol.atomic.dpu_cast(o2, output=BufferInfo(dtype="int8x64"))
+            o0 = axol.core.mul(attn_flat, o_proj_qs)
+            o1 = axol.core.add(o0, o_proj_qz)
+            o2 = axol.core.dpu_cast(o1, output=BufferInfo(dtype="float32x64"))
+            o3 = axol.core.dpu_cast(o2, output=BufferInfo(dtype="int8x64"))
             o4 = axol.core.matmul(o3, o_proj_w)
-            o5 = axol.atomic.sub(o4, o_proj_dz)
-            o6 = axol.atomic.mul(o5, o_proj_ds)
+            o5 = axol.core.sub(o4, o_proj_dz)
+            o6 = axol.core.mul(o5, o_proj_ds)
 
-            residual = axol.atomic.add(residual_in, o6)
+            # The residual spine keeps the (batch, seq, hidden) IO shape -- only the matmul
+            # results are viewed back out of the rows layout -- so the layer's output is a
+            # real buffer of the declared shape rather than an alias of a rows-shaped one.
+            residual = axol.core.add(residual_in, batch_view(o6, batch, seq_len, hidden_dim_pw))
 
             # RMS Norm 2
             rms2 = axol.core.rms_norm_kahan(
-                residual,
+                rows_view(residual, rows, hidden_dim_pw),
                 rms2_lut,
                 eps_const[0:1],
                 (hidden_dim,),
@@ -303,32 +327,32 @@ def make_layer_kernel(config: "LlamaConfig", ctx_len: int, phase: str):
             )
 
             # MLP gate + SiLU
-            g0 = axol.atomic.mul(rms2, gate_proj_qs)
-            g1 = axol.atomic.add(g0, gate_proj_qz)
-            g2 = axol.atomic.dpu_cast(g1, output=BufferInfo(dtype="int8x64"))
+            g0 = axol.core.mul(rms2, gate_proj_qs)
+            g1 = axol.core.add(g0, gate_proj_qz)
+            g2 = axol.core.dpu_cast(g1, output=BufferInfo(dtype="int8x64"))
             g3 = axol.core.matmul(g2, gate_proj_w)
-            g4 = axol.atomic.sub(g3, gate_proj_dz)
-            g5 = axol.atomic.mul(g4, gate_proj_ds)
+            g4 = axol.core.sub(g3, gate_proj_dz)
+            g5 = axol.core.mul(g4, gate_proj_ds)
             gate = axol.core.piecewise_linear_approximation(g5, silu_lut, "additive")
 
             # MLP up
-            u0 = axol.atomic.mul(rms2, up_proj_qs)
-            u1 = axol.atomic.add(u0, up_proj_qz)
-            u2 = axol.atomic.dpu_cast(u1, output=BufferInfo(dtype="int8x64"))
+            u0 = axol.core.mul(rms2, up_proj_qs)
+            u1 = axol.core.add(u0, up_proj_qz)
+            u2 = axol.core.dpu_cast(u1, output=BufferInfo(dtype="int8x64"))
             u3 = axol.core.matmul(u2, up_proj_w)
-            u4 = axol.atomic.sub(u3, up_proj_dz)
-            up = axol.atomic.mul(u4, up_proj_ds)
+            u4 = axol.core.sub(u3, up_proj_dz)
+            up = axol.core.mul(u4, up_proj_ds)
 
             # Gate * Up + down
-            dd0 = axol.atomic.mul(gate, up)
-            dd1 = axol.atomic.mul(dd0, down_proj_qs)
-            dd2 = axol.atomic.add(dd1, down_proj_qz)
-            dd3 = axol.atomic.dpu_cast(dd2, output=BufferInfo(dtype="int8x64"))
+            dd0 = axol.core.mul(gate, up)
+            dd1 = axol.core.mul(dd0, down_proj_qs)
+            dd2 = axol.core.add(dd1, down_proj_qz)
+            dd3 = axol.core.dpu_cast(dd2, output=BufferInfo(dtype="int8x64"))
             dd4 = axol.core.matmul(dd3, down_proj_w)
-            dd5 = axol.atomic.sub(dd4, down_proj_dz)
-            dd6 = axol.atomic.mul(dd5, down_proj_ds)
+            dd5 = axol.core.sub(dd4, down_proj_dz)
+            dd6 = axol.core.mul(dd5, down_proj_ds)
 
-            A.output(axol.atomic.add(residual, dd6))
+            A.output(axol.core.add(residual, batch_view(dd6, batch, seq_len, hidden_dim_pw)))
 
     return LlamaLayerFunctional
 
@@ -478,6 +502,11 @@ class LlamaMetisImplementation(UniformDecoderImplementation):
 
     name = "llama-metis"
     architecture = "llama"
+    # make_layer_kernel takes a batch_size and declares its per-sequence IO with the axis;
+    # the host side needs no override (the base batched input hooks already emit this
+    # kernel's q/k rope cos/sin + per-head float32 mask contract). Inherited by
+    # llama-metis-opt, whose kernel is batched too.
+    supports_batching = True
 
     def kernels(self):
         return [
@@ -493,30 +522,40 @@ class LlamaMetisImplementation(UniformDecoderImplementation):
             HostKernel("lm_head", params=("final_norm_weight", "embed_weight", "rms_eps")),
         ]
 
-    def _rope_tables(self, position, head_dim, rope_theta):
-        """Design-P RoPE cos/sin for head_dim<128 with llama3 frequency rescaling.
+    def _rope_tables(self, positions, head_dim, rope_theta, inv_freq=None):
+        """Design-P RoPE cos/sin for head_dim<128 from the exported ``inv_freq``.
 
-        Produces (1, n_pos, rope_dim_pw, 64) with the head_dim/2 unique freqs in
+        Any rescaling (llama3 or none) is already in ``inv_freq``; ``rope_theta`` is unused.
+
+        Produces (batch, n_pos, rope_dim_pw, 64) with the head_dim/2 unique freqs in
         the low lanes of each block (pad lanes 0), matching the block-interleaved
         padded head layout the kernel consumes.
-        """
-        from .llama import llama3_inv_freq
 
+        ``positions`` is one sequence's positions, a scalar or 1-D: the batched hook calls this
+        once per row (see DecoderLayerImplementation._rope_tables_batched), so a left-padded
+        batch's per-sequence positions never arrive here as a (batch, n) array.
+        """
         d = _design_p_dims(int(head_dim))
         half = d["half"]
         rope_dim_pw = d["rope_dim_pw"]
-        inv_freq = llama3_inv_freq(int(head_dim), float(rope_theta), _LLAMA32_ROPE_SCALING).numpy()
-        pos = np.atleast_1d(np.asarray(position, dtype=np.float64))
-        angles = pos[:, None] * inv_freq[None, :]  # (n_pos, half)
-        n_pos = pos.size
-        cos = np.zeros((1, n_pos, rope_dim_pw, PWORD), dtype=np.float32)
-        sin = np.zeros((1, n_pos, rope_dim_pw, PWORD), dtype=np.float32)
+        # The rescaling is per checkpoint (3.1: factor 8, 3.2: 32), so it comes from the export.
+        if inv_freq is None:
+            raise ValueError("llama RoPE needs host_params['rope_inv_freq'] from export_host_io")
+        inv_freq = np.asarray(inv_freq, dtype=np.float64).reshape(-1)
+        if inv_freq.size != half:
+            raise ValueError(f"rope_inv_freq has {inv_freq.size} frequencies, expected {half}")
+        pos = np.asarray(positions, dtype=np.float64)
+        pos = pos.reshape(1, -1) if pos.ndim < 2 else pos
+        batch, n_pos = pos.shape
+        angles = pos[:, :, None] * inv_freq[None, None, :]  # (batch, n_pos, half)
+        cos = np.zeros((batch, n_pos, rope_dim_pw, PWORD), dtype=np.float32)
+        sin = np.zeros((batch, n_pos, rope_dim_pw, PWORD), dtype=np.float32)
         flat_cos = np.cos(angles).astype(np.float32)
         flat_sin = np.sin(angles).astype(np.float32)
         for b in range(rope_dim_pw):
             lo, hi = b * PWORD, min((b + 1) * PWORD, half)
-            cos[0, :, b, : hi - lo] = flat_cos[:, lo:hi]
-            sin[0, :, b, : hi - lo] = flat_sin[:, lo:hi]
+            cos[:, :, b, : hi - lo] = flat_cos[:, :, lo:hi]
+            sin[:, :, b, : hi - lo] = flat_sin[:, :, lo:hi]
         return cos, sin
 
 

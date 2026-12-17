@@ -1,6 +1,6 @@
 # Copyright Axelera AI, 2024
 import re
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from PIL import Image
 import numpy as np
@@ -20,7 +20,7 @@ class MockTaskRenderConfig:
 
 def mock_draw(width, height):
     image = Image.fromarray(np.zeros((height, width, 3), np.uint8))
-    draw = Mock()
+    draw = MagicMock()
     return draw, image
 
 

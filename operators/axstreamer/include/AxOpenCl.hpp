@@ -22,9 +22,11 @@
 #include <vector>
 
 #include "AxDataInterface.h"
+#include "AxGlslKernels.hpp"
 #include "AxLog.hpp"
 #include "AxOpUtils.hpp"
 #include "AxOpenClExtensions.hpp"
+#include "AxVulkanCompute.hpp"
 
 //  AxAllocationContext and AX_ALLOCATION_CONTEXT_VERSION are now defined in
 //  AxOpenClExtensions.hpp (included above) so they are available to both the
@@ -210,13 +212,6 @@ class CLProgram
 
   cl_program program{};
   static std::mutex cl_mutex;
-  size_t max_work_group_size{};
-  //  This is to workaround and issue on Rusticl on Raspberry Pi
-  //  We get an INVALID_GROUP_SIZE error if we pass a local groupsize
-  //  of 16x16. This is despite cl reporting max_work_group_size as
-  //  256. If the first call to execute kernel fails, we set this which
-  //  makes all subsequent calls force OpenCL to choose the size.
-  bool RPi_Hack{};
 };
 
 // Converts a float32 to float16 with round-to-nearest-even.
@@ -306,6 +301,13 @@ image_dims_for_crop(const buffer_details &in, const buffer_details &out)
 int run_kernel(CLProgram &program, cl_kernel k, const buffer_details &in,
     const buffer_details &out, CLProgram::ax_buffer &inbuf,
     CLProgram::ax_buffer &outbuf, bool start_flush);
+
+//  run_kernel's counterpart for Vulkan. Finishes whatever Vulkan dispatch is
+//  still writing `in`, then dispatches; an `out` in an opencl_buffer carries
+//  the dispatch until it is read, as it carries an OpenCL event, and any other
+//  `out` is waited for here.
+void dispatch_vulkan(VkProgram &program, VkProgram::Kernel &kernel, int global_x,
+    int global_y, const buffer_details &in, const buffer_details &out);
 
 
 cl_float16 get_color_conversion_matrix(AxVideoFormat in_format, AxVideoFormat out_format);
@@ -454,6 +456,90 @@ uv_kernel_params(int num_planes)
 
 kernel_args get_output_details(AxVideoFormat in_format, AxVideoFormat out_format);
 kernel_args get_output_norm_details(AxVideoFormat in_format, AxVideoFormat out_format);
+
+//  The GLSL corpus, for the Vulkan compute path. Same arithmetic and the same
+//  argument order as the fragments above, compiled by glslang. A kernel is
+//  assembled from these in order: utils, buffers, common
+//  utils, the input details' declarations, the output details' declarations,
+//  then main() with the sampler and store call sites. See AxGlslKernels.cpp.
+//
+//  It lives in ax_glsl on its own types, because runtime2's forked axstreamer
+//  compiles the same file and has its own AxVideoFormat. These forwarders are
+//  the cast, made once here rather than at each of the eight call sites; the
+//  static_asserts are what licence it.
+using GlslImageDescription = ax_glsl::ImageDescription;
+
+static_assert(static_cast<int>(ax_glsl::Format::UNDEFINED)
+              == static_cast<int>(AxVideoFormat::UNDEFINED));
+static_assert(static_cast<int>(ax_glsl::Format::GRAY8)
+              == static_cast<int>(AxVideoFormat::GRAY8));
+static_assert(static_cast<int>(ax_glsl::Format::YUY2)
+              == static_cast<int>(AxVideoFormat::YUY2));
+static_assert(static_cast<int>(ax_glsl::Interp::pillow_bilinear)
+              == static_cast<int>(Interpolation::pillow_bilinear));
+
+inline ax_glsl::Format
+to_glsl_format(AxVideoFormat f)
+{
+  return static_cast<ax_glsl::Format>(f);
+}
+
+inline kernel_args
+from_glsl(const ax_glsl::Fragment &f)
+{
+  return { f.out_type, f.sampler, f.input_params };
+}
+
+inline std::string
+get_glsl_kernel_utils(bool use_fp16)
+{
+  return ax_glsl::get_glsl_kernel_utils(use_fp16);
+}
+
+inline std::string
+get_glsl_buffer_declarations(AxVideoFormat format, int num_planes)
+{
+  return ax_glsl::get_glsl_buffer_declarations(to_glsl_format(format), num_planes);
+}
+
+inline std::string
+get_glsl_params_block(AxVideoFormat format, int num_planes, const std::string &members)
+{
+  return ax_glsl::get_glsl_params_block(to_glsl_format(format), num_planes, members);
+}
+
+inline std::string
+get_glsl_common_utils()
+{
+  return ax_glsl::get_glsl_common_utils();
+}
+
+inline std::string
+get_glsl_image_description(const GlslImageDescription &d)
+{
+  return ax_glsl::get_glsl_image_description(d);
+}
+
+inline kernel_args
+get_glsl_input_details(AxVideoFormat format, Interpolation interp, int num_planes)
+{
+  return from_glsl(ax_glsl::get_glsl_input_details(
+      to_glsl_format(format), static_cast<ax_glsl::Interp>(interp), num_planes));
+}
+
+inline kernel_args
+get_glsl_output_details(AxVideoFormat in_format, AxVideoFormat out_format, bool normalized)
+{
+  return from_glsl(ax_glsl::get_glsl_output_details(
+      to_glsl_format(in_format), to_glsl_format(out_format), normalized));
+}
+
+inline std::string
+get_glsl_border_write(AxVideoFormat in_format, AxVideoFormat out_format, bool normalized)
+{
+  return ax_glsl::get_glsl_border_write(
+      to_glsl_format(in_format), to_glsl_format(out_format), normalized);
+}
 
 
 } // namespace ax_utils

@@ -1,4 +1,5 @@
 # Copyright Axelera AI, 2024
+import sys
 from unittest.mock import MagicMock
 
 from ax_evaluators.pair_validation import PairValidationEvaluator, _calculate_roc
@@ -165,3 +166,39 @@ def test_pair_validation_evaluator_collect_metrics():
     assert 'validation_rate' in result.metrics_result
     assert 'auc' in result.metrics_result
     assert 'eer' in result.metrics_result
+
+
+def _evaluator_with_roc_plot():
+    evaluator = PairValidationEvaluator(
+        k_fold=5, distance_metric='euclidean_distance', plot_roc=True
+    )
+    distances, actual_issame = generate_synthetic_roc_data(n_samples=1000)
+    evaluator.distances = np.array(distances).reshape(1, -1)
+    evaluator.is_same = np.array(actual_issame)
+    return evaluator
+
+
+def test_the_metrics_are_reported_without_matplotlib(monkeypatch, tmp_path):
+    # A fresh SDK venv has no matplotlib, and the facenet cards ask for the ROC plot.
+    from ax_evaluators import pair_validation
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setitem(sys.modules, 'matplotlib', None)
+    monkeypatch.setitem(sys.modules, 'matplotlib.pyplot', None)
+    warnings = []
+    monkeypatch.setattr(pair_validation.LOG, 'warning', lambda *a, **k: warnings.append(a))
+
+    result = _evaluator_with_roc_plot().collect_metrics()
+
+    assert {'accuracy', 'validation_rate', 'auc', 'eer'} <= set(result.metrics_result)
+    assert len(warnings) == 1 and 'matplotlib' in warnings[0][0]
+    assert not (tmp_path / 'roc_curve.png').exists()
+
+
+def test_the_roc_curve_is_saved_with_matplotlib(monkeypatch, tmp_path):
+    pytest.importorskip('matplotlib')
+    monkeypatch.chdir(tmp_path)
+
+    _evaluator_with_roc_plot().collect_metrics()
+
+    assert (tmp_path / 'roc_curve.png').stat().st_size > 0

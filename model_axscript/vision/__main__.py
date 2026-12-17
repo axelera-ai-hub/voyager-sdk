@@ -11,7 +11,7 @@ Scoring is absent because the metric belongs to the zoo, keyed by task: `axzoo e
 scores a vision model and this door builds and runs one.
 
 The door names its family and nothing else. Every flag, and every rule that spans two of
-them, is declared once in `model_axscript.shared.cli`, which both doors import, so a flag
+them, is declared once in `model_axscript.shared.cli`, which every door imports, so a flag
 cannot exist on six models and be missing from the seventh.
 """
 

@@ -43,17 +43,19 @@ class DecodeSsdMobilenet(AxOperator):
     overwrite_labels: bool = False
 
     def _post_init(self):
+        self._tmp_labels: Optional[Path] = None
         if self.box_format not in ["xyxy", "xywh", "ltwh"]:
             raise ValueError(f"Unknown box format {self.box_format}")
         if isinstance(self.overwrite_labels, int):
             self.overwrite_labels = bool(self.overwrite_labels)
         self.label_filter = utils.parse_labels_filter(self.label_filter)
-        self._tmp_labels: Optional[Path] = None
         super()._post_init()
 
     def __del__(self):
-        if self._tmp_labels is not None and self._tmp_labels.exists():
-            self._tmp_labels.unlink()
+        # __init__ may have raised before _post_init set it
+        tmp_labels = getattr(self, '_tmp_labels', None)
+        if tmp_labels is not None and tmp_labels.exists():
+            tmp_labels.unlink()
 
     def configure_model_and_context_info(
         self,

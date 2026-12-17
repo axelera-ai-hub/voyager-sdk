@@ -746,7 +746,7 @@ def test_network_model_dataset_with_target_split_given():
 
 
 def vision_builtin_networks():
-    info = yaml_parser.network_yaml_info(llm_in_model_cards=False)
+    info = yaml_parser.network_yaml_info()
 
     def tutorial(nn):
         return 'ax_models/tutorials/' in nn.yaml_path

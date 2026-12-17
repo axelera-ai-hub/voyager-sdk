@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <string>
 #include <unordered_map>
 #include "Association.hpp"
 #include "KalmanBoxTracker.hpp"
@@ -80,10 +81,29 @@ class OCSort
    * @param rec_image_rect_margin Margin for the image boundary when determining if a track is out of bounds(required for ID recovery).
    * @param rec_track_min_time_since_update_at_boundary Minimum time since update for tracks near the boundary to be considered for recovery (required for ID recovery).
    * @param rec_track_min_time_since_update_inside Minimum time since update for tracks inside the scene to be considered for recovery (required for ID recovery).
-   * @param rec_track_min_age Minimum age of a track to be stored in the memory bank (required for ID recovery).
+   * @param rec_track_min_age A track must be older than this many frames to be stored in the memory bank
+   *   (required for ID recovery). Age counts every frame since the track was created, including the frames
+   *   it coasted while lost; rec_track_min_hits counts only the frames it was matched in.
    * @param rec_track_merge_lap_thresh Threshold for merging tracks in the memory bank based on embedding similarity (required for ID recovery).
    * @param rec_track_memory_capacity Maximum number of tracks retained in the reappearing-track memory bank (required for ID recovery).
    * @param rec_track_memory_max_age Maximum number of frames a reappearing track stays in memory bank (required for ID recovery).
+   * @param rec_track_min_hits Minimum number of frames a track was matched in to be stored in the memory bank
+   *   (ID recovery). The detection that created the track is not a match, so N needs N + 1 detections.
+   *   0 disables this gate. A track never confirmed (reported under the min_hits rule) is never stored;
+   *   return_all_states also outputs unconfirmed tracks, and they are not stored either.
+   * @param rec_merge_keep_most_hits_id When a track is merged with a memory-bank track, keep the id of the
+   *   side matched in more frames (the banked one on a tie) instead of always recovering the banked id.
+   *   An object lost inside the image then usually keeps its new id: its old track is checked for the
+   *   memory bank only after rec_track_min_time_since_update_inside frames, and by then the object's new
+   *   track has been matched in about that many frames, more than most old tracks.
+   * @param class_aware If true, a detection or banked track links only to a track of its own
+   *   class or of its class group. If false, any class links to any other.
+   * @param class_groups Class ids that may share an identity: groups separated by '|' of ids
+   *   separated by ',', for example "2,3,5,7|0". A class in no group links only to itself.
+   *   Needs class_aware.
+   * @param alpha_young_emb Embedding alpha of a track on its first hit, when emb_maturity_hits is set.
+   * @param emb_maturity_hits Hits over which a track's embedding alpha ramps from alpha_young_emb to
+   *   alpha_fixed_emb, so a young track adapts faster. 0 disables the ramp.
    */
   OCSort(float det_thresh_, int max_age_ = 3000, int min_hits_ = 3,
       float iou_threshold_ = 0.3, int delta_t_ = 3, float inertia_ = 0.2,
@@ -93,7 +113,10 @@ class OCSort
       int rec_image_rect_margin = 20, int rec_track_min_time_since_update_at_boundary = 6,
       int rec_track_min_time_since_update_inside = 300, int rec_track_min_age = 30,
       float rec_track_merge_lap_thresh = 0.09f, int rec_track_memory_capacity = 1000,
-      int rec_track_memory_max_age = 54000 /*30fps -- 30min*/);
+      int rec_track_memory_max_age = 54000 /*30fps -- 30min*/,
+      int rec_track_min_hits = 0, bool rec_merge_keep_most_hits_id = false,
+      bool class_aware = false, const std::string &class_groups = "",
+      float alpha_young_emb = 0.7f, int emb_maturity_hits = 0);
 
   /**
    * @brief Update the tracker with new detections and embeddings.
@@ -123,6 +146,9 @@ class OCSort
       Eigen::MatrixXf embs = Eigen::MatrixXf(),
       Eigen::Matrix<float, 2, 3> cmc_transform = Eigen::Matrix<float, 2, 3>::Identity());
 
+  /// Whether a detection or track of class `cls_a` may share an identity with one of `cls_b`.
+  bool canLink(int cls_a, int cls_b) const;
+
   public:
   float det_thresh; ///< Detection threshold.
   int max_age; ///< Maximum number of frames a track can remain unmatched before it is removed; should be >= recovery thresholds when enable_id_recovery is true.
@@ -140,10 +166,16 @@ class OCSort
   int rec_image_rect_margin; ///< Margin for image boundary checks.
   int rec_track_min_time_since_update_at_boundary; ///< Minimum time for boundary recovery.
   int rec_track_min_time_since_update_inside; ///< Minimum time for inside recovery.
-  int rec_track_min_age; ///< Minimum age for memory bank storage.
+  int rec_track_min_age; ///< Memory bank storage needs an age above this.
   float rec_track_merge_lap_thresh; ///< Threshold for merging tracks in memory bank.
   int rec_track_memory_capacity; ///< Maximum capacity of the reappearing tracker memory bank.
   int rec_track_memory_max_age; ///< Maximum allowed age for reappearing tracks in memory bank.
+  int rec_track_min_hits; ///< Minimum matched frames for memory bank storage; 0 disables the gate.
+  bool rec_merge_keep_most_hits_id; ///< On a memory-bank merge, keep the id seen in more frames.
+  bool class_aware; ///< Link only classes that may share an identity.
+  std::unordered_map<int, int> class_group; ///< Class id to the index of its class group.
+  float alpha_young_emb; ///< Embedding alpha of a track on its first hit (with emb_maturity_hits).
+  int emb_maturity_hits; ///< Hits over which the embedding alpha ramps up; 0 disables the ramp.
 
   int frame_count; ///< Frame counter.
   Rect img_rect; ///< Image rectangle for boundary checks.
@@ -152,6 +184,9 @@ class OCSort
   std::vector<KalmanBoxTracker> not_active_trackers; ///< Inactive trackers.
   std::vector<KalmanBoxTracker> lost_trackers; ///< Lost trackers.
   std::vector<KalmanBoxTracker> reappearing_trackers; ///< Reappearing trackers.
+  std::vector<Eigen::VectorXf> last_embs; ///< Appearance embedding of each row the last update() returned.
+  std::vector<std::vector<int>> last_merged_from; ///< Ids each row the last update()
+                                                  ///< returned replaced in its ID-recovery merge (internal ids, without the +1 of the rows).
 };
 
 } // namespace ocsort

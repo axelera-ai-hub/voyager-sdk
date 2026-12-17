@@ -451,10 +451,12 @@ find_max_filtered_avx2(const int8_t *data, const uint8_t *filter, int size)
   _mm256_store_si256(reinterpret_cast<__m256i *>(max_arr), max_vec);
   _mm256_store_si256(reinterpret_cast<__m256i *>(idx_arr), max_idx_vec);
 
+  // Each lane keeps the first class that reached its peak; equal peaks go to
+  // the lower class id, as in the scalar loop
   int8_t max_val = MIN_VAL;
   int max_idx = -1;
   for (int j = 0; j < 32; ++j) {
-    if (max_arr[j] > max_val) {
+    if (max_arr[j] > max_val || (max_arr[j] == max_val && idx_arr[j] < max_idx)) {
       max_val = max_arr[j];
       max_idx = idx_arr[j];
     }
@@ -517,10 +519,12 @@ find_max_filtered_avx2(const float *data, const uint8_t *filter, int size)
   _mm256_store_ps(max_arr, max_vec);
   _mm256_store_si256(reinterpret_cast<__m256i *>(idx_arr), max_idx_vec);
 
+  // Each lane keeps the first class that reached its peak; equal peaks go to
+  // the lower class id, as in the scalar loop
   float max_val = MIN_VAL;
   int max_idx = -1;
   for (int j = 0; j < 8; ++j) {
-    if (max_arr[j] > max_val) {
+    if (max_arr[j] > max_val || (max_arr[j] == max_val && idx_arr[j] < max_idx)) {
       max_val = max_arr[j];
       max_idx = idx_arr[j];
     }
@@ -567,21 +571,26 @@ decode_scores(const input_type *first, const float *sigmoids,
       }
     }
   } else {
-#if defined(USE_AVX2)
-    // Use AVX2-optimized path when available
-    auto [highest_score, highest_class] = find_max_filtered_avx2(
-        first, filter.data(), static_cast<int>(filter.size()));
-#else
-    // Scalar fallback
-    auto highest_score = std::numeric_limits<input_type>::min();
+    auto highest_score = std::numeric_limits<input_type>::lowest();
     auto highest_class = -1;
-    for (int i = 0; i != static_cast<int>(filter.size()); ++i) {
-      if (filter[i] && first[i] > highest_score) {
-        highest_score = first[i];
-        highest_class = i;
+#if defined(USE_AVX2)
+    // find_max_filtered_avx2 holds class ids in int8 lanes, so it serves at
+    // most 128 classes
+    if (filter.size() <= 128) {
+      const auto best = find_max_filtered_avx2(
+          first, filter.data(), static_cast<int>(filter.size()));
+      highest_score = best.first;
+      highest_class = best.second;
+    } else
+#endif
+    {
+      for (int i = 0; i != static_cast<int>(filter.size()); ++i) {
+        if (filter[i] && first[i] > highest_score) {
+          highest_score = first[i];
+          highest_class = i;
+        }
       }
     }
-#endif
     auto score = sigmoid(highest_score, sigmoids) * object_score;
     if (confidence <= score) {
       outputs.scores.push_back(score);

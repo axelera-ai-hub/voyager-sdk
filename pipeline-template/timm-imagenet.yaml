@@ -3,7 +3,6 @@ input:
 preprocess:
   - resize:
       size: ${{resize_size}}
-      interpolation: bicubic
   - centercrop:
       width: ${{input_width}}
       height: ${{input_height}}

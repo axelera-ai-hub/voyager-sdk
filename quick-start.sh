@@ -14,8 +14,8 @@ usage() {
 Usage: ./quick-start.sh
 
 Installs system dependencies, creates a Python virtual environment in
-./venv_<version> with the SDK Python packages, installs that SDK's default
-Metis driver, and builds the operators.
+./venv_<version> with the SDK Python packages, builds the operators, and
+installs that SDK's default AIPU driver.
 
 The SDK version is read from ./VERSION.TXT.
 
@@ -79,12 +79,16 @@ pip install \
   "axelera-rt==${SDK_VERSION}" \
   "axelera-devkit[all]==${SDK_VERSION}"
 
-say "Installing the Metis driver (axdevice driver --install)"
-axdevice driver --install
-say "Loading the Metis driver (modprobe metis)"
-sudo modprobe metis || say "The Metis driver is not loaded yet; it will load after a reboot."
-
 say "Building the operators (make operators)"
 make operators
+
+# Last, since with Secure Boot on it can end in enrolling a key and rebooting
+say "Installing the AIPU driver (axdevice driver --install)"
+axdevice driver --install
+say "Loading the AIPU driver (modprobe axelera_aipu)"
+# axelera_aipu keeps its stderr: under Secure Boot it says "Key was rejected by service"
+sudo modprobe axelera_aipu || sudo modprobe metis 2>/dev/null \
+  || { say "The AIPU driver is not loaded yet; it will load after a reboot."
+       say "If it does not, run 'axdevice driver' to see why."; }
 
 say "Done. Activate the environment with: source venv_${SDK_VERSION}/bin/activate"

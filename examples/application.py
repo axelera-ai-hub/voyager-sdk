@@ -13,8 +13,8 @@ from axelera.app import config, create_inference_stream, display
 stream = create_inference_stream(
     network="yolov5m-v7-coco-tracker",
     sources=[
-        config.env.framework / "media/traffic1_1080p.mp4",
-        config.env.framework / "media/traffic2_1080p.mp4",
+        config.env.framework / "media/h265/traffic1_1080p.mp4",
+        config.env.framework / "media/h265/traffic2_1080p.mp4",
     ],
 )
 

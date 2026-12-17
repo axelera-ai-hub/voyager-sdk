@@ -1,15 +1,21 @@
 // Copyright Axelera AI, 2026
 #include <array>
+#include <filesystem>
+#include <fstream>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 #include "AxDataInterface.h"
 #include "AxLog.hpp"
 #include "AxOpUtils.hpp"
 #include "AxOpenCl.hpp"
+
+#include <optional>
 #include "AxPlugin.hpp"
 #include "AxRoiCropCommon.h"
 #include "AxStreamerUtils.hpp"
 #include "AxUtils.hpp"
+#include "AxVulkanFrame.hpp"
 
 class CLRoiCrop;
 struct roicrop_cl_properties : RoiCropParams {
@@ -94,6 +100,70 @@ __kernel void roicrop_cl(%s__global %s *out, int4 image_dims,
     int2 corrected = (int2)(col + crop_x, row + crop_y);
 )##";
 
+//  The out-of-bounds fill, in GLSL. A cropped region can reach past the source
+//  image, and those pixels are written black rather than sampled.
+std::string
+glsl_oob_fill(AxVideoFormat out_format)
+{
+  if (out_format == AxVideoFormat::GRAY8) {
+    return R"##(    if (corrected.x < 0 || corrected.x >= IMG_W
+        || corrected.y < 0 || corrected.y >= IMG_H) {
+        store_gray(col, row, 0u);
+        return;
+    }
+)##";
+  }
+  return R"##(    if (corrected.x < 0 || corrected.x >= IMG_W
+        || corrected.y < 0 || corrected.y >= IMG_H) {
+        store_pixel(col, row, uvec4(0u, 0u, 0u, 255u));
+        return;
+    }
+)##";
+}
+
+//  The same kernel in GLSL, for the Vulkan compute path. Roi crop samples
+//  nearest at an integer offset -- it never resamples -- so it reuses the
+//  ported fragments and carries neither a transform matrix nor a filter.
+std::string
+build_glsl_kernel_source(AxVideoFormat in_format, AxVideoFormat out_format, int num_planes)
+{
+  const auto input = ax_utils::get_glsl_input_details(
+      in_format, ax_utils::Interpolation::nearest, num_planes);
+  const auto output = ax_utils::get_glsl_output_details(in_format, out_format,
+      /*normalized=*/false);
+
+  std::string src = ax_utils::get_glsl_kernel_utils(/*use_fp16=*/false);
+  src += ax_utils::get_glsl_buffer_declarations(in_format, num_planes);
+  src += ax_utils::get_glsl_params_block(in_format, num_planes, R"##(    ivec4 image_dims;
+    int   crop_x;
+    int   crop_y;
+    ivec4 strides;
+    ivec4 offsets;
+    vec4  color_matrix_r0;
+    vec4  color_matrix_r1;
+    vec4  color_matrix_r2;
+    vec4  color_matrix_r3;
+)##");
+  src += ax_utils::get_glsl_image_description({ "p.image_dims.x", "p.image_dims.y" });
+  src += ax_utils::get_glsl_common_utils();
+  src += input.input_params;
+  src += output.input_params;
+  src += R"##(
+void main() {
+    int col = int(gl_GlobalInvocationID.x);
+    int row = int(gl_GlobalInvocationID.y);
+    if (row >= p.image_dims.w || col >= p.image_dims.z) {
+        return;
+    }
+    ivec2 corrected = ivec2(col + p.crop_x, row + p.crop_y);
+)##";
+  src += glsl_oob_fill(out_format);
+  src += input.sampler;
+  src += output.sampler;
+  src += "}\n";
+  return src;
+}
+
 using ax_utils::buffer_details;
 using ax_utils::CLProgram;
 using ax_utils::opencl_details;
@@ -105,7 +175,9 @@ class CLRoiCrop
 
   public:
   CLRoiCrop(opencl_details *ocl, Ax::Logger &logger)
-      : program("", ocl, logger)
+      : cl_context(ocl ? std::optional<ax_utils::opencl_details>(*ocl) : std::nullopt),
+        cl_logger(logger),
+        vk_frames(logger, "roicrop_cl")
   {
   }
 
@@ -126,9 +198,9 @@ class CLRoiCrop
     final_kernel += oob_fill_snippet(out_format);
     final_kernel += input_details.sampler;
     final_kernel += output_details.sampler;
-    final_kernel = ax_utils::get_kernel_utils(0, program.has_fp16()) + final_kernel;
+    final_kernel = ax_utils::get_kernel_utils(0, cl().has_fp16()) + final_kernel;
 
-    return program.build_kernel_from_source(final_kernel, "roicrop_cl");
+    return cl().build_kernel_from_source(final_kernel, "roicrop_cl");
   }
 
   cl_kernel get_converter(AxVideoFormat in_format, AxVideoFormat out_format, int num_planes)
@@ -141,29 +213,79 @@ class CLRoiCrop
       int crop_y, bool downstream_supports_opencl)
   {
     auto num_planes = ax_utils::get_num_planes(in);
-    auto converter = get_converter(in.format, out.format, num_planes);
-
     bool start_flush = !downstream_supports_opencl;
-    auto outbuf = program.create_buffer(out, CL_MEM_WRITE_ONLY | CL_MEM_USE_HOST_PTR);
     auto image_dims = (cl_int4){ in.width, in.height, out.width, out.height };
-    auto ri = ax_utils::prepare_run_inputs(program, in, out, num_planes);
-    program.set_kernel_args(converter, 0, ri.in_bufs, *outbuf, image_dims,
+
+    if (auto frame = vk_frames.frame(in, out)) {
+      auto &vk_kernel = vk_converter(*frame->program, in.format, out.format, num_planes);
+      const auto color_matrix
+          = ax_utils::get_color_conversion_matrix(in.format, out.format);
+      frame->program->set_kernel_args(vk_kernel, 0, frame->in, frame->out, image_dims,
+          (cl_int) crop_x, (cl_int) crop_y, ax_utils::build_strides(in, out),
+          ax_utils::build_offsets(in, out, num_planes),
+          ax_utils::VkProgram::Mat34Rows{ color_matrix.s });
+      ax_utils::dispatch_vulkan(*frame->program, vk_kernel, out.width, out.height, in, out);
+      return 0;
+    }
+
+    //  Everything below this point builds or touches OpenCL, so it all sits
+    //  after the Vulkan decision: on a machine with no OpenCL device, asking
+    //  for one is fatal rather than merely wasteful.
+    auto converter = get_converter(in.format, out.format, num_planes);
+    auto outbuf = cl().create_buffer(out, CL_MEM_WRITE_ONLY | CL_MEM_USE_HOST_PTR);
+    auto ri = ax_utils::prepare_run_inputs(cl(), in, out, num_planes);
+    cl().set_kernel_args(converter, 0, ri.in_bufs, *outbuf, image_dims,
         (cl_int) crop_x, (cl_int) crop_y, ri.strides, ri.offsets, ri.color_matrix);
-    return run_kernel(program, converter, in, out, ri.in_bufs[0], outbuf, start_flush);
+    return run_kernel(cl(), converter, in, out, ri.in_bufs[0], outbuf, start_flush);
   }
 
   bool can_use_dmabuf() const
   {
-    return program.can_use_dmabuf();
+    //  Asked during caps negotiation, before any frame. With Vulkan requested
+    //  it must not build an OpenCL device to answer; the Vulkan device does.
+    return vk_frames.requested() ? ax_utils::vulkan_compute_can_import_dmabuf() :
+                                   cl().can_use_dmabuf();
+  }
+
+  ax_utils::VkProgram::Kernel &vk_converter(ax_utils::VkProgram &vk,
+      AxVideoFormat in_format, AxVideoFormat out_format, int num_planes)
+  {
+    //  VkProgram caches on the source text, so recomposing it per frame costs
+    //  the string build and no compilation.
+    return vk.build_kernel_from_source(
+        build_glsl_kernel_source(in_format, out_format, num_planes), "main");
+  }
+
+  //  The `vulkan` property: how a pipeline asks this operator to run its
+  //  kernel on Vulkan rather than OpenCL.
+  void request_vulkan(bool requested)
+  {
+    vk_frames.request(requested);
+  }
+
+  //  Built on first OpenCL use, never at construction: a run whose every frame
+  //  goes to Vulkan must work on a box that has no OpenCL device at all, and
+  //  CLProgram's constructor needs one.
+  ax_utils::CLProgram &cl() const
+  {
+    if (!cl_program) {
+      cl_program.emplace("", cl_context ? &*cl_context : nullptr, cl_logger);
+    }
+    return *cl_program;
   }
 
   private:
-  CLProgram program;
+  //  A copy, not the caller's pointer: the handle behind it is destroyed when
+  //  initialisation returns, while the device may not be built until the
+  //  first frame that needs one.
+  mutable std::optional<ax_utils::opencl_details> cl_context;
+  Ax::Logger &cl_logger;
+  mutable std::optional<ax_utils::CLProgram> cl_program;
+  ax_utils::VulkanFrames vk_frames;
   ax_utils::KernelCache kernel_cache;
   AxVideoFormat last_in_format{ AxVideoFormat::UNDEFINED };
   AxVideoFormat last_out_format{ AxVideoFormat::UNDEFINED };
 };
-
 
 extern "C" const std::unordered_set<std::string> &
 allowed_properties()
@@ -171,6 +293,7 @@ allowed_properties()
   static const std::unordered_set<std::string> props = [] {
     auto result = roicrop_allowed_properties();
     result.insert("format");
+    result.insert("vulkan");
     return result;
   }();
   return props;
@@ -185,6 +308,7 @@ init_and_set_static_properties_with_context(
   prop->out_format = Ax::get_property(input, "format", "roicrop_cl", prop->out_format);
   prop->roicrop
       = std::make_unique<CLRoiCrop>(static_cast<opencl_details *>(context), logger);
+  prop->roicrop->request_vulkan(Ax::get_property(input, "vulkan", "roicrop_cl", false));
   return prop;
 }
 

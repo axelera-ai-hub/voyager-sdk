@@ -36,7 +36,12 @@ import numpy as np
 
 from . import connector_impl as _conn
 from . import vision_impl as _vis
-from ...graph_descriptor import KindContract, author_graph_model
+from ...graph_descriptor import (
+    KindContract,
+    author_graph_model,
+    compile_alto_artifact,
+    kind_symbol,
+)
 from ...layout import extract_layer_buffer_spec
 from .vision_impl import _round_up
 
@@ -65,6 +70,7 @@ def build_vision_graph(
     enable_buffer_promotion: bool = True,
     cores: int = 1,
     generation: str = "OMEGA",
+    target_control_ir: bool = False,
 ):
     """Author the SigLIP vision tower as ONE device graph: patch-embed (kind
     "embed", input = host-quantized pixels) -> N fused blocks (kind "block") ->
@@ -83,7 +89,7 @@ def build_vision_graph(
     seq = int(seq_len if seq_len is not None else _round_up(vision_config.num_patches, 64))
 
     def _compile(name, make_kernel, ncores):
-        _, mj = _vis.compile_kernel(
+        mj, artifact = _vis.compile_kernel(
             vision_config,
             out_dir / f"_{name}",
             make_kernel=make_kernel,
@@ -94,11 +100,10 @@ def build_vision_graph(
             # L2 follows the connection all three kinds share, not the kernel width.
             connection_cores=cores,
             generation=generation,
+            target_control_ir=target_control_ir,
+            kernel_name=kind_symbol("encode", name),
         )
-        atex = sorted((out_dir / f"_{name}").rglob("model.atex"))
-        if not atex:
-            raise RuntimeError(f"no model.atex under {out_dir / ('_' + name)}")
-        return mj, atex[0], extract_layer_buffer_spec(mj)
+        return mj, artifact, extract_layer_buffer_spec(mj)
 
     # embed authors the same program at any core count; block and postnorm shard on it.
     embed_mj, embed_atex, embed_spec = _compile("embed", _vis.make_siglip_embed_kernel, 1)
@@ -129,6 +134,7 @@ def build_vision_graph(
         layer_buffers,
         threaded_inputs=frozenset({"hidden_states"}),
         generation=_generation_name(generation),
+        target_control_ir=target_control_ir,
     )
     return out_dir, {"embed": embed_spec, "block": block_spec, "postnorm": pn_spec}
 
@@ -142,6 +148,7 @@ def build_connector_graph(
     enable_buffer_promotion: bool = True,
     cores: int = 1,
     generation: str = "OMEGA",
+    target_control_ir: bool = False,
 ):
     """Author the pixel-shuffle connector projection as a single-dispatch device
     graph (kind "connector"): one bias-free int8 matmul from the host-shuffled
@@ -153,7 +160,6 @@ def build_connector_graph(
     many sub-devices the shared connection owns, which is what sets the L2 budget.
     """
     from axelera.compiler.alto.compiler.config import AltoConfig, HardwareGeneration, Target
-    from axelera.compiler.alto.compiler.driver import compile as alto_compile
 
     out_dir = Path(out_dir)
     kdir = out_dir / "_connector"
@@ -169,31 +175,28 @@ def build_connector_graph(
         # arena even though the kernel itself runs on one core. See
         # vision_impl._l2_resource_fraction for why the 1.0 default over-budgets.
         resources=_vis._l2_resource_fraction(cores, generation),
-        enable_tiling_injection=True,
         enable_buffer_promotion=enable_buffer_promotion,
         enable_llm_support=True,
         assign_unique_input_pools=True,
         unpack_axm_archive=True,
         clean_output_dir=True,
-        emit_atex_artifacts=True,
+        emit_atex_artifacts=not target_control_ir,
+        target_control_ir=target_control_ir,
         emit_alto_config=True,
     )
-    alto_compile(mod, alto_config)
-    mjs = sorted(kdir.rglob("model.json"))
-    atex = sorted(kdir.rglob("model.atex"))
-    if not mjs or not atex:
-        raise RuntimeError(f"no connector artifact under {kdir}")
-    spec = extract_layer_buffer_spec(mjs[0])
+    mj, artifact = compile_alto_artifact(mod, alto_config, kind_symbol("project", "connector"))
+    spec = extract_layer_buffer_spec(mj)
 
     author_graph_model(
         out_dir,
         "smolvlm2_connector",
-        {("project", "connector"): atex[0]},
+        {("project", "connector"): artifact},
         ["connector"],
         {"connector": KindContract(shared_inputs=frozenset(), state=frozenset())},
         {0: _conn.connector_buffers(connector, config, spec)},
         threaded_inputs=frozenset({"hidden_states"}),
         generation=_generation_name(generation),
+        target_control_ir=target_control_ir,
     )
     return out_dir, spec
 
@@ -223,6 +226,7 @@ class SiglipVisionDevice:
         enable_buffer_promotion: bool = True,
         generation: str = "OMEGA",
         open_device: bool = True,
+        target_control_ir: bool = False,
     ):
         self.reference_model = reference_model  # fp SmolVLM2Reference for fidelity (optional)
         self.vision_model = vision_model
@@ -249,6 +253,7 @@ class SiglipVisionDevice:
             enable_buffer_promotion=enable_buffer_promotion,
             cores=cores,
             generation=generation,
+            target_control_ir=target_control_ir,
         )
         _, cspec = build_connector_graph(
             connector,
@@ -258,6 +263,7 @@ class SiglipVisionDevice:
             enable_buffer_promotion=enable_buffer_promotion,
             cores=cores,  # sub-devices on the shared connection, not the kernel width
             generation=generation,
+            target_control_ir=target_control_ir,
         )
         self.vision_dir = vis_dir
         self.connector_dir = conn_dir
@@ -299,7 +305,7 @@ class SiglipVisionDevice:
         from ...generate import RuntimeModel
 
         # num_sub_devices is left to RuntimeModel unless the caller named one: it derives
-        # the reservation from the build's own call_graphs (`shared.runtime.required_cores`),
+        # the reservation from the build's own invocation sequences (`shared.runtime.required_cores`),
         # which is this tree's rule -- a build that needs more cores is a COMPILE-time
         # decision (shard it), never a bigger reservation.
         self.vision_rt = RuntimeModel(vis_dir / "model.json", num_sub_devices=num_sub_devices)

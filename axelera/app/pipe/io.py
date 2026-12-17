@@ -209,7 +209,7 @@ class DatasetInput(PipeInput):
 
 
 def _parse_livestream_location(location: str) -> Tuple[str, str, str]:
-    # example: location=rtsp://id:pwd@10.40.130.221/axis-media/media.amp?audio=0&videocodec=jpeg&resolution=1280x960
+    # example: location=rtsp://id:pwd@192.168.1.100/axis-media/media.amp?audio=0&videocodec=jpeg&resolution=1280x960
     res = urllib.parse.urlparse(location)
     username = urllib.parse.unquote(res.username or '')
     password = urllib.parse.unquote(res.password or '')

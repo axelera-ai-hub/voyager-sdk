@@ -44,13 +44,18 @@ Usage (from a source checkout root):
 from __future__ import annotations
 
 import argparse
+import contextlib
+import copy
 import importlib
 import json
 import logging
+import statistics
 import sys
+import time
 from datetime import date
 from pathlib import Path
 from time import perf_counter
+from typing import NamedTuple
 
 import numpy as np
 import yaml
@@ -61,17 +66,27 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from model_axscript.shared.board_power import (  # noqa: E402
+    chip_holders,
+    open_board_power,
+    phase_mean,
+)
 from model_axscript.shared.artifact_contract import (  # noqa: E402
     artifact_toolchain,
     validate_artifact,
     validate_run_size,
 )
+from model_axscript.shared import build_timing  # noqa: E402
+from model_axscript.shared.artifact_contract import (  # noqa: E402
+    artifact_build_timing,
+    record_build_timing,
+)
 from model_axscript.shared.checkpoint import hf_access  # noqa: E402
 from model_axscript.shared.quantized_model import MANIFEST  # noqa: E402
 from model_axscript.shared.runtime import (  # noqa: E402
     _NP_DTYPE,
-    _WEDGED_DEVICE_MARKERS,
     RuntimeModel,
+    classify_failure as _classify_failure,
     probe_runtime_load,
     required_sub_devices,
 )
@@ -79,9 +94,16 @@ from model_axscript.llm.generate import (  # noqa: E402
     benchmark_generation,
     device_perplexity,
     export_quantized_model,
+    run_batch_generation_token_ids,
+    time_to_first_token,
 )
-from model_axscript.llm.implementation import get_implementation  # noqa: E402
-from model_axscript.llm.shared.memory import context_memory  # noqa: E402
+from model_axscript.llm.shared.run_stats import TTFT_PROMPT_LENGTHS, prefill_tok_s  # noqa: E402
+from model_axscript.llm.implementation import (  # noqa: E402
+    batch_refusal,
+    fit_prefill_chunk,
+    get_implementation,
+)
+from model_axscript.llm.shared.memory import context_memory, kv_layer_head_dims  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +113,22 @@ _DEFAULT_CONTEXT_LENS = (128, 512, 1024, 2048)
 # split (never calibration's train split, see shared/calibration.py) keeps eval held out.
 _EVAL_TOKENS = 2048
 _MAX_NEW_TOKENS = 64  # a throughput measurement, not a full generation
+_TTFT_REPEATS = 3
+#: Seconds each board power phase lasts: the firmware averages one second at a time, and a
+#: phase needs MIN_WINDOWS whole windows inside it.
+_POWER_PHASE_S = 6.0
+_POWER_KEYS = (
+    "power_w_idle",
+    "power_w_prefill",
+    "power_w_decode",
+    "energy_mj_per_token",
+    "energy_mj_per_token_net",
+    "power_scope",
+    "power_chips",
+)
+#: Generations each copy runs before it reports ready, and timed ones after: a large model's
+#: generation takes most of a minute, and the copies run's deadline covers all of them.
+_COPIES_WARMUP, _COPIES_ITERS = 1, 2
 _DEFAULT_OUTPUT_ROOT = Path("build") / "context-sweep"
 
 
@@ -125,6 +163,9 @@ def _widen_for_sweep(config, context_len: int) -> None:
     # from `chunk_lens` at construction, and a size moved afterwards has to move it too, or the
     # sweep prefills a 128-token context with a 1024-wide graph.
     chunk_len = config.chunk_len_for(context_len)
+    # The card's ladder is stated for the size it was constructed at, and must end at
+    # context_len: moved with it, keeping the card's rungs below the swept size.
+    config.context_buckets = config.context_buckets_for(context_len)
     config.context_len = context_len
     config.chunk_len = chunk_len
     if context_len not in config.supported_context_lens:
@@ -146,27 +187,30 @@ def _widen_for_sweep(config, context_len: int) -> None:
 
 
 def _kv_cache_mib(model_config: dict, context_len: int) -> float | None:
-    """Total KV-cache DDR (MiB, all layers) at context_len; None if a dim is missing.
+    """Total KV-cache DDR (MiB, every layer that holds one) at context_len; None if a dim is
+    missing.
 
     Same extraction generate.py._log_context_memory uses, reusing the same
-    context_memory arithmetic rather than re-deriving it.
+    context_memory arithmetic and the same `kv_cache_layers` count rather than re-deriving
+    them: a hybrid decoder holds K/V in its attention layers only.
     """
     try:
-        num_layers = int(model_config["num_hidden_layers"])
-        head_dim = int(
-            model_config.get("head_dim")
-            or model_config["hidden_size"] // model_config["num_attention_heads"]
-        )
-        memory = context_memory(
-            context_len,
-            num_layers=num_layers,
-            num_kv_heads=int(model_config["num_key_value_heads"]),
-            num_q_heads=int(model_config["num_attention_heads"]),
-            head_dim=head_dim,
+        dims = kv_layer_head_dims(model_config)
+        # One estimate per distinct head width: the layers of one width share a cache size.
+        total = sum(
+            context_memory(
+                context_len,
+                num_layers=dims.count(head_dim),
+                num_kv_heads=int(model_config["num_key_value_heads"]),
+                num_q_heads=int(model_config["num_attention_heads"]),
+                head_dim=head_dim,
+            ).kv_cache_mib
+            * dims.count(head_dim)
+            for head_dim in set(dims)
         )
     except (KeyError, TypeError, ValueError, ZeroDivisionError):
         return None
-    return round(memory.kv_cache_mib * memory.num_layers, 1)
+    return round(total, 1)
 
 
 def _compiled_ddr_mib(artifact_dir: Path) -> float:
@@ -177,9 +221,14 @@ def _compiled_ddr_mib(artifact_dir: Path) -> float:
     guessing whether a term (e.g. the prefill mask, a `shared_input` bound to the same
     tensor name on every layer's KernelCall) is allocated once or once per layer, which
     `_kv_cache_mib` above cannot settle from `memory.py`'s formulas alone.
+
+    Every DDR channel counts: Metis declares one (`ddr`), and Europa also places pools on
+    two channels of its own (`ddr0`, `ddr1`).
     """
     spec = json.loads((artifact_dir / "model.json").read_text())
-    total = sum(p["size"] for p in spec["memory_pools"] if p.get("memory") == "ddr")
+    total = sum(
+        p["size"] for p in spec["memory_pools"] if str(p.get("memory", "")).startswith("ddr")
+    )
     return round(total / (1024 * 1024), 2)
 
 
@@ -217,15 +266,79 @@ def _build_one(config, bundle) -> Path:
     Quantization does not depend on context_len (only the device-kernel compile
     does), so the caller quantizes once per model and calls this once per size.
     Mirrors generate.build_artifact's body, minus the export step it reuses.
+
+    The compile time is recorded in the artifact's `metadata.json`, which the authoring step
+    has already written; `_build_from` adds the calibration the bundle cost.
     """
     validate_run_size(config.context_len, config.supported_context_lens, "context_len")
     out_dir = Path(config.artifact_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    from ..artifact_key import artifact_key, write_cache_key
+
+    key = artifact_key(config)
     bundle.save(out_dir / "quantized_model")
-    artifact_dir = get_implementation(config.implementation).compile(bundle, config)
+    write_cache_key(out_dir / "quantized_model", key["quant"])
+    with build_timing.recording() as compiled, build_timing.compiling():
+        artifact_dir = get_implementation(config.implementation).compile(bundle, config)
+    # As generate.build_artifact keys it, so a rerun's reuse check can read what was built.
+    write_cache_key(artifact_dir, key)
+    record_build_timing(artifact_dir, compiled)
     validate_artifact(artifact_dir, known_dtypes=_NP_DTYPE.keys())
     probe_runtime_load(artifact_dir)
     return artifact_dir
+
+
+#: The attribute a bundle this process calibrated carries its calibration seconds on, so every
+#: size compiled from it records the calibration it was compiled from. Not a dataclass field,
+#: so it is never saved with the bundle.
+_CALIBRATION_ATTR = "_sweep_calibration_s"
+
+
+def _calibrate(config):
+    """Quantize the model once for the sweep, timing the calibration onto the bundle it returns.
+
+    Its own step, and the caller holds the bundle before any size compiles: a compile that
+    fails at one size must not lose the calibration every later size reuses.
+    """
+    try:
+        with build_timing.recording() as timing, build_timing.calibrating():
+            bundle = export_quantized_model(config)
+    except Exception as exc:
+        raise PreparationFailure(str(exc)) from exc
+    with contextlib.suppress(AttributeError):  # a bundle that takes no new attribute
+        setattr(bundle, _CALIBRATION_ATTR, timing[build_timing.CALIBRATION_S])
+    return bundle
+
+
+def _build_from(config, bundle, *, calibrated_here: bool) -> Path:
+    """Build `config.context_len` from `bundle` and record the timing it was built with.
+
+    The size that ran the calibration records it; every later size records the same seconds
+    marked `calibration_reused`, so each artifact states what its weights cost and a reader
+    adding the rows up can tell the one calibration from its reuses.
+    """
+    timing = {} if calibrated_here else {build_timing.CALIBRATION_REUSED: True}
+    calibration_s = getattr(bundle, _CALIBRATION_ATTR, None)
+    if calibration_s is not None:
+        timing[build_timing.CALIBRATION_S] = calibration_s
+    artifact_dir = _build_one(config, bundle)
+    record_build_timing(artifact_dir, timing)
+    return artifact_dir
+
+
+def _timing_fields(artifact_dir) -> dict:
+    """The calibration and compile seconds `artifact_dir` records, as report row keys.
+
+    Read off the artifact rather than timed here, so a size `axzoo report` REUSES (built by
+    `axzoo build`, or on another machine) states its build cost as one it built does. An
+    artifact that records none states none, and the report files n/a for it.
+    """
+    timing = artifact_build_timing(artifact_dir)
+    return {
+        key: timing[key]
+        for key in (build_timing.CALIBRATION_S, build_timing.COMPILE_S)
+        if key in timing
+    }
 
 
 def _exported_config(artifact_dir: Path, bundle) -> dict:
@@ -245,21 +358,79 @@ def _exported_config(artifact_dir: Path, bundle) -> dict:
         return {}
 
 
-def _already_built(artifact_dir: Path, context_len: int) -> bool:
-    """True when artifact_dir holds a compiled artifact for THIS context_len.
+def _already_built(
+    artifact_dir: Path,
+    context_len: int,
+    chunk_len: int | None,
+    context_buckets: tuple[int, ...] | None = None,
+) -> bool:
+    """True when artifact_dir holds a compiled artifact for THIS context_len, chunk_len and
+    context bucket ladder.
 
     The artifact's own pipeline.json is what is asked, never the directory name: a
     directory says what someone meant to build there, and reusing a hit without checking
-    what it actually is would measure one size and file the numbers under another.
+    what it actually is would measure one size and file the numbers under another. The
+    directory is named by the context alone, so a chunk change lands on the same directory:
+    the row states the configured chunk, which must then be the chunk the artifact was
+    compiled with. An artifact that records no chunk is reused only where none is configured.
+    The ladder likewise (None: the single full-context bucket): an artifact from before
+    buckets records none, which is the same single bucket.
     """
     pipeline_path = Path(artifact_dir) / "pipeline.json"
     if not pipeline_path.is_file():
         return False
     try:
-        compiled = json.loads(pipeline_path.read_text()).get("context_len")
+        compiled = json.loads(pipeline_path.read_text())
     except (OSError, ValueError):
         return False
-    return compiled == context_len
+    if compiled.get("context_len") != context_len:
+        return False
+    if list(compiled.get("context_buckets") or [context_len]) != list(
+        context_buckets or (context_len,)
+    ):
+        return False
+    return compiled.get("chunk_len") == chunk_len
+
+
+def _built_with_the_quant_recipe(artifact_dir: Path, config) -> bool:
+    """Whether the artifact was built with ``config``'s quant recipe, by the one reuse rule
+    (artifact_key.reuse_refusal) over the quant key its cache_key.json records: an artifact
+    built with another recipe must not be measured as this one. A key that records no quant key
+    (null or missing) is unknown, not keyless."""
+    from ..artifact_key import quant_key, read_cache_key, reuse_refusal
+
+    if getattr(config, "implementation", None) is None:
+        return True
+    key = read_cache_key(artifact_dir)
+    recorded = None if key is None else key.get("quant") or {}
+    return reuse_refusal(recorded, quant_key(config), whole_key=True) is None
+
+
+def _built_at_batch(artifact_dir: Path, batch_size: int, *, split: bool = False) -> bool:
+    """True when artifact_dir was compiled for `batch_size` sequences per decode call: a uniform
+    build (prefill and decode both `batch_size`), or with `split` a split one (prefill 1).
+
+    Beside `_already_built` rather than inside it, which callers and their fakes call with the
+    context and the chunk alone. An artifact from before batching records no batch: batch 1. A
+    uniform and a split build of one batch are two builds, and neither stands in for the other.
+    """
+    try:
+        compiled = json.loads((Path(artifact_dir) / "pipeline.json").read_text())
+    except (OSError, ValueError):
+        return False
+    prefill = int(compiled.get("prefill_batch_size") or 1)
+    decode = int(compiled.get("decode_batch_size") or compiled.get("batch_size") or 1)
+    if split:
+        return (prefill, decode) == (1, int(batch_size))
+    return prefill == decode == int(batch_size)
+
+
+def _artifact_name(context_len: int, batch_size: int = 1, split: bool = False) -> str:
+    """`ctx<N>` for the batch-1 build every caller already knows; `ctx<N>-b<B>` for a uniform
+    batch and `ctx<N>-b<B>-split` for a split one."""
+    if batch_size == 1:
+        return f"ctx{context_len}"
+    return f"ctx{context_len}-b{batch_size}" + ("-split" if split else "")
 
 
 def _eval_ids(tokenizer, n_tokens: int) -> np.ndarray:
@@ -272,25 +443,162 @@ def _eval_ids(tokenizer, n_tokens: int) -> np.ndarray:
     return ids[:n_tokens]
 
 
-def _classify_failure(exc: Exception) -> str:
-    """DEVICE_LOST for a device-execution failure, FAILED for everything else.
+def ttft_prompt_lengths(context_len: int) -> tuple[int, ...]:
+    """The `TTFT_PROMPT_LENGTHS` that leave the context a slot for the first token."""
+    return tuple(n for n in TTFT_PROMPT_LENGTHS if n < context_len)
 
-    An `axelera.runtime.objects.ExecutionError` (a job that reached the device and did not
-    complete) is the reliable signal - its message never contains distinguishing text (see
-    runtime.py's device_job), so type is what device_job itself now matches on. The marker
-    strings remain a fallback for this harness's own cross-device-reproduction message
-    (constructed below, a plain RuntimeError that deliberately contains "DEVICE_LOST").
+
+class PromptSweep(NamedTuple):
+    """`ttft_by_prompt`'s result: the times taken, and the lengths that failed with why."""
+
+    ttft_ms: dict[int, float]
+    failed: dict[int, str]
+    #: A length failed other than by the build's refusal, so the board may be wedged.
+    device_fault: bool
+
+
+def _failure(exc: BaseException) -> str:
+    """One line for a row: the exception's type and the first line of its message."""
+    text = str(exc).strip().splitlines()
+    return f"{type(exc).__name__}: {text[0]}" if text else type(exc).__name__
+
+
+def ttft_by_prompt(runtime, tokenizer, artifact_dir, config, eval_ids) -> PromptSweep:
+    """Time to first token (ms) per prompt length, the median of three after a warm-up.
+
+    The prompt of length n is the first n ids of the eval corpus, sent as ids, so it is
+    exactly n tokens whatever the tokenizer would make of the text. A length the build refuses
+    (a ValueError before the device runs) is filed as failed and the sweep goes on. Any other
+    failure is filed and ends the sweep: the device may be wedged, and a later length or the
+    power phases on it would measure that, not the model.
     """
-    try:
-        from axelera.runtime.objects import ExecutionError
+    times, failed = {}, {}
+    for n in ttft_prompt_lengths(config.context_len):
+        if n > len(eval_ids):
+            break
+        ids = [int(token) for token in eval_ids[:n]]
+        try:
+            time_to_first_token(runtime, tokenizer, artifact_dir, ids, config)
+            runs = [
+                time_to_first_token(runtime, tokenizer, artifact_dir, ids, config)
+                for _ in range(_TTFT_REPEATS)
+            ]
+        except ValueError as exc:
+            logger.warning("[context-sweep] the build refuses a %d-token prompt: %s", n, exc)
+            failed[n] = _failure(exc)
+            continue
+        except Exception as exc:  # noqa: BLE001 - filed in the row, and the sweep stops
+            logger.warning("[context-sweep] a %d-token prompt failed; sweep stopped: %s", n, exc)
+            failed[n] = _failure(exc)
+            return PromptSweep(times, failed, True)
+        times[n] = round(statistics.median(runs) * 1000, 1)
+    return PromptSweep(times, failed, False)
 
-        if isinstance(exc, ExecutionError):
-            return "DEVICE_LOST"
-    except ImportError:
-        pass
-    if any(marker in str(exc) for marker in _WEDGED_DEVICE_MARKERS):
-        return "DEVICE_LOST"
-    return "FAILED"
+
+def _decode_for(runtime, tokenizer, artifact_dir, config, prompt_ids, seconds: float):
+    """Decode for at least `seconds` of decode steps; return (tokens, stretches).
+
+    A stretch runs from one generation's first token to its last step, so it holds decode
+    steps only, and `tokens` counts every lane's tokens after each first token. A generation
+    that ends early (end of text, or the context) is started again; its prefill falls between
+    two stretches and is in neither.
+    """
+    prompts = [[int(token) for token in prompt_ids]] * int(config.decode_batch_size)
+    unbounded = copy.copy(config)
+    unbounded.max_new_tokens = None
+    tokens, stretches = 0, []
+    while sum(end - start for start, end in stretches) < seconds:
+        start = end = None
+        gen = run_batch_generation_token_ids(runtime, tokenizer, artifact_dir, prompts, unbounded)
+        try:
+            for step in gen:
+                end = perf_counter()
+                if start is None:
+                    start = end
+                    continue
+                tokens += sum(token is not None for token in step)
+                if sum(b - a for a, b in stretches) + end - start >= seconds:
+                    break
+        finally:
+            gen.close()
+        if start is None or end <= start:
+            raise RuntimeError("a generation ended with no decode step after its first token")
+        stretches.append((start, end))
+    return tokens, stretches
+
+
+def board_power(
+    runtime, tokenizer, artifact_dir, config, eval_ids, device: str, prefill_len: int | None
+) -> dict:
+    """The card's power idle, prefilling and decoding (`_POWER_KEYS`); {} with no reader.
+
+    Its own phases after the timed run, so the timings in the row never ran beside the
+    reader. Prefill repeats the `prefill_len`-token prompt, the longest the sweep timed (no
+    prefill phase when it timed none); decode continues a short one. A phase with too few
+    whole one-second windows states nothing. Power is optional: any failure here, the
+    reader's included, is logged and leaves the row without it.
+    """
+    reader = None
+    try:
+        reader = open_board_power(device)
+        if reader is None:
+            return {}
+        idle_start = perf_counter()
+        time.sleep(_POWER_PHASE_S)
+        idle = (idle_start, perf_counter())
+        prefill = None
+        if prefill_len is not None:
+            ids = [int(token) for token in eval_ids[:prefill_len]]
+            prefill_start = perf_counter()
+            while perf_counter() - prefill_start < _POWER_PHASE_S:
+                time_to_first_token(runtime, tokenizer, artifact_dir, ids, config)
+            prefill = (prefill_start, perf_counter())
+        tokens, decode = _decode_for(
+            runtime, tokenizer, artifact_dir, config, eval_ids[:16], _POWER_PHASE_S
+        )
+        windows = reader.windows()
+        held = chip_holders(reader.card)
+    except Exception as exc:  # noqa: BLE001 - the timed row stands without its power
+        logger.warning("[context-sweep] board power not measured: %s", exc)
+        return {}
+    finally:
+        if reader is not None:
+            reader.close()
+    if held:
+        # Their work would be in the card's number, and nothing here can take it out.
+        logger.warning("[context-sweep] no board power: other processes hold %s", held)
+        return {}
+    out = {}
+    for key, spans in zip(_POWER_KEYS, ([idle], [prefill] if prefill else [], decode)):
+        watts = phase_mean(windows, *spans)
+        if watts is not None:
+            out[key] = round(watts, 2)
+    decode_s = sum(end - start for start, end in decode)
+    rate = tokens / decode_s if decode_s > 0 else 0.0
+    if "power_w_decode" in out and rate > 0:
+        out["energy_mj_per_token"] = round(out["power_w_decode"] / rate * 1000, 1)
+        if "power_w_idle" in out:
+            above_idle = out["power_w_decode"] - out["power_w_idle"]
+            out["energy_mj_per_token_net"] = round(above_idle / rate * 1000, 1)
+    if out:
+        # What the sensors cover: every chip of the card, the measured one first, with no
+        # other process of this user holding any of them before or after the phases.
+        out["power_scope"] = "card"
+        out["power_chips"] = list(reader.card)
+    return out
+
+
+def prompt_sweep_and_power(runtime, tokenizer, artifact_dir, config, eval_ids, device) -> dict:
+    """The prompt-length sweep, then the board power unless the sweep failed on the device."""
+    sweep = ttft_by_prompt(runtime, tokenizer, artifact_dir, config, eval_ids)
+    out = {"ttft_ms_by_prompt": sweep.ttft_ms}
+    if sweep.failed:
+        out["ttft_failed_by_prompt"] = sweep.failed
+    if sweep.device_fault:
+        logger.warning("[context-sweep] no board power: the prompt-length sweep failed on device")
+        return out
+    longest = max(sweep.ttft_ms, default=None)
+    return out | board_power(runtime, tokenizer, artifact_dir, config, eval_ids, device, longest)
 
 
 def _measure_on_device(runtime_device, artifact_dir, tokenizer, config, eval_ids):
@@ -318,12 +626,134 @@ def _measure_on_device(runtime_device, artifact_dir, tokenizer, config, eval_ids
         # lines away. Reading a `prompt_tokens` key off the bench dict failed every LLM perf
         # row with a KeyError, which is what that arrangement cost the first time.
         bench = benchmark_generation(runtime, tokenizer, artifact_dir, config.prompt, config)
-        ppl = device_perplexity(runtime, artifact_dir, eval_ids, config)
+        # A batched build is a perf measurement: lockstep scoring would need every window the
+        # same length, and the batch-1 row of the same size carries the model's perplexity.
+        ppl = (
+            device_perplexity(runtime, artifact_dir, eval_ids, config)
+            if config.decode_batch_size == 1
+            else None
+        )
+        bench.update(
+            prompt_sweep_and_power(runtime, tokenizer, artifact_dir, config, eval_ids, device_name)
+        )
     finally:
         runtime.instance.release()
         runtime.connection.release()
         runtime.ctx.release()
     return bench, ppl, device_name, cores
+
+
+def _chip_cores(device: str) -> int:
+    """The AI cores of the part `device` is, from the generation the runtime reports for it (the
+    report gate counts the same way), never from its name."""
+    from model_axscript.shared.hardware import CORES_PER_HARDWARE
+    from model_axscript.shared.runtime import selected_devices
+
+    return CORES_PER_HARDWARE[selected_devices([device]).hardware]
+
+
+def load_copy(stem: str, context_len: int, out_root: str, device: str, cal_device: str = ""):
+    """Load ONE copy of the artifact the sweep built at `context_len`, pinned to `device`.
+
+    The worker target of `model_axscript.shared.copies`: returns `(call, release, device)`,
+    where `call` runs one generation and returns its first-token latency, decode rate and
+    inter-token p95, the figures an LLM row states. A copy measures a build and never makes
+    one: an artifact that is not there is an error, not a compile.
+    """
+    import os
+
+    from ..generate import load_tokenizer
+
+    make_config, _ = _load_model(stem)
+    config = make_config(Path(out_root) / stem / f"ctx{context_len}", cal_device=cal_device)
+    config.max_new_tokens = _MAX_NEW_TOKENS
+    _widen_for_sweep(config, context_len)
+    artifact_dir = Path(config.artifact_dir)
+    if not _already_built(artifact_dir, context_len, config.chunk_len, config.context_buckets):
+        raise FileNotFoundError(
+            f"no artifact built at {artifact_dir} for context_len={context_len}, "
+            f"chunk_len={config.chunk_len}: a copy measures a build, it never makes one"
+        )
+    # Pinned only once there is something to load: the pin selects the default device of
+    # everything this process opens afterwards.
+    os.environ["AXELERA_METIS_DEVICE"] = device
+    with hf_access(config.repo_id):
+        tokenizer = load_tokenizer(config.repo_id)
+    runtime = RuntimeModel(artifact_dir / "model.json", device=device)
+
+    def call() -> dict:
+        bench = benchmark_generation(
+            runtime, tokenizer, artifact_dir, config.prompt, config, warmup=False
+        )
+        out = {"ttft_ms": bench["ttft_s"] * 1000, "decode_tok_s": bench["decode_tok_per_s"]}
+        if bench.get("itl_p95_ms") is not None:
+            out["itl_p95_ms"] = bench["itl_p95_ms"]
+        return out
+
+    def release() -> None:
+        runtime.instance.release()
+        runtime.connection.release()
+        runtime.ctx.release()
+
+    return call, release, runtime._device.name
+
+
+def measure_copies(
+    stem: str,
+    context_len: int,
+    cores: int,
+    device: str,
+    out_root: Path,
+    chip: int,
+    cal_device,
+    ddr_mib=None,
+) -> list[dict]:
+    """The build at `context_len` run as many times as the chip holds it, all at once.
+
+    `chip // cores` copies, each its own process on its own reservation of `cores` sub-devices
+    (`model_axscript.shared.copies`): data parallel, so a build narrower than the chip still
+    accounts for every core (`bringup.allium` WholeChipIsAccounted). The row states per-copy
+    figures under the load of every copy. Copies that do not fit (device memory, a reservation
+    refused) are a FAILED row whose note says which copy and why, and the width and the copy
+    count stay on it: that is what tells a reader the chip was tried at that count. Pinned to
+    `device`, the part the one-copy row was read back from. `ddr_mib` is the build's footprint,
+    which every copy loads, so the row states it as the one-copy row does.
+    """
+    from model_axscript.shared.copies import CopiesFailed, time_copies
+
+    copies = chip // cores
+    row: dict = {
+        "context_len": context_len,
+        "cores": cores,
+        "instances": copies,
+        "ai_cores": cores * copies,
+    }
+    if ddr_mib is not None:
+        row["ddr_mib"] = ddr_mib
+    kwargs = {
+        "stem": stem,
+        "context_len": context_len,
+        "out_root": str(Path(out_root).resolve()),  # a copy runs in the model tree
+        "device": device,
+        "cal_device": cal_device,
+    }
+    try:
+        timing = time_copies(
+            f"{__name__}:load_copy",
+            kwargs,
+            copies,
+            iters=_COPIES_ITERS,
+            warmup=_COPIES_WARMUP,
+            device=device,
+        )
+    except CopiesFailed as exc:
+        return [row | {"status": "FAILED", "note": str(exc)}]
+    metrics = timing["metrics"]
+    row["ttft_ms"] = round(metrics["ttft_ms"], 1)
+    row["decode_tok_s"] = round(metrics["decode_tok_s"], 1)
+    if "itl_p95_ms" in metrics:
+        row["itl_p95_ms"] = round(metrics["itl_p95_ms"], 2)
+    return [row]
 
 
 def sweep_one(
@@ -336,6 +766,8 @@ def sweep_one(
     on_row=lambda block: None,
     bundle=None,
     reuse_existing: bool = False,
+    batch_size: int = 1,
+    split_batch: bool = False,
 ) -> tuple[dict, object]:
     """Build + measure one model across context_lens; returns (report block, bundle).
 
@@ -363,10 +795,23 @@ def sweep_one(
     wants an artifact reused states so. A row carries `build_s` only when this call built
     it; a reused one was not timed here, and there is no honest number to put there.
 
+    At the size the model ships, a build that reserves fewer cores than its part holds is also
+    measured as `chip // cores` concurrent copies (`measure_copies`), a row of its own.
+
     A failure to prepare the model (checkpoint, tokenizer, eval corpus, quantization) raises
     `PreparationFailure` rather than being recorded once per size: none of it is
     size-dependent, so no requested size was ever attempted.
+
+    `batch_size` > 1 builds and measures the uniform batch-N artifact (every lane in lockstep)
+    in `ctx<N>-b<B>`, next to the batch-1 one. Its row states `batch_size` and the batch's
+    `aggregate_decode_tok_s`; it carries no perplexity and is not timed as copies.
+
+    `split_batch` builds it split instead (prefill 1, decode N, in `ctx<N>-b<B>-split`): each
+    row is prefilled through the batch-1 prefill graph, which is how prompts of different
+    lengths run exactly as each runs alone. Its row also states `prefill_batch_size: 1`.
     """
+    if split_batch and batch_size == 1:
+        raise ValueError("split_batch needs a batch_size above 1: a split build decodes N rows")
     # `load_tokenizer`, not `AutoTokenizer`: see the note in `entry.py`. The sweep is what
     # `axzoo report` drives, so a checkpoint with an unimportable `tokenizer_class` would
     # fail its perf rows rather than the build that produced them.
@@ -374,6 +819,15 @@ def sweep_one(
 
     make_config, model_tag = _load_model(stem)
     base_config = make_config(out_root / stem, cal_device=cal_device)
+    refusal = batch_refusal(
+        get_implementation(base_config.implementation),
+        1 if split_batch else batch_size,
+        batch_size,
+    )
+    if refusal:
+        # Before calibration: the compile would refuse every size after the model was quantized,
+        # and the report would file a failed row for each.
+        raise PreparationFailure(f"{stem}: {refusal}")
     try:
         with hf_access(base_config.repo_id):
             tokenizer = load_tokenizer(base_config.repo_id)
@@ -403,9 +857,19 @@ def sweep_one(
         "runs": runs,
     }
     for context_len in context_lens:
-        config = make_config(out_root / stem / f"ctx{context_len}", cal_device=cal_device)
+        config = make_config(
+            out_root / stem / _artifact_name(context_len, batch_size, split_batch),
+            cal_device=cal_device,
+        )
         config.max_new_tokens = _MAX_NEW_TOKENS
+        if batch_size != 1:
+            config.prefill_batch_size = 1 if split_batch else batch_size
+            config.decode_batch_size = batch_size
         row: dict = {"context_len": context_len}
+        if batch_size != 1:
+            row["batch_size"] = batch_size
+        if split_batch:
+            row["prefill_batch_size"] = 1
         build_s: int | None = None
         try:
             # INSIDE the try: widening can now refuse a size (a context under every chunk width
@@ -413,6 +877,9 @@ def sweep_one(
             # size's result, not the end of the sweep. Above the try it took the remaining
             # sizes down with it and left no row saying why.
             _widen_for_sweep(config, context_len)
+            # After the widening, which re-derives the chunk at this size: a uniform batch
+            # keeps to the prefill rows the implementation holds (before the row states it).
+            fit_prefill_chunk(config)
             # The prefill is ingested in chunk_len-token chunks, so it is a divisor of the
             # TTFT beside it: the same artifact at the same context_len reports a different
             # first-token latency at a different chunk. Stated per row rather than inferred
@@ -425,7 +892,14 @@ def sweep_one(
             # carry-forward can put back a key the sweep never wrote for the VLM family.
             if config.chunk_len is not None:
                 row["chunk_len"] = config.chunk_len
-            if reuse_existing and _already_built(config.artifact_dir, context_len):
+            if (
+                reuse_existing
+                and _already_built(
+                    config.artifact_dir, context_len, config.chunk_len, config.context_buckets
+                )
+                and _built_at_batch(config.artifact_dir, batch_size, split=split_batch)
+                and _built_with_the_quant_recipe(config.artifact_dir, config)
+            ):
                 logger.info(
                     "[context-sweep] %s context_len=%d: measuring the artifact already at %s",
                     stem,
@@ -435,12 +909,12 @@ def sweep_one(
                 artifact_dir = Path(config.artifact_dir)
             else:
                 started = perf_counter()
-                if bundle is None:  # quantize once per model, reuse across every context_len
-                    try:
-                        bundle = export_quantized_model(config)
-                    except Exception as exc:
-                        raise PreparationFailure(str(exc)) from exc
-                artifact_dir = _build_one(config, bundle)
+                # Quantize once per model, reuse across every context_len. The bundle is held
+                # BEFORE the compile can raise, so a failed size keeps it for the next.
+                calibrated_here = bundle is None
+                if calibrated_here:
+                    bundle = _calibrate(config)
+                artifact_dir = _build_from(config, bundle, calibrated_here=calibrated_here)
                 build_s = round(perf_counter() - started)
             # Off the DIRECTORY, so a size whose measurement failed still says what compiled
             # the artifact it failed on, and a reused artifact reports the shell that built
@@ -493,17 +967,44 @@ def sweep_one(
                 note = f"cores={row_cores} at this size (previously {cores})"
                 row["note"] = f"{row['note']}; {note}" if "note" in row else note
             cores = row_cores
+            # The width THIS size reserved; the block's `cores` is the last size's.
+            row["cores"] = row_cores
             kv_mib = _kv_cache_mib(_exported_config(artifact_dir, bundle), context_len)
+            if kv_mib is not None:
+                # One (heads, ctx, D) block per row: the batch's cache, not one sequence's.
+                kv_mib *= batch_size
             row["seq_len"] = prompt_tokens
-            row["perplexity"] = round(ppl, 3)
-            # Which of the two perplexities this is, said in the row. `device_perplexity`
-            # scores the sweep's own corpus and is token-denominated; the card's eval figure is
-            # lm-eval wikitext word_perplexity and is word-denominated. Nothing else in the row
-            # distinguishes them, and the gap between them reads as a regression to anyone who
-            # differences a report against a card.
-            row["perplexity_harness"] = "device-probe"
+            if ppl is not None:
+                row["perplexity"] = round(ppl, 3)
+                # Which of the two perplexities this is, said in the row. `device_perplexity`
+                # scores the sweep's own corpus and is token-denominated; the card's eval
+                # figure is lm-eval wikitext word_perplexity and is word-denominated. Nothing
+                # else in the row distinguishes them, and the gap between them reads as a
+                # regression to anyone who differences a report against a card.
+                row["perplexity_harness"] = "device-probe"
             row["ttft_ms"] = round(bench["ttft_s"] * 1000, 1)
+            # What one request waits for its prompt to be ingested. On a split batch the rows
+            # are prefilled one after another before the first tokens, so `ttft_ms` above holds
+            # every row's prefill and this one row's. Absent rather than 0 when not timed.
+            request_prefill_s = bench.get("request_prefill_s")
+            if request_prefill_s is not None and request_prefill_s > 0:
+                row["prefill_ms"] = round(request_prefill_s * 1000, 1)
+            # One sequence's rate (lane 0) at every batch: what a single request sees.
             row["decode_tok_s"] = round(bench["decode_tok_per_s"], 1)
+            if batch_size != 1:
+                # The whole batch's rate, every lane counted: what the chip emits.
+                row["aggregate_decode_tok_s"] = round(bench["aggregate_decode_tok_per_s"], 1)
+            if bench.get("itl_p95_ms") is not None:
+                row["itl_p95_ms"] = round(bench["itl_p95_ms"], 2)
+            if bench.get("ttft_ms_by_prompt"):
+                row["ttft_ms_by_prompt"] = bench["ttft_ms_by_prompt"]
+                rate = prefill_tok_s(bench["ttft_ms_by_prompt"], batch_size)
+                if rate is not None:
+                    row["prefill_tok_s"] = rate
+                    row["prefill_prompt_tokens"] = max(bench["ttft_ms_by_prompt"])
+            if bench.get("ttft_failed_by_prompt"):
+                row["ttft_failed_by_prompt"] = bench["ttft_failed_by_prompt"]
+            row |= {key: bench[key] for key in _POWER_KEYS if key in bench}
             row["ddr_mib"] = _compiled_ddr_mib(artifact_dir)
             # `_min_dram_tier_gib` is deliberately NOT written into the row. It multiplies the
             # footprint by `_DDR_HEADROOM`, a factor bisected on ONE model and labelled a
@@ -517,6 +1018,7 @@ def sweep_one(
                 row["kv_cache_mib"] = kv_mib
             if build_s is not None:
                 row["build_s"] = build_s
+            row.update(_timing_fields(artifact_dir))
             # The request and its answer, last in the row so the numbers above stay readable
             # at a glance. Written only under GREEDY decoding: at a non-zero temperature the
             # continuation is one draw, and a reviewer differencing two reports would read the
@@ -533,6 +1035,38 @@ def sweep_one(
             row["status"] = _classify_failure(exc)
             row["note"] = str(exc).splitlines()[0][:200]
         runs.append(row)
+        # The whole chip, at the size the model ships: a build reserving fewer cores than the
+        # part holds also runs as that many copies at once. One size is what the chip needs
+        # accounted for, and a copies run of a large model costs a load per copy.
+        # A batch is its own axis: copies multiply the batch-1 build across the chip.
+        if "status" not in row and context_len == base_config.context_len and batch_size == 1:
+            try:
+                chip = _chip_cores(device_name)
+            except Exception as exc:  # noqa: BLE001 - the measured row stands without copies
+                # The row above is a finished measurement; a part whose generation cannot be
+                # read must not take it, or the rest of the report, down with it. No copies
+                # row then, and the whole-chip gate names the chip as unaccounted.
+                logger.warning(
+                    "[context-sweep] %s: no copies, the core count of %s is unreadable: %s",
+                    stem,
+                    device_name,
+                    exc,
+                )
+                chip = 0
+            if chip // row["cores"] > 1:
+                copies = measure_copies(
+                    stem,
+                    context_len,
+                    row["cores"],
+                    device_name,
+                    out_root,
+                    chip,
+                    cal_device,
+                    ddr_mib=row.get("ddr_mib"),
+                )
+                # Every copy loads this one artifact, so the row states what it cost to build.
+                timing = _timing_fields(artifact_dir)
+                runs.extend(r if "status" in r else r | timing for r in copies)
         block = {
             "model_tag": model_tag,
             "device": device_name,

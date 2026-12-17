@@ -22,8 +22,9 @@ This example demonstrates how to chain multiple `AxInferenceNet` instances into 
 
 ## Building
 
+From the SDK root:
+
 ```bash
-cd $AXELERA_FRAMEWORK
 make examples
 ```
 
@@ -58,7 +59,7 @@ make examples
 #include "AxOpenCVVideoDecoder.hpp"
 
 using namespace std::string_literals;
-constexpr auto DEFAULT_LABELS = "ax_datasets/labels/coco.names";
+// DEFAULT_LABELS (ax_datasets/labels/coco.names in the SDK) is set by CMakeLists.txt
 
 namespace
 {
@@ -126,8 +127,7 @@ parse_args(int argc, char **argv)
     std::exit(1);
   }
   if (labels.empty()) {
-    const auto root = std::getenv("AXELERA_FRAMEWORK");
-    labels = read_labels(root[0] == '\0' ? DEFAULT_LABELS : root + "/"s + DEFAULT_LABELS);
+    labels = read_labels(DEFAULT_LABELS);
   }
 
   return { labels, input };

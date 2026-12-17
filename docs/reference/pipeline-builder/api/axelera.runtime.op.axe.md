@@ -19,7 +19,7 @@ Example:
         op.letterbox(640, 640),
         op.totensor(),
         op.load('model.axm'),
-        op.decode_detections(algo='yolov8', name='decode'),
+        op.decode_detections(algo='yolov8', num_classes=80, name='decode'),
         op.nms(name='nms'),
         op.to_image_space(),
         op.ax_detection(class_id_type=op.CocoClasses),
@@ -36,7 +36,7 @@ Example:
 | Name | Description |
 |------|-------------|
 | [AxeOperator](#axeoperator) | Pipeline loaded from .axe file. |
-| [IncompatibleAxeError](#incompatibleaxeerror) | Raised when .axe file has incompatible schema version. |
+| [IncompatibleAxeError](#incompatibleaxeerror) | Raised when this installation cannot load a package. |
 | [load_axe](#load_axe) | Load an .axe pipeline package. |
 
 ---
@@ -84,24 +84,30 @@ info() -> dict[str, Any]
 
 Get pipeline metadata without running inference.
 
-**Returns:** `dict[str, Any]` -- Metadata dict with name, description, input_shape, etc.
+**Returns:** `dict[str, Any]`: Metadata dict with name, description, input_shape, etc.
 
 ---
 
 ### IncompatibleAxeError
 
-Raised when .axe file has incompatible schema version.
+Raised when this installation cannot load a package.
+
+One class for every refusal a release difference may explain: the schema is
+newer than this reader understands, the pipeline names a built-in operator this
+release lacks, or the pipeline could not be rebuilt. The message names the
+release that wrote the package. Where a release difference does explain the
+failure it says what to install; a rebuild that failed for another reason is
+raised with `remedy=False`, naming both releases and no remedy.
 
 **Attributes:**
 
-- **file_version**: Version in the .axe file
-- **supported_version**: Maximum version this runtime supports
-- **message**: Human-readable error message
+- **written_by**: the axelera-rt version that wrote the package; None when the package predates the field, '' when it was written with no axelera-rt installed.
+- **installed**: the axelera-rt version running here, '' if it is not installed.
 
 **Constructor:**
 
 ```python
-__init__(file_version: str, supported_version: str)
+__init__(message: str, written_by: str | None = None, installed: str = '', *, remedy: bool = True)
 ```
 
 ---
@@ -114,14 +120,20 @@ load_axe(path: str, *, name: str = '') -> AxeOperator
 
 Load an .axe pipeline package.
 
+Logs a warning when the package records an axelera-rt release other than the
+one running here, even though it loaded.
+
 **Args:**
 
 - **path**: Path to .axe file
 - **name**: Optional name override
 
-**Returns:** `AxeOperator` -- AxeOperator instance
+**Returns:** `AxeOperator`: AxeOperator instance
 
 **Raises:**
 
 - **FileNotFoundError**: If file doesn't exist
-- **IncompatibleAxeError**: If schema version incompatible
+- **IncompatibleAxeError**: If the major schema version is newer than this runtime2 reads, or the pipeline cannot be rebuilt here. The cause is chained. Where a release difference explains it (a TypeError, ValueError, KeyError, AttributeError, ImportError or NotImplementedError, such as an operator, parameter or operator field this release does not have or read, or a value of the wrong declared type), the message names the axelera-rt release to install; for any other cause it names both releases and no remedy.
+- **(OSError, MemoryError)**: Raised as they are when the rebuild meets them, since no release changes a missing device or a full disk.
+- **ImportError**: If a step the package needs comes from a module this process has not imported.
+- **ValueError**: If the pipeline names an operator its `[requires]` list does not.

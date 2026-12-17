@@ -13,6 +13,8 @@ from .base import (
     AggregationNotRequiredForEvaluation,
     AxTaskMeta,
     MetaObject,
+    claimant,
+    claiming,
     class_as_label,
     safe_label_format,
 )
@@ -210,14 +212,15 @@ class ClassificationMeta(AxTaskMeta):
             if i < len(self._class_ids):
                 score = self._scores[i][0] if self._scores[i] else 0
                 class_id = self._class_ids[i][0] if self._class_ids[i] else 0
-                self._draw_single_box(
-                    draw,
-                    box,
-                    class_id,
-                    score,
-                    self.task_render_config.show_labels,
-                    self.task_render_config.show_annotations,
-                )
+                with claiming(draw, claimant(self, self.objects, i)):
+                    self._draw_single_box(
+                        draw,
+                        box,
+                        class_id,
+                        score,
+                        self.task_render_config.show_labels,
+                        self.task_render_config.show_annotations,
+                    )
 
     def _draw_single_box(
         self, draw, box, class_id, score, show_labels=True, show_annotations=True

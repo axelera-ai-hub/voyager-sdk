@@ -1,3 +1,5 @@
+// Copyright Axelera AI, 2024
+// Derived from lap (BSD-2-Clause, Copyright (c) 2012-2017, Tomas Kazmar), see licenses/LICENSE-lap.txt
 #include "../include/lapjv.hpp"
 
 #include <stdio.h>

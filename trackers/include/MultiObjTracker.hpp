@@ -65,6 +65,12 @@ struct TrackedObject {
   int track_id; // -1 means no assigned track id
   int latest_detection_id = -1; // -1 means no latest detection id
   TrackState state;
+  // The track's running average of its appearance embeddings, as the tracker uses it
+  // for association. Empty when the tracker has no appearance model (no re-ID).
+  std::vector<float> embedding;
+  // Track ids this track replaced in this frame's ID-recovery merge: they named
+  // the same object. Reported once. Empty for trackers without ID recovery.
+  std::vector<int> merged_from;
 
   // Sets the state of the track.
   void SetTrackState(TrackState new_state)

@@ -18,20 +18,20 @@
     #include <smmintrin.h>
 #endif
 
-#if defined(__AVX2__) || __aarch64__
+#if defined(__AVX2__) || __aarch64__ || __riscv
 #define USE_AVX2
 #define SIMDE_ENABLE_NATIVE_ALIASES
 #include <simde/x86/avx2.h>
 #endif
 
-#if defined(__SSE4_2__) || __aarch64__
+#if defined(__SSE4_2__) || __aarch64__ || __riscv
 static __m128i inline
 mm_cvtepu8_epi32(void *ptr) {
     return _mm_cvtepu8_epi32(_mm_cvtsi32_si128(*(INT32 *) ptr));
 }
 #endif
 
-#if defined(__AVX2__) || __aarch64__
+#if defined(__AVX2__) || __aarch64__ || __riscv
 static __m256i inline
 mm256_cvtepu8_epi32(void *ptr) {
     return _mm256_cvtepu8_epi32(_mm_loadl_epi64((__m128i *) ptr));

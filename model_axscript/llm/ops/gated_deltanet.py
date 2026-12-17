@@ -217,29 +217,29 @@ class GatedDeltaNet(ScriptOp):
                         dec = A.var("float18x64")
                         prod = A.var("float18x64")
 
-                        A.buffer_store(alpha, A.cast(ab_stream.pop(), "float18x64"), (0,))
-                        A.buffer_store(beta, A.cast(ab_stream.pop(), "float18x64"), (0,))
+                        A.buffer_store(alpha, A.cast(ab_stream.pop(), "float18x64"))
+                        A.buffer_store(beta, A.cast(ab_stream.pop(), "float18x64"))
                         with A.unroll(0, dv_blocks) as vb:
                             A.buffer_store(vt, A.cast(v_stream.pop(), "float18x64"), (vb,))
 
                         # Peel kk == 0 to seed the accumulator.
-                        A.buffer_store(kc, A.cast(k_stream.pop(), "float18x64"), (0,))
+                        A.buffer_store(kc, A.cast(k_stream.pop(), "float18x64"))
                         with A.unroll(0, dv_blocks) as vb:
-                            A.buffer_store(sval, A.cast(s_stream.pop(), "float18x64"), (0,))
-                            A.buffer_store(dec, sval[0] * alpha[0], (0,))
-                            A.buffer_store(v_old, kc[0] * dec[0], (vb,))
+                            A.buffer_store(sval, A.cast(s_stream.pop(), "float18x64"))
+                            A.buffer_store(dec, sval * alpha)
+                            A.buffer_store(v_old, kc * dec, (vb,))
                         with A.serial(1, dk) as kk:
-                            A.buffer_store(kc, A.cast(k_stream.pop(), "float18x64"), (0,))
+                            A.buffer_store(kc, A.cast(k_stream.pop(), "float18x64"))
                             with A.unroll(0, dv_blocks) as vb:
-                                A.buffer_store(sval, A.cast(s_stream.pop(), "float18x64"), (0,))
-                                A.buffer_store(dec, sval[0] * alpha[0], (0,))
-                                A.buffer_store(prod, kc[0] * dec[0], (0,))
-                                A.buffer_store(v_old, v_old[vb] + prod[0], (vb,))
+                                A.buffer_store(sval, A.cast(s_stream.pop(), "float18x64"))
+                                A.buffer_store(dec, sval * alpha)
+                                A.buffer_store(prod, kc * dec)
+                                A.buffer_store(v_old, v_old[vb] + prod, (vb,))
 
                         # v_new = beta * (v_t - v_old)
                         with A.unroll(0, dv_blocks) as vb:
-                            A.buffer_store(prod, vt[vb] - v_old[vb], (0,))
-                            A.stream_push(vnew_stream, A.cast(beta[0] * prod[0], f32))
+                            A.buffer_store(prod, vt[vb] - v_old[vb])
+                            A.stream_push(vnew_stream, A.cast(beta * prod, f32))
 
                     with A.grid(dv_blocks) as vb:
                         with A.ODR():
@@ -278,18 +278,18 @@ class GatedDeltaNet(ScriptOp):
                         prod = A.var("float18x64")
                         row = A.var("float18x64")
 
-                        A.buffer_store(alpha, A.cast(a_stream.pop(), "float18x64"), (0,))
+                        A.buffer_store(alpha, A.cast(a_stream.pop(), "float18x64"))
                         with A.unroll(0, dv_blocks) as vb:
                             A.buffer_store(v_new, A.cast(vnew_stream.pop(), "float18x64"), (vb,))
 
                         with A.serial(0, dk) as kk:
-                            A.buffer_store(kc, A.cast(k_stream.pop(), "float18x64"), (0,))
+                            A.buffer_store(kc, A.cast(k_stream.pop(), "float18x64"))
                             with A.unroll(0, dv_blocks) as vb:
-                                A.buffer_store(sval, A.cast(s_stream.pop(), "float18x64"), (0,))
-                                A.buffer_store(dec, sval[0] * alpha[0], (0,))
-                                A.buffer_store(prod, kc[0] * v_new[vb], (0,))
-                                A.buffer_store(row, dec[0] + prod[0], (0,))
-                                A.stream_push(snew_stream, A.cast(row[0], f32))
+                                A.buffer_store(sval, A.cast(s_stream.pop(), "float18x64"))
+                                A.buffer_store(dec, sval * alpha)
+                                A.buffer_store(prod, kc * v_new[vb])
+                                A.buffer_store(row, dec + prod)
+                                A.stream_push(snew_stream, A.cast(row, f32))
 
                     with A.grid(dk, dv_blocks) as idx:
                         kk, vb = to_tuple(idx)
@@ -317,16 +317,16 @@ class GatedDeltaNet(ScriptOp):
                         sval = A.var("float18x64")
                         prod = A.var("float18x64")
                         # o = sum_k q_t[k] * S[k]   (peel kk == 0 to seed o)
-                        A.buffer_store(qc, A.cast(q_stream.pop(), "float18x64"), (0,))
+                        A.buffer_store(qc, A.cast(q_stream.pop(), "float18x64"))
                         with A.unroll(0, dv_blocks) as vb:
-                            A.buffer_store(sval, A.cast(s_stream.pop(), "float18x64"), (0,))
-                            A.buffer_store(o, qc[0] * sval[0], (vb,))
+                            A.buffer_store(sval, A.cast(s_stream.pop(), "float18x64"))
+                            A.buffer_store(o, qc * sval, (vb,))
                         with A.serial(1, dk) as kk:
-                            A.buffer_store(qc, A.cast(q_stream.pop(), "float18x64"), (0,))
+                            A.buffer_store(qc, A.cast(q_stream.pop(), "float18x64"))
                             with A.unroll(0, dv_blocks) as vb:
-                                A.buffer_store(sval, A.cast(s_stream.pop(), "float18x64"), (0,))
-                                A.buffer_store(prod, qc[0] * sval[0], (0,))
-                                A.buffer_store(o, o[vb] + prod[0], (vb,))
+                                A.buffer_store(sval, A.cast(s_stream.pop(), "float18x64"))
+                                A.buffer_store(prod, qc * sval)
+                                A.buffer_store(o, o[vb] + prod, (vb,))
                         with A.unroll(0, dv_blocks) as vb:
                             A.stream_push(o_stream, A.cast(o[vb], f32))
 

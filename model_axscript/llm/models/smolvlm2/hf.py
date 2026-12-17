@@ -115,16 +115,21 @@ def load_block_weights(block: SiglipBlock, hf_layer: torch.nn.Module) -> None:
 def full_tile_position_ids(num_patches_per_side: int) -> torch.Tensor:
     """HF SmolVLM position ids for a FULL (all-patches-valid) square tile.
 
-    Replicates ``SmolVLMVisionEmbeddings.forward``'s bucketization EXACTLY: the
-    fractional coords are scaled by ``(1 - 1e-6)`` and bucketized with
-    ``right=True`` against ``arange(1/nps, 1, 1/nps)``, which for a full tile gives
-    per-axis buckets ``[0, 0, 1, 2, ..., nps-2]`` (NOT a plain arange -- the 1e-6
-    nudge pushes each coord just below the next boundary). The processor produces
-    only full 512x512 tiles, so one baked pos table serves every tile.
+    Replicates ``SmolVLMVisionEmbeddings.forward``'s bucketization as of the pinned
+    transformers 5.7: the fractional coords are CLAMPED to ``1 - 1e-6`` and bucketized
+    with ``right=True`` against ``arange(1/nps, 1, 1/nps)``, which for a full tile gives
+    per-axis buckets ``[0, 1, ..., nps-1]``. transformers 4.57 SCALED the coords by
+    ``(1 - 1e-6)`` instead, which pushed each one just below its boundary and gave
+    ``[0, 0, 1, ..., nps-2]``; a tower baked with those ids scores DocVQA well below its
+    5.x fp32 reference. The processor produces only full tiles, so one baked pos table
+    serves every tile. Pinned against HF's own forward in
+    tests/axscript/llm/test_smolvlm2_position_ids.py.
     """
     nps = num_patches_per_side
     boundaries = torch.arange(1 / nps, 1.0, 1 / nps)
-    frac = torch.arange(nps, dtype=torch.float32) / nps * (1 - 1e-6)
+    # i * (1/nps), not i / nps: the two round differently in float32, and at nps=27
+    # (SmolVLM2-2.2B) the division lands some coords on the wrong side of a boundary.
+    frac = torch.clamp(torch.arange(nps, dtype=torch.float32) * (1.0 / nps), max=1.0 - 1e-6)
     bucket = torch.bucketize(frac, boundaries, right=True)  # (nps,)
     return (bucket[:, None] * nps + bucket[None, :]).flatten()  # (nps*nps,)
 
@@ -144,7 +149,7 @@ def load_full_vision_weights(model, hf_vision) -> None:
     model.patch_embed.bias.copy_(conv.bias)
     # Learned absolute position embedding, baked for a full tile: gather the
     # nn.Embedding rows with HF's bucketized full-tile position ids (see
-    # full_tile_position_ids -- the ids are NOT arange).
+    # full_tile_position_ids).
     pos = hf_vision.embeddings.position_embedding.weight  # (num_positions, hidden)
     pos_ids = full_tile_position_ids(model.config.num_patches_per_side)
     model.pos_embed.copy_(pos[pos_ids].unsqueeze(0))

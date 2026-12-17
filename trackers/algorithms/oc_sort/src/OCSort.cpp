@@ -32,7 +32,10 @@ OCSort::OCSort(float det_thresh_, int max_age_, int min_hits_,
     bool cmc_off_, bool enable_id_recovery_, int img_width_, int img_height_,
     int rec_image_rect_margin_, int rec_track_min_time_since_update_at_boundary_,
     int rec_track_min_time_since_update_inside_, int rec_track_min_age_,
-    float rec_track_merge_lap_thresh_, int rec_track_memory_capacity_, int rec_track_memory_max_age_)
+    float rec_track_merge_lap_thresh_, int rec_track_memory_capacity_,
+    int rec_track_memory_max_age_, int rec_track_min_hits_,
+    bool rec_merge_keep_most_hits_id_, bool class_aware_,
+    const std::string &class_groups_, float alpha_young_emb_, int emb_maturity_hits_)
     : det_thresh(det_thresh_),
       max_age(max_age_),
       min_hits(min_hits_),
@@ -52,6 +55,11 @@ OCSort::OCSort(float det_thresh_, int max_age_, int min_hits_,
       rec_track_merge_lap_thresh(rec_track_merge_lap_thresh_),
       rec_track_memory_capacity(rec_track_memory_capacity_),
       rec_track_memory_max_age(rec_track_memory_max_age_),
+      rec_track_min_hits(rec_track_min_hits_),
+      rec_merge_keep_most_hits_id(rec_merge_keep_most_hits_id_),
+      class_aware(class_aware_),
+      alpha_young_emb(alpha_young_emb_),
+      emb_maturity_hits(emb_maturity_hits_),
       frame_count(0)
 {
   const auto make_error = [](const char *param, const std::string &detail) {
@@ -91,6 +99,11 @@ OCSort::OCSort(float det_thresh_, int max_age_, int min_hits_,
   require(alpha_fixed_emb >= 0.0f && alpha_fixed_emb <= 1.0f, "alpha_fixed_emb",
       "must be in the range [0, 1].");
 
+  require_finite(alpha_young_emb, "alpha_young_emb");
+  require(alpha_young_emb >= 0.0f && alpha_young_emb <= 1.0f, "alpha_young_emb",
+      "must be in the range [0, 1].");
+  require(emb_maturity_hits >= 0, "emb_maturity_hits", "must be non-negative.");
+
   require(max_id_ >= 0, "max_id", "must be non-negative.");
 
   require_finite(aw_param, "aw_param");
@@ -114,6 +127,8 @@ OCSort::OCSort(float det_thresh_, int max_age_, int min_hits_,
 
   require(rec_track_memory_max_age >= 0, "rec_track_memory_max_age", "must be non-negative.");
 
+  require(rec_track_min_hits >= 0, "rec_track_min_hits", "must be non-negative.");
+
   if (enable_id_recovery) {
     require(img_width_ > 0, "img_width", "must be positive when enable_id_recovery is true.");
     require(img_height_ > 0, "img_height", "must be positive when enable_id_recovery is true.");
@@ -128,6 +143,40 @@ OCSort::OCSort(float det_thresh_, int max_age_, int min_hits_,
         "inside reappearing trackers may never be added when max_age is smaller.");
   }
 
+  require(class_aware || class_groups_.empty(), "class_groups",
+      "needs class_aware; without it every class links to every other.");
+  // "2,3,5,7|0": groups separated by '|', class ids within a group by ','.
+  const auto split = [](const std::string &text, char sep) {
+    std::vector<std::string> parts(1);
+    for (char c : text) {
+      if (c == sep)
+        parts.emplace_back();
+      else
+        parts.back() += c;
+    }
+    return parts;
+  };
+  if (!class_groups_.empty()) {
+    const auto groups = split(class_groups_, '|');
+    for (std::size_t g = 0; g < groups.size(); ++g) {
+      for (auto id : split(groups[g], ',')) {
+        id.erase(0, id.find_first_not_of(' '));
+        id.erase(id.find_last_not_of(' ') + 1);
+        std::size_t parsed = 0;
+        int cls = 0;
+        try {
+          cls = std::stoi(id, &parsed);
+        } catch (const std::exception &) {
+        }
+        require(!id.empty() && parsed == id.size(), "class_groups",
+            "must be class ids separated by ',' in groups separated by '|', got '"
+                + class_groups_ + "'.");
+        require(class_group.emplace(cls, static_cast<int>(g)).second, "class_groups",
+            "lists class " + std::to_string(cls) + " in more than one place.");
+      }
+    }
+  }
+
   KalmanBoxTracker::max_id = max_id_;
   img_rect = Rect(0.0f, 0.0f, static_cast<float>(img_width_), static_cast<float>(img_height_));
 }
@@ -136,6 +185,16 @@ precision(std::ostream &os)
 {
   os << std::fixed << std::setprecision(2);
   return os;
+}
+
+bool
+OCSort::canLink(int cls_a, int cls_b) const
+{
+  if (!class_aware || cls_a == cls_b)
+    return true;
+  const auto a = class_group.find(cls_a);
+  const auto b = class_group.find(cls_b);
+  return a != class_group.end() && b != class_group.end() && a->second == b->second;
 }
 
 bool
@@ -153,7 +212,8 @@ isOutOfImageRect(Rect image_rect, Rect obj_rect, int dist_thresh)
 
 void
 mergeTracksIfTheSame(std::vector<KalmanBoxTracker> &active_tracks,
-    std::vector<KalmanBoxTracker> &reappearing_tracks, float merge_thresh = 0.09f)
+    std::vector<KalmanBoxTracker> &reappearing_tracks, float merge_thresh,
+    bool keep_most_hits_id, const std::function<bool(int, int)> &can_link)
 {
   if (active_tracks.empty() || reappearing_tracks.empty())
     return;
@@ -178,6 +238,10 @@ mergeTracksIfTheSame(std::vector<KalmanBoxTracker> &active_tracks,
       n_active, std::vector<float>(n_reappear, 1.0f));
   for (int i = 0; i < n_active; ++i) {
     for (int j = 0; j < n_reappear; ++j) {
+      if (!can_link(active_tracks[i].cls, reappearing_tracks[j].cls)) {
+        cost_matrix[i][j] = kForbiddenPairCost;
+        continue;
+      }
       float dot = active_embs.row(i).dot(reappear_embs.row(j));
       float norm1 = active_embs.row(i).norm();
       float norm2 = reappear_embs.row(j).norm();
@@ -197,14 +261,38 @@ mergeTracksIfTheSame(std::vector<KalmanBoxTracker> &active_tracks,
   for (int i = 0; i < n_active; ++i) {
     int j = rowsol[i];
     if (j >= 0 && j < n_reappear && cost_matrix[i][j] < merge_thresh) {
-      // Merge reappearing_tracks[j] into active_tracks[i]
-      // You can choose to keep the one with longer history, or just remove the
-      // duplicate Here, we remove the reappearing tracker
+      // Merge reappearing_tracks[j] into active_tracks[i]. By default the banked
+      // id is recovered. With keep_most_hits_id the side seen in more frames
+      // keeps its id (the banked one on a tie): the bank can hold tracks seen
+      // only briefly, and adopting their id would rename an established track.
       merged_reappear[j] = true;
-      active_tracks[i].id = reappearing_tracks[j].id; // Update ID if needed
+      const int active_hits = active_tracks[i].hits;
+      const int banked_hits = reappearing_tracks[j].hits;
+      // The dropped id is reported with the surviving track's row, which
+      // update() builds after the merge, so it can be freed now. A track
+      // renamed in the frame it is first reported drops an id no row has shown.
+      if (!keep_most_hits_id || banked_hits >= active_hits) {
+        active_tracks[i].merged_from.push_back(active_tracks[i].id);
+        active_tracks[i].release_id(); // its own id is replaced by the banked one
+        active_tracks[i].id = reappearing_tracks[j].id;
+      } else {
+        active_tracks[i].merged_from.push_back(reappearing_tracks[j].id);
+        reappearing_tracks[j].release_id();
+      }
 
-      // Average embeddings
-      active_tracks[i].update_emb(reappearing_tracks[j].get_emb(), 0.5);
+      // Weight the embeddings by how many frames each side was seen in, so a
+      // few-frame fragment does not dilute a long history.
+      const int total_hits = active_hits + banked_hits;
+      const float alpha
+          = total_hits > 0 ? static_cast<float>(active_hits) / total_hits : 0.5f;
+      active_tracks[i].update_emb(reappearing_tracks[j].get_emb(), alpha);
+
+      // Keep the identity's maturity: a short fragment's own age would fail the
+      // rec_track_min_age gate when it is lost again, and the identity would be gone.
+      // Its hits are both sides' frames, so the next merge weighs the whole history.
+      active_tracks[i].age
+          = std::max(active_tracks[i].age, reappearing_tracks[j].age);
+      active_tracks[i].hits = total_hits;
     }
   }
 
@@ -285,10 +373,22 @@ OCSort::update(Eigen::MatrixXf dets, Eigen::MatrixXf embs, Eigen::Matrix<float, 
     }
   }
 
-  // Dynamic Appearance, 3.3 from https://arxiv.org/pdf/2302.11813
+  // Dynamic Appearance, 3.3 from https://arxiv.org/pdf/2302.11813: the less a detection is
+  // trusted, the less it moves the track's embedding. With emb_maturity_hits, the base
+  // alpha ramps from alpha_young_emb to alpha_fixed_emb over a track's first hits, so a
+  // young track sheds the poor views it is usually born on.
   Eigen::VectorXf trust = (dets_first.col(4).array() - det_thresh) / (1 - det_thresh);
-  float af = alpha_fixed_emb;
-  Eigen::VectorXf dets_alpha = af + (1 - af) * (1 - trust.array());
+  const auto emb_alpha = [&](int det, const KalmanBoxTracker &track) {
+    float af = alpha_fixed_emb;
+    // update() has already counted this detection, so its first match sees hits == 1.
+    const int earlier_hits = track.hits - 1;
+    if (earlier_hits < emb_maturity_hits) {
+      af = alpha_young_emb
+           + (alpha_fixed_emb - alpha_young_emb) * earlier_hits
+                 / static_cast<float>(emb_maturity_hits);
+    }
+    return af + (1 - af) * (1 - trust(det));
+  };
 
   Eigen::MatrixXf trks = Eigen::MatrixXf::Zero(trackers.size(), 5);
   std::vector<int> to_del;
@@ -321,8 +421,18 @@ OCSort::update(Eigen::MatrixXf dets, Eigen::MatrixXf embs, Eigen::Matrix<float, 
   std::vector<Eigen::Matrix<int, 1, 2>> matched;
   std::vector<int> unmatched_dets;
   std::vector<int> unmatched_trks;
+  // With class_aware, the detection-track pairs whose classes may link; no other is matched.
+  Eigen::MatrixXf allowed;
+  if (class_aware) {
+    allowed.resize(dets_first.rows(), trackers.size());
+    for (int i = 0; i < allowed.rows(); i++) {
+      for (int j = 0; j < allowed.cols(); j++) {
+        allowed(i, j) = canLink(int(dets_first(i, 5)), trackers[j].cls) ? 1.0f : 0.0f;
+      }
+    }
+  }
   auto result = associate(dets_first, trks, dets_embs, trk_embs, iou_threshold,
-      velocities, k_observations, inertia, w_assoc_emb, aw_off, aw_param);
+      velocities, k_observations, inertia, w_assoc_emb, aw_off, aw_param, allowed);
   matched = std::get<0>(result);
   unmatched_dets = std::get<1>(result);
   unmatched_trks = std::get<2>(result);
@@ -333,7 +443,7 @@ OCSort::update(Eigen::MatrixXf dets, Eigen::MatrixXf embs, Eigen::Matrix<float, 
     trackers[m(1)].update(&(tmp_bbox), dets_first(m(0), 5),
         map_dets_first_to_dets[m(0)], frame_count);
     if (use_reid)
-      trackers[m(1)].update_emb(dets_embs.row(m(0)), dets_alpha(m(0)));
+      trackers[m(1)].update_emb(dets_embs.row(m(0)), emb_alpha(m(0), trackers[m(1)]));
   }
 
   ///////////////////////
@@ -356,7 +466,9 @@ OCSort::update(Eigen::MatrixXf dets, Eigen::MatrixXf embs, Eigen::Matrix<float, 
           iou_left.rows(), std::vector<float>(iou_left.cols()));
       for (int i = 0; i < iou_left.rows(); i++) {
         for (int j = 0; j < iou_left.cols(); j++) {
-          iou_matrix[i][j] = -iou_left(i, j);
+          const bool may_match = allowed.size() == 0
+                                 || allowed(unmatched_dets[i], unmatched_trks[j]) > 0;
+          iou_matrix[i][j] = may_match ? -iou_left(i, j) : kForbiddenPairCost;
         }
       }
       std::vector<int> rowsol, colsol;
@@ -384,7 +496,8 @@ OCSort::update(Eigen::MatrixXf dets, Eigen::MatrixXf embs, Eigen::Matrix<float, 
         trackers.at(trk_ind).update(&tmp_bbox, dets_first(det_ind, 5),
             map_dets_first_to_dets[det_ind], frame_count);
         if (use_reid)
-          trackers.at(trk_ind).update_emb(dets_embs.row(det_ind), dets_alpha(det_ind));
+          trackers.at(trk_ind).update_emb(
+              dets_embs.row(det_ind), emb_alpha(det_ind, trackers.at(trk_ind)));
         to_remove_det_indices.push_back(det_ind);
         to_remove_trk_indices.push_back(trk_ind);
       }
@@ -424,7 +537,8 @@ OCSort::update(Eigen::MatrixXf dets, Eigen::MatrixXf embs, Eigen::Matrix<float, 
     // Append newly created tracker to the end of trackers
     trackers.push_back(trk);
   }
-  std::vector<Eigen::RowVectorXf> ret;
+  last_embs.clear();
+  last_merged_from.clear();
   active_trackers.clear();
   lost_trackers.clear();
   not_active_trackers.clear();
@@ -434,21 +548,11 @@ OCSort::update(Eigen::MatrixXf dets, Eigen::MatrixXf embs, Eigen::Matrix<float, 
       continue; // Skip this tracker - don't add to any list
     }
 
-    Eigen::Matrix<float, 1, 4> d;
-    int last_observation_sum = trackers.at(i).last_observation.sum();
-    if (last_observation_sum < 0) {
-      d = trackers.at(i).get_state();
-    } else {
-      d = trackers.at(i).last_observation.block(0, 0, 1, 4);
-    }
     const int age_thresh = 1;
+    trackers.at(i).merged_from.clear(); // reported with the previous update()'s rows
     if (trackers.at(i).time_since_update < age_thresh
         && ((trackers.at(i).hit_streak >= min_hits) || (frame_count <= min_hits))) {
-      Eigen::RowVectorXf tracking_res(8);
-      tracking_res << d(0), d(1), d(2), d(3), trackers.at(i).id + 1,
-          trackers.at(i).cls, trackers.at(i).conf, trackers.at(i).latest_detection_id;
-      ret.push_back(tracking_res);
-
+      trackers.at(i).confirmed = true;
       active_trackers.push_back(trackers.at(i));
     } else if (trackers.at(i).time_since_update >= age_thresh) {
       lost_trackers.push_back(trackers.at(i));
@@ -458,6 +562,12 @@ OCSort::update(Eigen::MatrixXf dets, Eigen::MatrixXf embs, Eigen::Matrix<float, 
   }
 
   if (enable_id_recovery) {
+    // A track never reported has no id to recover, and age counts the frames it
+    // coasted while lost, so the hits gate is what asks for frames actually seen.
+    const auto bankable = [&](const KalmanBoxTracker &tracker) {
+      return tracker.confirmed && tracker.age > rec_track_min_age
+             && tracker.hits >= rec_track_min_hits;
+    };
     std::vector<KalmanBoxTracker> lost_trackers_temp;
     lost_trackers_temp.reserve(lost_trackers.size());
     for (auto it = lost_trackers.begin(); it != lost_trackers.end(); ++it) {
@@ -467,12 +577,16 @@ OCSort::update(Eigen::MatrixXf dets, Eigen::MatrixXf embs, Eigen::Matrix<float, 
 
       if (it->time_since_update >= rec_track_min_time_since_update_at_boundary) {
         if (isOutOfImageRect(img_rect, obj_rect, rec_image_rect_margin)) {
-          if (it->age > rec_track_min_age) {
+          if (bankable(*it)) {
             reappearing_trackers.push_back(*it);
+          } else {
+            it->release_id(); // not for the memory bank: the track ends here
           }
         } else if (it->time_since_update >= rec_track_min_time_since_update_inside) {
-          if (it->age > rec_track_min_age) {
+          if (bankable(*it)) {
             reappearing_trackers.push_back(*it);
+          } else {
+            it->release_id();
           }
         } else {
           lost_trackers_temp.push_back(*it);
@@ -484,7 +598,9 @@ OCSort::update(Eigen::MatrixXf dets, Eigen::MatrixXf embs, Eigen::Matrix<float, 
 
     lost_trackers = std::move(lost_trackers_temp);
 
-    mergeTracksIfTheSame(active_trackers, reappearing_trackers, rec_track_merge_lap_thresh);
+    mergeTracksIfTheSame(active_trackers, reappearing_trackers,
+        rec_track_merge_lap_thresh, rec_merge_keep_most_hits_id,
+        [this](int cls_a, int cls_b) { return canLink(cls_a, cls_b); });
 
     const auto frames_since_update = [&](const KalmanBoxTracker &tracker) -> int {
       return std::max(0, frame_count - tracker.frame_of_last_update);
@@ -516,6 +632,24 @@ OCSort::update(Eigen::MatrixXf dets, Eigen::MatrixXf embs, Eigen::Matrix<float, 
     }
   }
 
+  // A row for each active track, built after the merge so that a merge is
+  // reported in the frame it happens, with the surviving id.
+  std::vector<Eigen::RowVectorXf> ret;
+  for (auto &trk : active_trackers) {
+    Eigen::Matrix<float, 1, 4> d;
+    int last_observation_sum = trk.last_observation.sum();
+    if (last_observation_sum < 0) {
+      d = trk.get_state();
+    } else {
+      d = trk.last_observation.block(0, 0, 1, 4);
+    }
+    Eigen::RowVectorXf tracking_res(8);
+    tracking_res << d(0), d(1), d(2), d(3), trk.id + 1, trk.cls, trk.conf,
+        trk.latest_detection_id;
+    ret.push_back(tracking_res);
+    last_embs.push_back(trk.get_emb());
+    last_merged_from.push_back(trk.merged_from);
+  }
   return ret;
 }
 } // namespace ocsort

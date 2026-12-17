@@ -197,19 +197,56 @@ Each level of nesting multiplies the number of second-stage calls, so trim with
 
 Runnable: `examples/pipeline_builder/fruit_demo.py`.
 
+For a first stage over a large frame, put an `op.tiled` block before `for_each`;
+[Tiling Large Frames](tiling.md) shows the cascade.
+
 ## Drawing the results on the original frame
 
-A crop's coordinates are relative to the crop, not to the frame it came from.
-The pipeline composes them back for you, and the accessor to use is
-`frame_pixels()` rather than `to_pixels()`:
+The model inside `for_each` sees only the crop, but the pipeline composes each
+result back into the frame as it builds it. A child's box is frame-relative at
+every depth, so you draw it with the same call as a top-level box:
 
 ```python
-x0, y0, x1, y1 = child.bbox.frame_pixels(width, height)
+x0, y0, x1, y1 = child.bbox.to_pixels(width, height)
 ```
+
+A size or position predicate after the cascade, such as `filter(min_width=...)`
+or `sort_by(by='area')`, measures against the frame for the same reason.
 
 The [Coordinate System Tutorial](coordinate-system-tutorial.md) is the full
 account: what each accessor returns, how composition works at three levels or
 more, and how to compose coordinates by hand if you are not using `op.seq`.
+
+## Classifying a frame's detections in one batch
+
+`for_each` runs the second stage on one detection after another. To run them
+side by side, write an operator that calls `.batch()` on the second stage. This
+works inside `stream()` and inside an outer `batch()`: the worker that runs the
+frame also runs crops, and idle workers join in.
+
+```python
+classify_crop = op.seq(
+    op.crop_roi(property='bbox'),
+    op.resize(size=256, half_pixel_centers=True),
+    op.center_crop((224, 224)),
+    op.to_tensor(),
+    op.normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+    op.load(f'{MODEL_DIR}/squeezenet1.0-imagenet.axm'),
+    op.softmax(),
+    op.ax_classification(class_id_type=op.ImagenetClasses),
+    op.top_k(k=1),
+)
+
+class ClassifyDetections(op.Operator):
+    """Classify every detection of a frame in one batch."""
+
+    def __call__(self, detections):
+        return detections, (classify_crop.batch(detections) if detections else [])
+```
+
+Put `ClassifyDetections()` where `for_each` was. `crop_roi` still cuts from the
+frame the outer pipeline is working on, and the classifications come back in
+detection order, as a plain tuple rather than one with named fields.
 
 ## What a cascade costs
 
@@ -225,7 +262,7 @@ detail.
 
 | Demo | Cascade shape |
 |---|---|
-| `bottle_demo.py` | detect, track, select the ten closest to centre, classify each |
+| `bottle_demo.py` | detect, track, select the ten closest to center, classify each |
 | `tracking_with_classification.py` | detect, filter to vehicles, track, classify each track |
 | `fruit_demo.py` | two parallel branches, one of them a pose stage with segmentation nested inside it |
 

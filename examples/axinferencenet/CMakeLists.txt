@@ -11,6 +11,10 @@ pkg_check_modules(axruntime REQUIRED axruntime)
 pkg_check_modules(opencv4 REQUIRED opencv4)
 pkg_check_modules(axstreamer REQUIRED axstreamer)
 
+# The default labels file, wherever the binaries are run from
+get_filename_component(FRAMEWORK_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+set(DEFAULT_LABELS "${FRAMEWORK_ROOT}/ax_datasets/labels/coco.names")
+
 # Main example
 add_executable(axinferencenet_example axinferencenet_example.cpp)
 
@@ -34,15 +38,17 @@ foreach(target axinferencenet_example
     target_compile_options(${target} PRIVATE
         -Wall
         -Werror
-        -Wno-sign-compare
-        -Wno-unused-variable
-        $<$<COMPILE_LANGUAGE:CXX>:-Wno-deprecated-enum-enum-conversion>
-        $<$<COMPILE_LANGUAGE:CXX>:-Wno-deprecated-declarations>
+    )
+    target_compile_definitions(${target} PRIVATE
+        DEFAULT_LABELS="${DEFAULT_LABELS}"
     )
     target_include_directories(${target} PRIVATE
         ${axruntime_INCLUDE_DIRS}
-        ${opencv4_INCLUDE_DIRS}
         ${axstreamer_INCLUDE_DIRS}
+    )
+    target_include_directories(${target}
+        SYSTEM PRIVATE
+        ${opencv4_INCLUDE_DIRS}
     )
     target_link_libraries(${target} PUBLIC
         ${axruntime_LIBRARIES}

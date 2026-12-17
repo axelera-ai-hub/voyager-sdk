@@ -512,15 +512,11 @@ def _textsize(text, name, pts):
 
 
 def _determine_font_params(font: display.Font()) -> Tuple[str, float]:
-    '''Convert font.name/size (in pixels high) to font_name/font_size (in points)'''
+    '''Convert font.name/size (the em in pixels) to font_name/font_size (in points)'''
     _load_fonts()
-    name = "Barlow Regular" if font.family == display.FontFamily.sans_serif else "Times"
-    pts = font.size * 96 / 72
-    _, height = _textsize('Iy', name, pts)
-    while abs(font.size - height) > 0.5:
-        pts += (font.size - height) / 4
-        _, height = _textsize('Iy', name, pts)
-    return (name, pts)
+    name = "Barlow" if font.family == display.FontFamily.sans_serif else "Times"
+    # pyglet lays fonts out at 96 dpi, so a point is 96 / 72 of a pixel.
+    return (name, font.size * 72 / 96)
 
 
 def _add_alpha(c):
@@ -652,7 +648,7 @@ class MasterDraw:
         self._meta_cache = display.MetaCache()
         self._speedometer_smoothing = display.SpeedometerSmoothing()
         self._options: dict[int, GLOptions] = collections.defaultdict(GLOptions)
-        self._layers: dict[uuid.UUID, display._Layer] = collections.defaultdict()
+        self._layers: dict[uuid.UUID, display.Layer] = collections.defaultdict()
         self._render_state: dict[int, dict[Any, Any]] = collections.defaultdict(dict)
         self._highlight_display_id: Optional[int] = None
         self._primary_sources: list[int] = list(range(_HIGH_RES_STREAM_COUNT))
@@ -1614,7 +1610,7 @@ class GLDraw(display.Draw):
         render_state: dict[Any, Any],
         options: GLOptions,
         window_options: GLOptions,
-        layers: list[display._Layer],
+        layers: list[display.Layer],
         speedometer_smoothing: display.SpeedometerSmoothing = None,
         multi_res_layout: bool = False,
         highlighted: bool = False,
@@ -1703,13 +1699,15 @@ class GLDraw(display.Draw):
                 canvas_size = layer_canvas.logical_size
             opacity = int(255 * x.visibility)  # TODO: 255 should be x.opacity once added
             if isinstance(x, display._Text):
+                #  A percentage is of the window's height, or of the stream's as drawn.
+                height = window_size[1] if x.stream_id == -1 else layer_canvas.height
                 self._text(
                     pt_transform(x.position.as_px(canvas_size)),
                     x.text,
                     self._layer_gr,
                     x.color,
                     x.bgcolor,
-                    display.Font(size=x.font_size),
+                    display.Font(size=display._font_px(x.font_size, height)),
                     x.anchor_x,
                     x.anchor_y,
                     opacity,
@@ -1813,6 +1811,8 @@ class GLDraw(display.Draw):
         closed: bool = False,
         color: display.Color = (255, 255, 255, 255),
         width: int = 0,
+        *,
+        band: int = display.Band.OVERLAY,  # noqa: ARG002 - this renderer orders by its own groups
     ) -> None:
         # though width is given here, it is ignored because glLineWidth is not portable, and
         # since the lines are drawn with Screen width of 1 this is usually sufficient.
@@ -1839,9 +1839,20 @@ class GLDraw(display.Draw):
         elif outline:
             kwargs = dict(color=outline)
             cls = Box
+        else:
+            return
         self._shapes.append(cls(x0, y0, w, h, **kwargs, batch=self._batch, group=group))
 
-    def rectangle(self, p1, p2, fill=None, outline=None, width=1):
+    def rectangle(
+        self,
+        p1,
+        p2,
+        fill=None,
+        outline=None,
+        width=1,
+        *,
+        band: int = display.Band.OVERLAY,  # noqa: ARG002 - this renderer orders by its own groups
+    ):
         self._rectangle(
             self._canvas.glp(p1),
             self._canvas.glp(p2),
@@ -1852,7 +1863,12 @@ class GLDraw(display.Draw):
         )
 
     def keypoint(
-        self, p: display.Point, color: display.Color = (255, 255, 255, 255), size=0.003
+        self,
+        p: display.Point,
+        color: display.Color = (255, 255, 255, 255),
+        size=0.003,
+        *,
+        band: int = display.Band.OVERLAY,  # noqa: ARG002 - this renderer orders by its own groups
     ) -> None:
         size = round(max(self.canvas_size) / 2 * size)
         x, y = self._canvas.glp(p)
@@ -1883,6 +1899,8 @@ class GLDraw(display.Draw):
         txt_color,
         back_color: display.OptionalColor = None,
         font=display.Font(),
+        *,
+        band: int = display.Band.OVERLAY,  # noqa: ARG002 - this renderer orders by its own groups
     ):
         if not self._show_labels:
             return
@@ -1981,7 +1999,13 @@ class GLDraw(display.Draw):
     def draw(self):
         pass  # Drawing is handled by the batch
 
-    def heatmap(self, data: np.ndarray, color_map: np.ndarray) -> None:
+    def heatmap(
+        self,
+        data: np.ndarray,
+        color_map: np.ndarray,
+        *,
+        band: int = display.Band.OVERLAY,  # noqa: ARG002 - this renderer orders by its own groups
+    ) -> None:
         indices = np.clip((data * len(color_map) - 1).astype(int), 0, len(color_map) - 1)
         rgba_mask = color_map[indices]
         image = pyglet.image.ImageData(data.shape[1], data.shape[0], 'RGBA', rgba_mask.tobytes())
@@ -1993,7 +2017,13 @@ class GLDraw(display.Draw):
         sprite.scale_y = -self._canvas.scale
         self._shapes.append(sprite)
 
-    def segmentation_mask(self, mask_data, color: Tuple[int]) -> None:
+    def segmentation_mask(
+        self,
+        mask_data,
+        color: Tuple[int],
+        *,
+        band: int = display.Band.OVERLAY,  # noqa: ARG002 - this renderer orders by its own groups
+    ) -> None:
         mask, mbox = mask_data[-1], mask_data[4:8]
         mid_point = np.iinfo(np.uint8).max // 2
         bool_array = mask > mid_point
@@ -2015,7 +2045,13 @@ class GLDraw(display.Draw):
         sprite.scale_y = -scale_y
         self._shapes.append(sprite)
 
-    def class_map_mask(self, class_map: np.ndarray, color_map: np.ndarray) -> None:
+    def class_map_mask(
+        self,
+        class_map: np.ndarray,
+        color_map: np.ndarray,
+        *,
+        band: int = display.Band.OVERLAY,  # noqa: ARG002 - this renderer orders by its own groups
+    ) -> None:
         colored_mask = color_map[class_map]
         image = pyglet.image.ImageData(
             class_map.shape[1], class_map.shape[0], 'RGBA', colored_mask.tobytes()
@@ -2028,7 +2064,12 @@ class GLDraw(display.Draw):
         sprite.scale_y = -(self._canvas.height / image.height)
         self._shapes.append(sprite)
 
-    def draw_image(self, image: np.ndarray) -> None:
+    def draw_image(
+        self,
+        image: np.ndarray,
+        *,
+        band: int = display.Band.OVERLAY,  # noqa: ARG002 - this renderer orders by its own groups
+    ) -> None:
         if image.dtype not in [np.uint8, np.float32, np.float64]:
             raise ValueError("draw_image: image dtype must be np.uint8, np.float32, or np.float64")
 
@@ -2128,6 +2169,12 @@ def noexcept(f):
     return wrapper
 
 
+def _refuse_render_reads(reads: list[display.FrameRead], error: Exception) -> None:
+    """Refuse the reads of frames render() draws, whose frame raised ``error``."""
+    for read in reads:
+        read._refuse(f'the frame raised before it was drawn: {error!r}')
+
+
 @dataclass
 class GLOptions(display.Options):
     multi_res_layout: bool = False
@@ -2204,7 +2251,8 @@ class GLWindow(pyglet.window.Window):
         self._fps_counter = pyglet.window.FPSDisplay(self)
         self.buffering = buffering
         self._closed_sources = set()
-        self._pending_blocking_capture = False
+        #  The reads of the frames render() draws, answered with the next frame captured.
+        self._render_reads: list[display.FrameRead] = []
         self._primary_sources: list[int] = list(range(_HIGH_RES_STREAM_COUNT))
         self._selected_primary: Optional[int] = None
 
@@ -2262,7 +2310,14 @@ class GLWindow(pyglet.window.Window):
     @noexcept
     def on_update(self, dt):
         del dt
+        try:
+            self._update()
+        except Exception as e:
+            reads, self._render_reads = self._render_reads, []
+            _refuse_render_reads(reads, e)
+            raise
 
+    def _update(self):
         with catchtime('update', LOG.trace):
             try:
                 while True:
@@ -2280,15 +2335,13 @@ class GLWindow(pyglet.window.Window):
                     if isinstance(msg, display._OpenSource):
                         self._closed_sources.discard(msg.stream_id)
                         continue
-                    blocking = isinstance(msg, display._BlockingFrame)
+                    read = msg.read if isinstance(msg, display._RenderFrame) else None
                     if (
                         isinstance(msg, display._StreamMessage)
                         and msg.stream_id in self._closed_sources
                     ):
-                        if blocking:
-                            LOG.error(
-                                f"Received blocking frame from closed source {msg.stream_id}"
-                            )
+                        if read is not None:
+                            read._refuse(display._closed_source(msg.stream_id))
                         continue  # ignore messages from closed sources
                     if isinstance(msg, display._CloseSource):
                         if not msg.reopen:
@@ -2298,7 +2351,7 @@ class GLWindow(pyglet.window.Window):
                         self._master.clear_state(msg.stream_id)
                     elif isinstance(msg, display._SetOptions):
                         self._master.options(msg.stream_id, msg.options)
-                    elif isinstance(msg, display._Layer):
+                    elif isinstance(msg, display.Layer):
                         self._master.layer(msg)
                     elif isinstance(msg, display._ClearState):
                         self._master.clear_state(msg.stream_id)
@@ -2313,7 +2366,15 @@ class GLWindow(pyglet.window.Window):
                                 else _STREAM_QUEUE_SIZE
                             )
                             q = self._stream_queues[msg.stream_id] = HighLowQueue(maxlen=maxlen)
-                        q.append((msg.image, msg.objects, blocking))
+                        if read is not None:
+                            # render() waits on this frame: drawn in this update, unbuffered,
+                            # with no frame of its source before or after it
+                            q.clear()
+                            q.low_water_reached = True
+                            self._render_reads.append(read)
+                            self._master.new_frame(msg.stream_id, msg.image, msg.objects, 0.0)
+                            break
+                        q.append((msg.image, msg.objects))
                     else:
                         LOG.debug(f"Unexpected render message {msg}")
             except queue.Empty:
@@ -2326,15 +2387,9 @@ class GLWindow(pyglet.window.Window):
                     q.low_water_reached = True
                     if len(q) > q.high:
                         # we're falling behind, drop an extra frame
-                        image, axmeta, blocking_flag = q.popleft()
-                        if blocking_flag:
-                            # never drop a blocking frame
-                            self._pending_blocking_capture = True
-                            self._master.new_frame(source_id, image, axmeta, len(q) / q.maxlen)
+                        q.popleft()
                     if len(q):
-                        image, axmeta, blocking_flag = q.popleft()
-                        if blocking_flag:
-                            self._pending_blocking_capture = True
+                        image, axmeta = q.popleft()
                         self._master.new_frame(source_id, image, axmeta, len(q) / q.maxlen)
                 else:
                     # still buffering, don't pop anything but do redraw progress
@@ -2362,6 +2417,14 @@ class GLWindow(pyglet.window.Window):
 
     @noexcept
     def on_draw(self):
+        reads, self._render_reads = self._render_reads, []
+        try:
+            self._draw(reads)
+        except Exception as e:
+            _refuse_render_reads(reads, e)
+            raise
+
+    def _draw(self, reads: list[display.FrameRead]) -> None:
         self.clear()
         if _RENDER_LINE_WIDTH > 1 and not self._gles:
             pyglet.gl.glLineWidth(_RENDER_LINE_WIDTH)
@@ -2375,7 +2438,7 @@ class GLWindow(pyglet.window.Window):
             self._show_logo()
         if _SHOW_RENDER_FPS:
             self._fps_counter.draw()
-        if self._frame_sink:
+        if self._frame_sink or reads:
             color_buf = pyglet.image.get_buffer_manager().get_color_buffer()
             img_data = color_buf.get_image_data()
             row_stride = self.width * 4
@@ -2383,14 +2446,10 @@ class GLWindow(pyglet.window.Window):
             arr = np.frombuffer(raw, dtype=np.uint8).reshape(self.height, self.width, 4)
             arr = np.flipud(arr)
             rgb = arr[:, :, :3]
-            try:
-                self._frame_sink.push(
-                    types.Image.fromarray(rgb), block=self._pending_blocking_capture
-                )
-            except RuntimeError as e:
-                LOG.error(f"Blocking frame sink not updated: {e}")
-            finally:
-                self._pending_blocking_capture = False
+            if self._frame_sink:
+                self._frame_sink.push(types.Image.fromarray(rgb))
+            for read in reads:
+                read._answer(types.Image.fromarray(rgb.copy()))
 
     def _show_logo(self):
         # silly bit of code to make the logo pulsate during startup whilst we warm up pipelines
@@ -2412,6 +2471,12 @@ class GLWindow(pyglet.window.Window):
 class GLApp(display.App):
     SupportedOptions = GLOptions
 
+    @classmethod
+    def capabilities(cls) -> display.Capabilities:
+        return display.Capabilities(
+            renderer='opengl', can_present=True, headless=False, features=frozenset()
+        )
+
     def __init__(self, *args, **kwargs):
         self.buffering = kwargs.pop('buffering', True)
         super().__init__(*args, **kwargs)
@@ -2422,12 +2487,13 @@ class GLApp(display.App):
         if self.has_thread_completed:
             pyglet.app.exit()
 
-    def _create_new_window(self, q, frame_sink, title, size):
-        return GLWindow(q, title, size, self.buffering, frame_sink)
+    def _create_new_window(self, q, spec):
+        #  Extensions and layouts are refused by App before reaching here.
+        return GLWindow(q, spec.title, spec.size, self.buffering, spec.frame_sink)
 
     def _run_background(self, interval=1 / 30):
         del interval
-        if self._running_in_main:
+        if self._waits_for_run():
             return
         raise RuntimeError(
             "Implicit OpenGL rendering in the background is not supported. Either: "

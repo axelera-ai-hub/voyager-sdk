@@ -2,6 +2,7 @@
 #pragma once
 
 #ifdef __cplusplus
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <numeric>

@@ -3,6 +3,12 @@ title: "Extended Application with Metrics and Render Control"
 ---
 # Extended Application with Metrics and Render Control
 
+> [!WARNING]
+> **Deprecated:** the YAML pipeline flow (`deploy.py`, `inference.py`, YAML network files and
+> `InferenceStream`). Build new applications with the
+> [Pipeline Builder](../../reference/pipeline-builder/README.md), starting from a Model Zoo recipe.
+> [Moving from YAML pipelines](../../reference/pipeline-builder/README.md#moving-from-yaml-pipelines) gives the replacement for each step.
+
 This example builds on the basic application pattern to demonstrate advanced SDK features: hardware capability detection, performance tracers (core temperature, FPS, CPU usage), dynamic render configuration, and programmatic access to detection metadata such as class filtering and on-screen text overlays.
 
 Use this when you need runtime telemetry, hardware-accelerated decoding, or dynamic control over what annotations are displayed.
@@ -42,8 +48,8 @@ tracers = inf_tracers.create_tracers('core_temp', 'end_to_end_fps', 'cpu_usage',
 stream = create_inference_stream(
     network="yolov5m-v7-coco-tracker",
     sources=[
-        str(framework / "media/traffic1_1080p.mp4"),
-        str(framework / "media/traffic2_1080p.mp4"),
+        str(framework / "media/h265/traffic1_1080p.mp4"),
+        str(framework / "media/h265/traffic2_1080p.mp4"),
     ],
     pipe_type='gst',
     log_level=logging_utils.INFO,  # INFO, DEBUG, TRACE
@@ -140,7 +146,7 @@ stream.stop()
 
 **Performance tracers** are created with `inf_tracers.create_tracers()` and passed to the stream. Once running, `stream.get_all_metrics()` returns a dictionary of live measurements. This example tracks core temperature, end-to-end FPS, and CPU usage, printing a summary to the terminal every second.
 
-**Hardware capability detection** is configured through `config.HardwareCaps`. Setting each capability to `HardwareEnable.detect` lets the SDK probe the system and use hardware acceleration (VA-API for video decode, OpenCL/OpenGL for rendering) when available. The `allow_hardware_codec=False` flag forces software decoding, which is useful for debugging or environments where hardware codecs are unreliable.
+**Hardware capability detection** is configured through `config.HardwareCaps`. Setting each capability to `HardwareEnable.detect` lets the SDK probe the system and use hardware acceleration (VA-API for video decode, OpenCL for preprocessing, OpenGL for rendering) when available. The `allow_hardware_codec=False` flag forces software decoding, which is useful for debugging or environments where hardware codecs are unreliable.
 
 **Dynamic render control** is demonstrated by the `toggle_task_render_config` function, which periodically shows and hides detection labels via `stream.manager.detections.set_render()`. This pattern is useful for dashboards that need to reduce visual clutter or cycle between different annotation views.
 

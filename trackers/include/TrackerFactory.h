@@ -1,7 +1,11 @@
 // Copyright Axelera AI, 2024
 #pragma once
 
+#include <stdexcept>
+#include <string>
+#include <type_traits>
 #include <unordered_set>
+#include <vector>
 #include "../axtracker/include/trackers.hpp"
 #include "MultiObjTracker.hpp"
 
@@ -23,6 +27,8 @@
 //   SORT
 //   bytetrack
 //   OC_SORT (OC-SORT)
+//   TrackTrack
+// AvailableTrackerTypes() returns the names this build accepts.
 //
 // Usage example:
 //   TrackerParams params = { {"det_thresh", 0}, {"maxAge", 30}, {"minHits", 3},
@@ -41,6 +47,8 @@ CreateTrackerParams(
 }
 std::unique_ptr<ax::MultiObjTracker> CreateMultiObjTracker(
     const std::string &tracker_type_str, const TrackerParams &params);
+// The names CreateMultiObjTracker accepts in this build (lowercase, sorted).
+std::vector<std::string> AvailableTrackerTypes();
 
 
 //************** Adapters of each Multiple Object Tracker ***********
@@ -126,4 +134,32 @@ GetParamOrDefault(const TrackerParams &params, const std::string &key, T default
     return std::get<T>(it->second);
   }
   return defaultValue;
+}
+
+// Like GetParamOrDefault, but a value of the wrong type throws instead of
+// silently becoming the default (a YAML `1` is an int, not a bool). An int is
+// accepted where a float is expected.
+template <typename T>
+T
+GetCheckedParamOrDefault(const TrackerParams &params, const std::string &key, T defaultValue)
+{
+  auto it = params.find(key);
+  if (it == params.end()) {
+    return defaultValue;
+  }
+  if (std::holds_alternative<T>(it->second)) {
+    return std::get<T>(it->second);
+  }
+  if constexpr (std::is_same_v<T, float>) {
+    if (std::holds_alternative<int>(it->second)) {
+      return static_cast<float>(std::get<int>(it->second));
+    }
+  }
+  const auto type_name = [](std::size_t index) {
+    static constexpr const char *names[] = { "a bool", "an int", "a float", "a string" };
+    return std::string(names[index]);
+  };
+  throw std::invalid_argument("tracker parameter '" + key + "' must be "
+                              + type_name(TrackerParams::mapped_type(T{}).index())
+                              + ", got " + type_name(it->second.index()) + ".");
 }

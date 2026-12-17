@@ -505,7 +505,9 @@ bool
 is_dmabuf(GstBuffer *buffer)
 {
   auto *mem = gst_buffer_peek_memory(buffer, 0);
-  return gst_is_dmabuf_memory(mem);
+  //  The pool this element offers upstream allocates GstFdMemory of its own
+  //  type, which gst_is_dmabuf_memory does not recognise.
+  return gst_is_dmabuf_memory(mem) || gst_is_tensor_dmabuf_memory(mem);
 }
 
 bool
@@ -558,6 +560,11 @@ has_width_and_height(const AxDataInterface &interface)
 static GstFlowReturn
 gst_axtransform_sink_chain(GstPad *pad, GstObject *parent, GstBuffer *buffer)
 {
+  // [tracy] The element's whole per-frame cost on the STANDALONE path. The
+  // sub-plugin zone nested inside covers only the operator itself, so the
+  // difference between the two is the element plumbing (caps negotiation, buffer
+  // pool, map/unmap), which has no equivalent of the fused path's "[gst] execute".
+  AX_ZONE(PIPELINE, "[gst] axtransform chain");
   GstAxtransform *axtransform = GST_AXTRANSFORM(parent);
   auto *self = axtransform->data;
   GST_DEBUG_OBJECT(axtransform, "sink_chain");

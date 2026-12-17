@@ -210,7 +210,7 @@ plane_height(AxVideoFormat format, int plane, int height)
   switch (format) {
     case AxVideoFormat::NV12:
     case AxVideoFormat::I420:
-      return plane == 0 ? height : height / 2;
+      return plane == 0 ? height : (height + 1) / 2;
     case AxVideoFormat::NV16:
     case AxVideoFormat::Y42B:
     case AxVideoFormat::Y444:
@@ -228,6 +228,13 @@ size_from_interface(const AxDataInterface &interface)
     const auto &info = video.info;
     if (video.strides.size() <= 1) {
       return info.stride * info.height;
+    }
+    //  The last plane ends the frame: GStreamer gives an odd-height 4:2:0 luma
+    //  plane an even number of rows, so the planes' own sizes fall short.
+    if (video.offsets.size() == video.strides.size()) {
+      const int last = static_cast<int>(video.strides.size()) - 1;
+      return video.offsets[last]
+             + video.strides[last] * plane_height(info.format, last, info.height);
     }
     size_t total = 0;
     for (int i = 0; i < (int) video.strides.size(); ++i) {

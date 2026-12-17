@@ -901,7 +901,7 @@ class Market1501DataAdapter(types.DataAdapter):
             dataset_name='Market1501ReIdDataset',
             data_root_dir=root,
             split='val',
-            is_private=False,
+            is_private=True,
         )
 
         return torch.utils.data.DataLoader(
@@ -918,7 +918,7 @@ class Market1501DataAdapter(types.DataAdapter):
             dataset_name='Market1501ReIdDataset',
             data_root_dir=root,
             split='val',
-            is_private=False,
+            is_private=True,
         )
 
         return torch.utils.data.DataLoader(

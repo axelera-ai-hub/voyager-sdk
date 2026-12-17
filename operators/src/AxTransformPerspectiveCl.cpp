@@ -1,14 +1,21 @@
 // Copyright Axelera AI, 2024
 #include <array>
+#include <filesystem>
+#include <fstream>
+#include <set>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include "AxClKernels.hpp"
 #include "AxDataInterface.h"
 #include "AxLog.hpp"
 #include "AxMeta.hpp"
 #include "AxOpUtils.hpp"
 #include "AxOpenCl.hpp"
+
+#include <optional>
 #include "AxUtils.hpp"
+#include "AxVulkanFrame.hpp"
 
 /**
  * This file implements perspective transformation using OpenCL.
@@ -37,33 +44,34 @@ struct perspective_properties {
   std::unique_ptr<CLPerspective> perspective;
 };
 
-const char *perspective_kernel = R"##(
-float2
-perspective_transform(int2 coord, float16 perspective_matrix)
+//  The same kernel in GLSL, for the Vulkan compute path. Perspective samples
+//  bilinear through a projective transform, so unlike the other operators it
+//  keeps the perspective divide: its third matrix row is a real plane equation
+//  rather than the constant {0,0,1} that resize and colour convert can assume.
+std::string
+build_glsl_kernel_source(AxVideoFormat in_format, AxVideoFormat out_format,
+    int num_planes, bool has_fp16)
 {
-  const float4 coord_f = (float4)(coord.x + 0.5F, coord.y + 0.5F, 1.0F, 0.0F);
-  const float4 x_row = perspective_matrix.s0123;
-  const float4 y_row = perspective_matrix.s4567;
-  const float4 z_row = perspective_matrix.s89ab;
-  const float w = 1.0F / dot(coord_f, z_row);
-  const float new_x = dot(coord_f, x_row) * w;
-  const float new_y = dot(coord_f, y_row) * w;
-  return (float2) (new_x, new_y);
+  const auto input = ax_utils::get_glsl_input_details(
+      in_format, ax_utils::Interpolation::bilinear, num_planes);
+  const auto output = ax_utils::get_glsl_output_details(in_format, out_format,
+      /*normalized=*/false);
+
+  std::string src = ax_utils::get_glsl_kernel_utils(has_fp16);
+  src += ax_utils::get_glsl_buffer_declarations(in_format, num_planes);
+  src += ax_utils::get_glsl_params_block(
+      in_format, num_planes, ax_cl_kernels::perspective_glsl_params);
+  //  The OpenCL leaves the image description's crop at zero and passes fill 0.
+  src += ax_utils::get_glsl_image_description({ "p.image_dims.x", "p.image_dims.y" });
+  src += ax_utils::get_glsl_common_utils();
+  src += input.input_params;
+  src += output.input_params;
+  src += ax_cl_kernels::perspective_glsl;
+  src += input.sampler;
+  src += output.sampler;
+  src += "}\n";
+  return src;
 }
-
-__kernel void perspective(%s__global uchar *out, int4 image_dims,
-                        int4 strides, int4 offsets, float16 perspective_matrix, float16 color_matrix) {
-
-    const int col = get_global_id(0);
-    const int row = get_global_id(1);
-    if (row >= image_dims.w || col >= image_dims.z) {
-      return;
-    }
-    float2 corrected = perspective_transform((int2)(col, row), perspective_matrix);
-    image_description img = { .image_dims = image_dims, .strides = strides, .offsets = offsets };
-    uchar fill = 0;
-
-)##";
 
 using ax_utils::buffer_details;
 using ax_utils::CLProgram;
@@ -75,15 +83,15 @@ class CLPerspective
 
   public:
   CLPerspective(opencl_details *ocl, Ax::Logger &logger)
-      : program("", ocl, logger)
+      : cl_context(ocl ? std::optional<ax_utils::opencl_details>(*ocl) : std::nullopt),
+        cl_logger(logger),
+        vk_frames(logger, "perspective_cl")
   {
   }
 
   ax_utils::CLProgram::ax_kernel build_kernel(ax_utils::CLProgram &program,
       AxVideoFormat in_format, AxVideoFormat out_format, int flip_type, int num_planes)
   {
-    std::string kernel_code = perspective_kernel;
-
     auto input_details = ax_utils::get_input_details(
         in_format, ax_utils::Interpolation::bilinear, num_planes);
     auto output_details = ax_utils::get_output_details(in_format, out_format);
@@ -91,18 +99,18 @@ class CLPerspective
     const auto &output_code = output_details.sampler;
     const auto &sampler_code = input_details.sampler;
 
-    auto n = snprintf(
-        nullptr, 0, kernel_code.c_str(), input_details.input_params.c_str());
+    auto n = snprintf(nullptr, 0, ax_cl_kernels::perspective,
+        input_details.input_params.c_str(), output_details.out_type.c_str());
     std::vector<char> buffer(n + 1);
-    snprintf(buffer.data(), buffer.size(), kernel_code.c_str(),
-        input_details.input_params.c_str());
+    snprintf(buffer.data(), buffer.size(), ax_cl_kernels::perspective,
+        input_details.input_params.c_str(), output_details.out_type.c_str());
     auto final_kernel = std::string(buffer.data());
 
     final_kernel += sampler_code;
     final_kernel += output_code;
     final_kernel = ax_utils::get_kernel_utils(flip_type, program.has_fp16()) + final_kernel;
 
-    return program.build_kernel_from_source(final_kernel, "perspective");
+    return program.build_kernel_from_source(final_kernel, ax_cl_kernels::perspective_name);
   }
 
   cl_kernel get_converter(ax_utils::CLProgram &program, AxVideoFormat in_format,
@@ -117,22 +125,72 @@ class CLPerspective
       const perspective_properties &prop)
   {
     auto num_planes = ax_utils::get_num_planes(in);
-    auto converter = get_converter(program, in.format, out.format, num_planes);
     bool start_flush = !prop.downstream_supports_opencl;
-    auto outbuf = program.create_buffer(out, CL_MEM_WRITE_ONLY | CL_MEM_USE_HOST_PTR);
     cl_int4 image_dims = { in.width, in.height, out.width, out.height };
-    auto ri = ax_utils::prepare_run_inputs(program, in, out, num_planes);
-    program.set_kernel_args(converter, 0, ri.in_bufs, *outbuf, image_dims,
+
+    if (auto frame = vk_frames.frame(in, out)) {
+      auto &vk_kernel = frame->program->build_kernel_from_source(
+          build_glsl_kernel_source(
+              in.format, out.format, num_planes, frame->program->has_fp16()),
+          "main");
+      const auto color_matrix
+          = ax_utils::get_color_conversion_matrix(in.format, out.format);
+      frame->program->set_kernel_args(vk_kernel, 0, frame->in, frame->out, image_dims,
+          ax_utils::build_strides(in, out), ax_utils::build_offsets(in, out, num_planes),
+          ax_utils::VkProgram::Mat34Rows{ prop.matrix_4x4.data() },
+          ax_utils::VkProgram::Mat34Rows{ color_matrix.s });
+      ax_utils::dispatch_vulkan(*frame->program, vk_kernel, out.width, out.height, in, out);
+      return 0;
+    }
+
+    //  Everything below this point builds or touches OpenCL, so it all sits
+    //  after the Vulkan decision: on a machine with no OpenCL device, asking
+    //  for one is fatal rather than merely wasteful.
+    auto converter = get_converter(cl(), in.format, out.format, num_planes);
+    auto outbuf = cl().create_buffer(out, CL_MEM_WRITE_ONLY | CL_MEM_USE_HOST_PTR);
+    auto ri = ax_utils::prepare_run_inputs(cl(), in, out, num_planes);
+    cl().set_kernel_args(converter, 0, ri.in_bufs, *outbuf, image_dims,
         ri.strides, ri.offsets, prop.matrix_4x4, ri.color_matrix);
-    return run_kernel(program, converter, in, out, ri.in_bufs[0], outbuf, start_flush);
+    return run_kernel(cl(), converter, in, out, ri.in_bufs[0], outbuf, start_flush);
+  }
+
+  //  The `vulkan` property: how a pipeline asks this operator to run its
+  //  kernel on Vulkan rather than OpenCL.
+  void request_vulkan(bool requested)
+  {
+    vk_frames.request(requested);
+  }
+
+  bool can_use_dmabuf() const
+  {
+    //  Asked during caps negotiation, before any frame. With Vulkan requested
+    //  it must not build an OpenCL device to answer; the Vulkan device does.
+    return vk_frames.requested() ? ax_utils::vulkan_compute_can_import_dmabuf() :
+                                   cl().can_use_dmabuf();
+  }
+
+  //  Built on first OpenCL use, never at construction: a run whose every frame
+  //  goes to Vulkan must work on a box that has no OpenCL device at all, and
+  //  CLProgram's constructor needs one.
+  ax_utils::CLProgram &cl() const
+  {
+    if (!cl_program) {
+      cl_program.emplace("", cl_context ? &*cl_context : nullptr, cl_logger);
+    }
+    return *cl_program;
   }
 
   private:
-  CLProgram program;
+  //  A copy, not the caller's pointer: the handle behind it is destroyed when
+  //  initialisation returns, while the device may not be built until the
+  //  first frame that needs one.
+  mutable std::optional<ax_utils::opencl_details> cl_context;
+  Ax::Logger &cl_logger;
+  mutable std::optional<ax_utils::CLProgram> cl_program;
+  ax_utils::VulkanFrames vk_frames;
   int error{};
   ax_utils::KernelCache kernel_cache;
 };
-
 
 extern "C" const std::unordered_set<std::string> &
 allowed_properties()
@@ -141,6 +199,7 @@ allowed_properties()
     "matrix",
     "out_format",
     "format",
+    "vulkan",
   };
   return allowed_properties;
 }
@@ -200,6 +259,8 @@ init_and_set_static_properties_with_context(
 
   prop->perspective = std::make_unique<CLPerspective>(
       static_cast<opencl_details *>(context), logger);
+  prop->perspective->request_vulkan(
+      Ax::get_property(input, "vulkan", "perspective_static_properties", false));
   return prop;
 }
 
@@ -263,6 +324,9 @@ query_supports(Ax::PluginFeature feature, const perspective_properties *prop, Ax
 {
   if (feature == Ax::PluginFeature::opencl_buffers) {
     return true;
+  }
+  if (feature == Ax::PluginFeature::dmabuf_buffers) {
+    return prop->perspective->can_use_dmabuf();
   }
   return Ax::PluginFeatureDefaults(feature);
 }

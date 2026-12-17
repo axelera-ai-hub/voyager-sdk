@@ -45,7 +45,7 @@ Two consequences, and only the first matters for a fidelity number:
 python -m model_axscript.vision build depth_anything_v2_small
 python -m model_axscript.vision run depth_anything_v2_small image.jpg
 python -m model_axscript.vision benchmark depth_anything_v2_small image.jpg
-python -m model_axscript.vision run depth_anything_v2_small image.jpg --device metis-0:2d:0
+python -m model_axscript.vision run depth_anything_v2_small image.jpg --device metis-0-2d-0
 ```
 
 `run` prints, per image, the range the device predicted and how far it is from the fp

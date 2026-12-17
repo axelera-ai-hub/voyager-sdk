@@ -488,7 +488,9 @@ def get_agg_pads(pipeline: Gst.Pipeline) -> dict[int, str]:
 
 def build_pipeline(yaml_elements: list[dict], loop=False):
     if not Gst.is_initialized():
-        Gst.init(None)
+        # `[]`, not `None`: with the pinned PyGObject 3.50 the GStreamer 1.28 bindings
+        # (Ubuntu 26.04) reject None for the argv argument.
+        Gst.init([])
 
     gst_pipeline = Gst.Pipeline()
     _add_elements_to_pipeline(yaml_elements, gst_pipeline)

@@ -83,7 +83,7 @@ class HardwareEnable(enum.Enum):
 env = environ.env
 '''Access environment variable configuration switches in a consistent way.'''
 
-_DETECTABLE_CAPS = ('vaapi', 'opencl', 'opengl')
+_DETECTABLE_CAPS = ('vaapi', 'opencl', 'opengl', 'vulkan')
 _DETECTABLE_CAPS_AVAILABLE_ARGS = collections.defaultdict(list)
 _DETECTABLE_CAPS_AVAILABLE_ARGS['opengl'] = [env.opengl_backend]
 
@@ -155,11 +155,17 @@ class HardwareCaps:
     vaapi: HardwareEnable = HardwareEnable.disable
     opencl: HardwareEnable = HardwareEnable.detect
     opengl: HardwareCaps = HardwareEnable.detect
+    vulkan: HardwareEnable = HardwareEnable.detect
+    """Run the CL operators' kernels on Vulkan compute. Detected only as the
+    fall-back for OpenCL. When asked for it wins over OpenCL and is not
+    detected: a run that cannot use it fails."""
 
     def detect_caps(self) -> HardwareCaps:
         '''Return a new HardwareCaps with any 'detect' value resolved.'''
         vals = [
-            (n, getattr(self, n), getattr(utils, f'is_{n}_available')) for n in _DETECTABLE_CAPS
+            (n, getattr(self, n), getattr(utils, f'is_{n}_available'))
+            for n in _DETECTABLE_CAPS
+            if n != 'vulkan'
         ]
         conv = {True: HardwareEnable.enable, False: HardwareEnable.disable}
         new = {
@@ -167,6 +173,19 @@ class HardwareCaps:
             for n, v, detect in vals
             if v == HardwareEnable.detect
         }
+        if self.opencl == HardwareEnable.enable and (why := utils.opencl_unavailable_reason()):
+            raise RuntimeError(f"OpenCL was enabled, but it cannot be used here: {why}")
+        #  After OpenCL, as Vulkan is picked only when OpenCL will not be used.
+        opencl = new.get('opencl', self.opencl)
+        if self.vulkan == HardwareEnable.enable and not utils.is_vulkan_available():
+            raise RuntimeError("Vulkan was enabled, but Vulkan compute cannot be used here")
+        elif self.vulkan == HardwareEnable.detect:
+            use = opencl != HardwareEnable.enable and utils.is_vulkan_available(hardware_only=True)
+            if opencl != HardwareEnable.enable and not use:
+                LOG.warning(
+                    "Vulkan compute is not available either, so image processing runs on the CPU"
+                )
+            new['vulkan'] = conv[use]
         return dataclasses.replace(self, **new)
 
     def as_argv(self) -> str:
@@ -184,6 +203,7 @@ class HardwareCaps:
             args.enable_vaapi,
             args.enable_opencl,
             args.enable_opengl,
+            args.enable_vulkan,
         )
 
     @classmethod
@@ -201,8 +221,21 @@ class HardwareCaps:
                 help=f'enable/disable/detect {cap} acceleration',
             )
 
+    @property
+    def cl_operators(self) -> bool:
+        '''True when the OpenCL operator set is the one to build the pipeline from.
+
+        Those operators host the Vulkan backend as well, so asking for Vulkan
+        selects them whatever OpenCL is doing. It says nothing about whether an
+        OpenCL device will be used: with --disable-opencl none is ever built,
+        and every frame runs its kernel on Vulkan or fails.
+        '''
+        return self.opencl == HardwareEnable.enable or self.vulkan == HardwareEnable.enable
+
     def enabled(self, cap: str) -> bool:
         '''Return True if the given cap is enabled.'''
+        if cap == 'opencl':
+            return self.cl_operators
         return getattr(self, cap) == HardwareEnable.enable
 
 
@@ -270,7 +303,7 @@ HardwareCaps.ALL = HardwareCaps(
 )
 HardwareCaps.DEFAULT = HardwareCaps()
 HardwareCaps.NONE = HardwareCaps(
-    HardwareEnable.disable, HardwareEnable.disable, HardwareEnable.disable
+    HardwareEnable.disable, HardwareEnable.disable, HardwareEnable.disable, HardwareEnable.disable
 )
 HardwareCaps.DETECT_ALL = HardwareCaps(
     HardwareEnable.detect, HardwareEnable.detect, HardwareEnable.detect
@@ -625,34 +658,12 @@ def add_device_arguments_vision(parser):
 index, e.g. -d 0,1 or by name, e.g. -d metis-0:1:0.  Use the tool axdevice to enumerate available devices.
 
 $ axdevice
-Device 0: metis-0:1:0 130p 4GiB flver=1.4.0 bcver=7.0 clock=800MHz(0-3:800MHz) mvm=0-3:100%
-Device 1: metis-0:3:0 130p 4GiB flver=1.4.0 bcver=7.0 clock=800MHz(0-3:800MHz) mvm=0-3:100%
-$ %(prog)s yolov5s-v7-coco media/traffic3_480p.mp4 -d 0,1
-$ %(prog)s yolov5s-v7-coco media/traffic3_480p.mp4 -d metis-0:3:0
+Device 0: metis-0:1:0 130p 4GiB flver=1.4.0 bcver=7.0 clock=800MHz
+Device 1: metis-0:3:0 130p 4GiB flver=1.4.0 bcver=7.0 clock=800MHz
+$ %(prog)s yolov5s-v7-coco media/h265/traffic3_480p.mp4 -d 0,1
+$ %(prog)s yolov5s-v7-coco media/h265/traffic3_480p.mp4 -d metis-0:3:0
 
 By default all devices available will be used.""",
-    )
-
-
-def add_device_arguments_llm(parser):
-    """Add device selection arguments for LLM models (single device per process)."""
-    parser.add_argument(
-        "-d",
-        "--devices",
-        type=str,
-        default='',
-        help="device to run on. e.g. -d 0 or -d 1. Default is first available device",
-        extended_help="""Identifiers can be zero-based
-index, e.g. -d 0 or by name, e.g. -d metis-0:1:0.  Use the tool axdevice to enumerate available devices.
-
-$ axdevice
-Device 0: metis-0:1:0 130p 4GiB flver=1.4.0 bcver=7.0 clock=800MHz(0-3:800MHz) mvm=0-3:100%
-Device 1: metis-0:3:0 130p 4GiB flver=1.4.0 bcver=7.0 clock=800MHz(0-3:800MHz) mvm=0-3:100%
-$ %(prog)s llama-3-2-1b-1024-4core-static -d 0
-$ %(prog)s llama-3-2-1b-1024-4core-static -d metis-0:3:0
-
-Each LLM process uses all 4 cores of a single device. For multi-process usage,
-process 1 gets device 0, process 2 gets device 1, etc.""",
     )
 
 
@@ -747,122 +758,6 @@ class _ExtendedHelpParser(argparse.ArgumentParser):
         return super().parse_args(args, namespace)
 
 
-class _LlmArgumentParser(_ExtendedHelpParser):
-    def __init__(
-        self,
-        network_yaml_info: yaml_parser.NetworkYamlInfo,
-        *args,
-        **kwargs,
-    ):
-        super().__init__(*args, **kwargs)
-        self._network_yaml_info = network_yaml_info
-
-    def parse_args(self, args=None, namespace=None) -> argparse.Namespace:
-        ns = super().parse_args(args, namespace)
-        _resolve_network(
-            self,
-            ns,
-            self._network_yaml_info,
-        )
-        ns.build_root = Path(ns.build_root).expanduser().absolute()
-        return ns
-
-
-GENAI_SYSTEM_PROMPT = "Be concise. You are a chatbot for Axelera AI, a start-up building a state-of-the-art AI accelerator chip. Answer user questions accurately and to the best of your ability. You run on the Axelera AIPU chip."
-
-
-def create_llm_argparser(
-    network_yaml_info: yaml_parser.NetworkYamlInfo, **kwargs
-) -> argparse.ArgumentParser:
-    """Create an argument parser for LLM tasks."""
-    parser = _LlmArgumentParser(network_yaml_info, **kwargs)
-    add_nn_and_network_arguments(parser, network_yaml_info)
-    add_system_config_arguments(parser)
-
-    # --- Simplified CLI modes and prompt handling ---
-    parser.add_argument(
-        '--ui',
-        nargs='?',
-        const='share',
-        default=None,
-        choices=[None, 'local', 'share', 'local_simple', 'share_simple'],
-        help='Enable Gradio web UI mode. Use --ui local or --ui share for classic UI, --ui local_simple or --ui share_simple for the simplified native UI. If not set, runs in CLI mode.',
-    )
-    parser.add_argument(
-        '--prompt',
-        type=str,
-        nargs='?',
-        default=None,
-        help='Prompt for single-prompt CLI mode. If not provided, runs in interactive CLI mode.',
-    )
-    parser.add_argument(
-        '--history',
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help='Enable/disable conversation history (stateless mode). Each message will be processed independently if disabled (default: %(default)s)',
-    )
-    parser.add_argument(
-        '--pipeline',
-        type=str.lower,
-        default='transformers-aipu',
-        choices=['transformers', 'transformers-aipu'],
-        help=argparse.SUPPRESS,  # we hide this for now as it requires a different version of pytorch
-        # help='Specify pipeline backend:\n'
-        # '  - transformers: Model runs on CPU/GPU based on the Hugging Face Transformers library\n'
-        # '  - transformers-aipu: Model runs on Axelera AIPU with Transformer\'s tokenizer on the host (default)\n',
-    )
-    parser.add_argument(
-        '--system-prompt',
-        type=str,
-        default=GENAI_SYSTEM_PROMPT,
-        metavar='STR',
-        help='Specify system prompt',
-    )
-    parser.add_argument(
-        '--temperature', type=float, default=0, metavar='INT', help='Logits temperature'
-    )
-    parser.add_argument(
-        '--show-stats',
-        action='store_true',
-        default=False,
-        help='show performance statistics',
-    )
-    # Add CPU and temperature monitoring flags (implicitly enabled when --show-stats is used with transformers-aipu)
-    parser.add_argument(
-        '--show-cpu-usage',
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help='Enable/disable CPU usage monitoring (default: on when --show-stats is used)',
-    )
-    parser.add_argument(
-        '--show-temp',
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help='Enable/disable temperature monitoring (default: on when --show-stats is used)',
-    )
-    parser.add_argument(
-        '--rich-cli',
-        action='store_true',
-        default=False,
-        help='Enable beautiful Rich-based CLI chat experience (colors, panels, markdown).',
-    )
-    parser.add_argument(
-        '--tokenizer-dir',
-        type=str,
-        default=None,
-        help='Path to a local directory containing tokenizer files (overrides tokenizer_url and HuggingFace)',
-    )
-    parser.add_argument(
-        '--port',
-        type=int,
-        default=7860,
-        help='Port to connect to the server (default: %(default)s)',
-    )
-    add_device_arguments_llm(parser)
-    logging_utils.add_logging_args(parser)
-    return parser
-
-
 def add_display_arguments(
     parser: argparse.ArgumentParser,
 ):
@@ -905,8 +800,10 @@ def add_display_arguments(
         default=False,
         help=(
             'Enable multi-resolution display layout with primary/secondary panel split, '
-            'per-stream downscaling, stream ID labels, and interactive stream swapping '
-            '(click a primary pane to select it, then click a secondary pane to swap). '
+            'each pane labelled with its stream ID. With --display=vulkan or opengl, '
+            'streams swap interactively (click a primary pane to select it, then click a '
+            'secondary pane to swap); opengl also downscales the secondary streams. '
+            'With --display=opencv or console the layout applies without swapping. '
             'Disabled by default.'
         ),
     )
@@ -924,6 +821,7 @@ def create_inference_argparser(
     default_show_cpu_usage=True,
     default_show_temp=True,
     default_show_latency=True,
+    default_show_device_log=True,
     default_speedometer_smoothing=True,
     unsupported_yaml_cond: Optional[Callable[[Any], bool]] = None,
     unsupported_reason: str = '',
@@ -949,7 +847,7 @@ is the desired frame rate in frames per second. For video file, you can use '@au
 use the source's native frame rate.
 
 For RTSP source, you can specify the username and password as normal like
-`rtsp://id:pwd@10.40.130.221/stream0/media.amp?videocodec=jpeg&resolution=1280x960`.
+`rtsp://id:pwd@192.168.1.100/stream0/media.amp?videocodec=jpeg&resolution=1280x960`.
 Username and password can be encoded using the URI encoding protocol like P%%40ssword.
 
 Sources can also be prefixed with one or more image preprocessing steps, separated by colons:
@@ -1088,6 +986,14 @@ then the saved file will include the username and password in the saved file.'''
         help=f'show AI Core temperatures (default {on_off(default_show_temp)})',
     )
     parser.add_argument(
+        '--show-device-log',
+        action=argparse.BooleanOptionalAction,
+        default=default_show_device_log,
+        help='log the errors that the devices report in their sysctrl and AI core logs'
+        f' (default {on_off(default_show_device_log)}). Sysctrl warnings too if AXELERA_SLOG_LEVEL'
+        ' allows them, AI core warnings with --show-device-fps',
+    )
+    parser.add_argument(
         '--show-cpu-usage',
         action=argparse.BooleanOptionalAction,
         default=default_show_cpu_usage,
@@ -1192,9 +1098,10 @@ is set to 0, the pipeline will use the frame rate of each individual input sourc
     parser.add_argument(
         '--cl-platform',
         type=str,
-        choices=['auto', 'intel', 'nvidia', 'arm', 'gpu', 'cpu'],
         default='auto',
-        help="specify OpenCL platform to use (default: auto)",
+        help="OpenCL device to use: 'auto' or 'gpu' for the first GPU, 'cpu' for the "
+        "first CPU, or part of a platform name to take the first GPU on a matching "
+        "platform (default: auto)",
     )
     add_board_arg(parser)
 
@@ -1332,7 +1239,11 @@ class _InferenceArgumentParser(_ExtendedHelpParser):
             LOG.debug('DISPLAY not set, disabling OpenGL detection')
             ns.enable_opengl = HardwareEnable.disable
 
-        if ns.cl_platform != 'auto' and ns.enable_opencl == HardwareEnable.detect:
+        if (
+            ns.cl_platform != 'auto'
+            and ns.enable_opencl == HardwareEnable.detect
+            and ns.enable_vulkan != HardwareEnable.enable
+        ):
             LOG.debug(f'--cl-platform={ns.cl_platform} specified, forcing --enable-opencl')
             ns.enable_opencl = HardwareEnable.enable
 
@@ -1691,6 +1602,7 @@ class SystemConfig(BaseConfig):
             build_root=args.build_root,
             hardware_caps=HardwareCaps.from_parsed_args(args),
             allow_hardware_codec=getattr(args, 'enable_hardware_codec', False),
+            board=getattr(args, 'board', Board.none),
         )
 
 

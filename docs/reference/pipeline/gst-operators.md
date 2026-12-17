@@ -11,7 +11,7 @@ See [Pipelines — How Inference Works](pipeline-basics.md) for an overview of h
 
 ## How operators are specified
 
-Each operator entry in a pipeline YAML has three fields:
+Each operator entry in a pipeline YAML has three fields, and an `axinplace` entry a fourth, `mode`:
 
 ```yaml
 - instance: axtransform          # GStreamer element type
@@ -20,6 +20,8 @@ Each operator entry in a pipeline YAML has three fields:
 ```
 
 Lists within options use commas: `mean:0.485,0.456,0.406`
+
+`mode` tells `axinplace` how the plugin touches the buffer: `read` (reads the pixel data), `write` (reads and writes it), `meta` (touches only the metadata map). Leave it out when the plugin does not access the pixel data.
 
 ---
 
@@ -37,7 +39,7 @@ Resizes a video frame. Supports letterboxing (preserving aspect ratio with paddi
 | `height` | int | — | Output height in pixels |
 | `size` | int | — | Alternative to width/height: scales the shorter edge to this value |
 | `letterbox` | int | `1` | `1` = preserve aspect ratio with padding; `0` = stretch to fit |
-| `padding` | int | — | Pixel fill value for letterbox padding (e.g. `114` for gray) |
+| `padding` | int | — | Pixel fill value for letterbox padding (e.g., `114` for gray) |
 | `to_tensor` | int | `0` | `1` = output as NHWC tensor instead of video frame (requires RGBA input) |
 
 ```yaml
@@ -129,8 +131,8 @@ Converts a quantized int8 tensor to float32. Formula: `y = scale × (x − zero_
 
 | Option | Type | Description |
 |--------|------|-------------|
-| `dequant_scale` | float list | Dequantisation scale per tensor (comma-separated) |
-| `dequant_zeropoint` | int list | Dequantisation zero-point per tensor (comma-separated) |
+| `dequant_scale` | float list | Dequantization scale per tensor (comma-separated) |
+| `dequant_zeropoint` | int list | Dequantization zero-point per tensor (comma-separated) |
 | `transpose` | int | `1` = transpose NHWC → NCHW; `0` = leave as-is |
 
 ```yaml
@@ -162,7 +164,7 @@ Adds padding to a tensor. Padding values are available in `manifest.json` after 
 
 ### transform_yolopreproc
 
-Executes the first layer of a YOLO network on the host CPU before sending to the AIPU. Reshapes 2×2 pixel patches into single pixels with 4× channels (e.g. 640×640×3 → 320×320×12), then adds required tensor padding.
+Executes the first layer of a YOLO network on the host CPU before sending to the AIPU. Reshapes 2×2 pixel patches into single pixels with 4× channels (e.g., 640×640×3 → 320×320×12), then adds required tensor padding.
 
 | Option | Type | Description |
 |--------|------|-------------|
@@ -183,20 +185,20 @@ These operators convert raw model output tensors into structured results (boundi
 
 ### decode_yolov5
 
-Decodes YOLOv5 and YOLOv7/v8-compatible model output into object detection bounding boxes. Handles dequantisation, sigmoid activation, and anchor-based decoding.
+Decodes anchor-based YOLO model output (Darknet YOLOv3/v4 and Ultralytics YOLOv5/v7) into object detection bounding boxes. Handles dequantization, sigmoid activation, and anchor-based decoding. YOLOv8 and later are anchor-free and use `libdecode_yolov8.so` instead.
 
 | Option | Type | Description |
 |--------|------|-------------|
 | `meta_key` | string | Key in the metadata map to store detection results |
-| `anchors` | float list | Anchor values from `model_info.json` |
+| `anchors` | float list | The model's anchor values (the model card's `anchors` or `anchors_path`) |
 | `classes` | int | Number of object classes the model detects |
-| `confidence_threshold` | float | Minimum confidence to keep a detection (e.g. `0.25`) |
+| `confidence_threshold` | float | Minimum confidence to keep a detection (e.g., `0.25`) |
 | `topk` | int | Maximum number of boxes before NMS |
 | `multiclass` | int | `1` = consider all classes per box; `0` = top class only |
 | `sigmoid_in_postprocess` | int | `1` = apply sigmoid here; `0` = model already applied it |
 | `transpose` | int | `1` = transpose NHWC → NCHW |
-| `scales` | float list | Dequantisation scales from `manifest.json` |
-| `zero_points` | int list | Dequantisation zero-points from `manifest.json` |
+| `scales` | float list | Dequantization scales from `manifest.json` |
+| `zero_points` | int list | Dequantization zero-points from `manifest.json` |
 | `label_filter` | int list | Keep only these class IDs (optional) |
 
 ```yaml
@@ -212,7 +214,7 @@ Decodes YOLOv5 and YOLOv7/v8-compatible model output into object detection bound
 
 ### decode_ssd2
 
-Decodes SSD (Single Shot MultiBox Detector) model output. Handles sigmoid/softmax activation, anchor generation, dequantisation.
+Decodes SSD (Single Shot MultiBox Detector) model output. Handles sigmoid/softmax activation, anchor generation, dequantization.
 
 | Option | Type | Description |
 |--------|------|-------------|
@@ -223,8 +225,8 @@ Decodes SSD (Single Shot MultiBox Detector) model output. Handles sigmoid/softma
 | `class_agnostic` | int | `1` = NMS across all classes; `0` = per-class NMS |
 | `transpose` | int | `1` = transpose NHWC → NCHW |
 | `softmax` | int | `1` = apply softmax; `0` = apply sigmoid |
-| `scales` | float list | Dequantisation scales from `manifest.json` |
-| `zero_points` | int list | Dequantisation zero-points from `manifest.json` |
+| `scales` | float list | Dequantization scales from `manifest.json` |
+| `zero_points` | int list | Dequantization zero-points from `manifest.json` |
 | `saved_anchors` | string | Path to anchor file, or omit to auto-generate |
 | `label_filter` | int list | Keep only these class IDs (optional) |
 
@@ -249,7 +251,8 @@ Decodes classifier model output into top-K class predictions.
 | `sorted` | int | `1` = sort results by confidence |
 | `largest` | int | `1` = highest-confidence label first |
 | `softmax` | int | `1` = apply softmax before selecting top-K |
-| `box_meta` | string | If set, attach classification to existing detection boxes instead of creating new metadata |
+| `master_meta` | string | If set, classify each box of this (master) detection metadata instead of the whole frame (cascades) |
+| `association_meta` | string | Metadata key of the boxes the ROIs were cut from, when it differs from `master_meta` |
 
 ```yaml
 - instance: decode_muxer
@@ -267,7 +270,7 @@ Non-Maximum Suppression. Removes duplicate bounding boxes, keeping only the most
 |--------|------|-------------|
 | `meta_key` | string | Key in the metadata map containing detections to filter |
 | `max_boxes` | int | Maximum number of boxes to keep after NMS |
-| `nms_threshold` | float | IoU threshold above which overlapping boxes are suppressed (e.g. `0.45`) |
+| `nms_threshold` | float | IoU threshold above which overlapping boxes are suppressed (e.g., `0.45`) |
 | `class_agnostic` | int | `1` = suppress across all classes; `0` = suppress per class |
 | `location` | string | `CPU` or `GPU` (OpenCL) |
 
@@ -301,17 +304,23 @@ Assigns persistent tracking IDs to detected objects across frames. Supports mult
 
 | Option | Type | Description |
 |--------|------|-------------|
-| `algorithm` | string | `sort`, `oc-sort`, `bytetrack`, or `scalarmot` |
-| `detection_meta_key` | string | Key in metadata map for input detections |
-| `tracking_meta_key` | string | Key in metadata map to store tracker output |
+| `algorithm` | string | `oc-sort` (default), `sort`, `bytetrack`, `scalarmot` or `tracktrack` |
+| `input_meta_key` | string | Key in metadata map for input detections |
+| `output_meta_key` | string | Key in metadata map to store the boxes created by the tracker |
+| `tracker_meta_key` | string | Key in metadata map to store the tracker output (tracks and their history) |
 | `streamid_meta_key` | string | Key for stream ID in multi-stream applications |
+| `embeddings_meta_key` | string | Key of per-box embeddings (ReID) to feed the tracker |
+| `report_embedding` | int | `1` = report the track embedding in the tracker output |
 | `history_length` | int | Number of time steps to retain per tracked object |
+| `history_grace_period` | int | Frames to keep a track after the object is lost (default 20) |
 | `algo_params_json` | string | Path to JSON file with additional algorithm parameters |
+| `filter_callbacks` | string | Subplugins that decide which tracked boxes to keep |
+| `determine_object_attribute_callbacks` | string | Subplugins that derive per-track attributes |
 
 ```yaml
 - instance: axinplace
   lib: libinplace_tracker.so
-  options: detection_meta_key:detections;tracking_meta_key:tracks;algorithm:sort
+  options: input_meta_key:detections;output_meta_key:tracked_detections;tracker_meta_key:tracks;algorithm:sort
 ```
 
 ---
@@ -322,8 +331,9 @@ Adds a stream ID to frame metadata. Required in multi-stream pipelines where mul
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `stream_id` | int | — | The ID to assign to this stream |
+| `stream_id` | int | `0` | The ID to assign to this stream |
 | `meta_key` | string | `stream_id` | Key in the metadata map |
+| `fps_limit` | int | `0` | If non-zero, throttle this stream (by waiting) to at most this many frames per second |
 
 ```yaml
 - instance: axinplace
@@ -339,4 +349,4 @@ Adds a stream ID to frame metadata. Required in multi-stream pipelines where mul
 - [Pipelines — How Inference Works](pipeline-basics.md) — pipeline concepts and structure
 - [Video Sources](../../tutorials/video-sources.md) — configuring input sources
 - [First Inference](../../user-guides/first-inference.md) — run a complete pipeline
-- [Model Zoo](../models/model-zoo.md) — pre-built models with ready-to-use pipelines
+- [Model Zoo](https://docs.axelera.ai/sdk/reference/models/model-zoo/) — pre-built models with ready-to-use pipelines

@@ -25,12 +25,23 @@ several kinds appear in one phase (a hybrid stack).
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 from dataclasses import dataclass, field
 import json
+import math
 from pathlib import Path
 import re
 import shutil
+from typing import Sequence
 import zipfile
+
+from ..shared.artifact_contract import (  # noqa: F401 (re-exports)
+    rows_phase,
+    split_bucket,
+    split_rows_phase,
+    width_graph_name,
+)
 
 # Logical IO names (_<n> suffix stripped) that are host-supplied each step.
 DEFAULT_SHARED_INPUTS = frozenset(
@@ -53,17 +64,16 @@ _DESCRIPTOR_VERSION = 1
 
 
 @dataclass(frozen=True)
-class TailGraph:
-    """A standalone one-call graph run after the layer stack: the device lm_head.
-
-    It owns no persistent state and needs no spine slot; its single fed input is the
-    stack's hidden state, which the host passes back in. Its constants carry no
-    ``_L{layer}`` suffix because there is exactly one instance of each.
-    """
+class OneCallGraph:
+    """A graph of one kernel call beside the layer stack (the head and its sampler, a front, a
+    draft), where the stack calls each layer kind's kernel once per group of layers: no spine
+    slot, and no ``_L{layer}`` suffix on its constants, there being one of each."""
 
     kind: str  #: kernel kind, and the graph name the runtime invokes
     phase: str  #: the compiled (phase, kind) whose atex backs this graph
     buffers: dict  #: logical -> packed constant tensor
+    #: Persistent buffers of a draft graph (the MTP's own KV), as "<kind>_<logical>".
+    state: frozenset = frozenset()
 
 
 @dataclass(frozen=True)
@@ -78,11 +88,17 @@ class KindContract:
 
     shared_inputs: frozenset = field(default_factory=frozenset)
     state: frozenset = field(default_factory=frozenset)
+    #: State logicals bound to another state tensor (see LayerKernel.state_views).
+    state_views: dict = field(default_factory=dict)
     #: Logical IO the host supplies PER LAYER rather than once for the whole stack: the
     #: tensor is named "<logical>_L<layer>", so one kind can sit at several layers, each
     #: reading its own host buffer (Qwen3-VL's DeepStack adds — one vision feature map
     #: per injected layer). Takes precedence over shared_inputs for the same name.
     per_layer_inputs: frozenset = field(default_factory=frozenset)
+    #: Host tensor a shared input binds to when it is not the logical's own name, so two
+    #: kinds can run one kernel against different host tables (LFM3's sliding-window layers
+    #: read their own band mask and RoPE tables). A logical not listed binds by its name.
+    input_aliases: dict = field(default_factory=dict)
     #: This kind READS the activation spine without advancing it: its output is a graph
     #: output of its own ("output_L<layer>") and the next layer consumes the same
     #: activation this one did — a branch off the trunk, not a link in it (Qwen3-VL's
@@ -100,6 +116,57 @@ def fused_graph_name(phase: str, tail_kind: str) -> str:
 def kind_symbol(phase: str, kind: str) -> str:
     """The kernel symbol for a (phase, kind): unique across the merged source."""
     return f"{phase}_{kind}"
+
+
+_KERNEL_TAG: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "kernel_tag", default=None
+)
+
+
+@contextlib.contextmanager
+def kernel_tag(tag: str | None):
+    """Build a kernel under its ``kind_symbol``, for ops whose C names it must suffix."""
+    tok = _KERNEL_TAG.set(tag)
+    try:
+        yield
+    finally:
+        _KERNEL_TAG.reset(tok)
+
+
+def current_kernel_tag() -> str | None:
+    return _KERNEL_TAG.get()
+
+
+def compile_alto_artifact(mod, alto_config, kernel_name: str) -> tuple[Path, Path]:
+    """Compile with the backend ``alto_config.target_control_ir`` selects.
+
+    Returns (model.json, the artifact author_graph_model consumes): the ATEX archive, or under
+    ControlIR the model.json itself. ``kernel_name`` names the ControlIR kernel's C entry
+    points, which must stay unique once a graph merges every kernel into one unit, so callers
+    pass the kernel's ``kind_symbol``.
+    """
+    from axelera.compiler.alto.compiler.config import Target
+    from axelera.compiler.alto.compiler.conversions.ctrl_outlining import set_ctrl_kernel_name
+    from axelera.compiler.alto.compiler.ctrl_driver import compile as ctrl_compile
+    from axelera.compiler.alto.compiler.driver import compile as atex_compile
+
+    out_dir = Path(alto_config.output_dir)
+    if alto_config.target_control_ir:
+        if alto_config.target is not Target.DEVICE:
+            raise ValueError(
+                "The simulator runs a single-core, single-kernel model, which a ControlIR graph "
+                "model is not. Compile the graph with target='device'."
+            )
+        ctrl_compile(set_ctrl_kernel_name(mod, kernel_name), alto_config)
+        artifact_name = "model.json"
+    else:
+        atex_compile(mod, alto_config)
+        artifact_name = "model.atex"
+    model_jsons = sorted(out_dir.rglob("model.json"))
+    artifacts = sorted(out_dir.rglob(artifact_name))
+    if not model_jsons or not artifacts:
+        raise RuntimeError(f"compile produced no model.json/{artifact_name} under {out_dir}")
+    return model_jsons[0], artifacts[0]
 
 
 def _strip_index(name: str) -> str:
@@ -150,14 +217,14 @@ def group_size(names) -> int:
 _UNPINNED_MEMORY = "ddr"
 
 
-def _kernel_decl(sym: str, io: list) -> dict:
+def _kernel_decl(sym: str, io: list, artifact_name: str = "model.atex") -> dict:
     """A kernel declaration: its arguments are the rendered IO in canonical order.
 
     The engine validates arguments positionally by dtype + byte size, so the declared
     "input" type is a placeholder the per-call binding overrides.
     """
     return {
-        "path": f"compiled_artifacts/{sym}/model.atex",
+        "path": f"compiled_artifacts/{sym}/{artifact_name}",
         "arguments": [
             {"name": logical, "tensor": {"type": "input", "shape": list(shape), "dtype": dtype}}
             for shape, dtype, logical, _ in io
@@ -165,38 +232,94 @@ def _kernel_decl(sym: str, io: list) -> dict:
     }
 
 
-def _write_blob(path: Path, tensor) -> None:
+def _blob_bytes(tensor) -> bytes:
     arr = tensor.detach().cpu().numpy() if hasattr(tensor, "detach") else tensor
-    path.write_bytes(arr.tobytes())
+    return arr.tobytes()
 
 
-def _render_phase_io(atex_path: Path, kernel_name: str) -> list[tuple[tuple, str, str, str]]:
+def _write_blob(path: Path, tensor) -> None:
+    path.write_bytes(_blob_bytes(tensor))
+
+
+def tail_constants(graphs) -> dict:
+    """Every tail graph's packed constants by logical name, written once each.
+
+    A tail compiled for two phases (decode's lm_head and a split build's lm_head_b1) packs its
+    constants once per phase, against that phase's spec, but one blob serves both graphs: the
+    packings must agree byte for byte, or a graph would read another phase's layout.
+    """
+    out, packed_for = {}, {}
+    for g in graphs:
+        for name, blob in g.buffers.items():
+            if name in out and _blob_bytes(out[name]) != _blob_bytes(blob):
+                raise ValueError(
+                    f"tail constant {name!r} packs differently for phase {packed_for[name]!r} "
+                    f"and phase {g.phase!r}; one blob cannot serve both graphs"
+                )
+            out.setdefault(name, blob)
+            packed_for.setdefault(name, g.phase)
+    return out
+
+
+#: A rendered kernel IO entry: (shape, dtype, logical name, memory region).
+_RenderedIO = tuple[tuple[int, ...], str, str, str]
+
+
+def _render_phase_io(atex_path: Path, kernel_name: str) -> list[_RenderedIO]:
     """Render a compiled (phase, kind)'s ATEX and return its IO in canonical order.
 
+    A ControlIR `model.json` is an already-rendered AxrModel and is read as is.
     Each entry is (shape, dtype, logical_name, memory) for axr_model.inputs then
     axr_model.outputs (outputs use OUTPUT_TENSOR). ``memory`` is the region the kernel's
     own pool for that buffer declares (`ddr0`, `ddr1`, or the unpinned `ddr`); it is
     carried because the graph, not the kernel, allocates the pool, so a region the kernel
     pinned survives only if the descriptor repeats it.
     """
-    import axelera.aipu.atex as atex_base
-    from axelera.codegen.axmodel import AxModelConfig
-    from axelera.codegen.axmodel._engine import AxrModelEngine
+    if atex_path.suffix == ".json":
+        from axelera.codegen.axmodel_writer import load_axr_model
 
-    atex = atex_base.from_file(str(atex_path))
-    atex.name = kernel_name
-    axr = AxrModelEngine(AxModelConfig()).render(atex)
-    if len(axr.outputs) != 1:
-        # All outputs would take the OUTPUT_TENSOR name, i.e. one buffer (a live spine slot).
-        raise ValueError(
-            f"{kernel_name} renders {len(axr.outputs)} outputs; the graph path needs 1"
-        )
+        axr = load_axr_model(atex_path)
+    else:
+        import axelera.aipu.atex as atex_base
+        from axelera.codegen.axmodel import AxModelConfig
+        from axelera.codegen.axmodel._engine import AxrModelEngine
+
+        atex = atex_base.from_file(str(atex_path))
+        atex.name = kernel_name
+        axr = AxrModelEngine(AxModelConfig()).render(atex)
     region = {p.name: str(getattr(p.memory, "value", p.memory)) for p in axr.memory_pools}
-    io = [
+    # The dtype is an AxrDataType, a str enum: its value is what the descriptor carries.
+    io: list[_RenderedIO] = [
         (tuple(i.shape), i.dtype, _strip_index(i.name), region[i.memory_pool]) for i in axr.inputs
     ]
-    io += [(tuple(o.shape), o.dtype, OUTPUT_TENSOR, region[o.memory_pool]) for o in axr.outputs]
+    io += [
+        (tuple(o.shape), o.dtype, output_name(i), region[o.memory_pool])
+        for i, o in enumerate(axr.outputs)
+    ]
     return io
+
+
+def _stage_artifact(artifact: Path, dst: Path) -> None:
+    """Copy one compiled kernel artifact into the render input tree.
+
+    An ATEX archive is self-contained; a ControlIR model.json externalises its kernel sources
+    and constant blobs to sibling files, which load_axr_model resolves relative to it.
+    """
+    shutil.copyfile(artifact, dst)
+    if artifact.suffix != ".json":
+        return
+    model = json.loads(artifact.read_text())
+    siblings = [k.get("source_file") for k in model.get("kernels", [])]
+    siblings += [p.get("blob_file") for p in model.get("memory_pools", [])]
+    for rel in filter(None, siblings):
+        target = dst.parent / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(artifact.parent / rel, target)
+
+
+def output_name(i: int) -> str:
+    """A kernel's i-th output: OUTPUT_TENSOR, then ``output_1``.. (a draft's raw last row)."""
+    return f"{OUTPUT_TENSOR}_{i}" if i else OUTPUT_TENSOR
 
 
 class _DescriptorBuilder:
@@ -207,18 +330,34 @@ class _DescriptorBuilder:
     spine) is uniform across kinds.
     """
 
-    def __init__(self, model_name, kinds, contracts, threaded_inputs):
+    def __init__(
+        self,
+        model_name: str,
+        kinds: Sequence[str],
+        contracts: dict[str, KindContract],
+        threaded_inputs: frozenset[str],
+        cache_rows: int = 1,
+        artifact_name: str = "model.atex",
+    ) -> None:
         self.model_name = model_name
+        self.artifact_name = artifact_name
         self.kinds = list(kinds)
         self.num_layers = len(self.kinds)
         self.contracts = contracts
         self.threaded_inputs = threaded_inputs
+        #: Row count every persistent state ("cache") tensor is declared at, regardless of
+        #: which phase's graph is added first. A phase whose own kernel argument carries fewer
+        #: rows (a split build's prefill, compiled at prefill_batch_size < cache_rows) binds
+        #: to this same N-row tensor a window of rows at a time: its graph is marked
+        #: `per_cache_slot` and codegen emits one copy per window (see add_graph).
+        self.cache_rows = cache_rows
         self.shared_tensors: dict[str, dict] = {}
         self.graphs: dict[str, dict] = {}
         # tensor_name -> (layer, logical) for every per-layer constant to serialise.
         self.binaries: dict[str, tuple[int, str]] = {}
         # The tail graph's constants, whose tensor name IS their logical name.
         self.tail_binaries: set[str] = set()
+        self.tails: dict[tuple[str, str], dict] = {}  # (phase, kind) -> the tail's graph
         self.spine = self._plan_spine({})  # one layer per call until add_graph plans a graph
 
     def _spine(self, step: int) -> str:
@@ -262,9 +401,11 @@ class _DescriptorBuilder:
         if logical in contract.per_layer_inputs:
             return f"{logical}_L{layer}", "input", False  # host-supplied, one per layer
         if logical in contract.shared_inputs:
-            return logical, "input", False  # host-supplied each step
-        if logical in contract.state:
-            return f"{logical}_L{layer}", "cache", False  # persistent, codegen-allocated
+            # host-supplied each step
+            return contract.input_aliases.get(logical, logical), "input", False
+        if logical in contract.state or logical in contract.state_views:
+            name = contract.state_views.get(logical, logical)
+            return f"{name}_L{layer}", "cache", False  # persistent, codegen-allocated
         source, sink, sink_type = self.spine[layer]
         if logical in self.threaded_inputs:
             return source, ("input" if source == EMBED_TENSOR else "temporary"), False
@@ -272,20 +413,24 @@ class _DescriptorBuilder:
             return sink, sink_type, False
         return f"{logical}_L{layer}", "constant", True  # per-layer constant (has data)
 
-    def add_graph(self, phase: str, io_by_kind: dict[str, list]) -> None:
+    def add_graph(self, phase: str, io_by_kind: dict[str, list], per_cache_slot=False) -> None:
         """Add one phase's graph: a kernel per kind + one call per group of layers.
 
         io_by_kind maps each kind appearing in this stack to its rendered IO (in
         canonical order). A call runs ``group_size`` consecutive layers of one kind; it
         names that kind's kernel and binds each sub-layer's tagged IO to its own layer's
         concrete tensors.
+
+        per_cache_slot is used for builds for serving with continuous batching. It marks the graph
+        for the codegen to emit separate graphs for each slot in the KV cache where each slot corresponds
+        to a batch entry.
         """
         used = list(dict.fromkeys(self.kinds))  # distinct kinds, order-preserving
         # Arguments: IO in canonical order (validated by dtype + byte size).
         kernels_decl = {}
         for kind in used:
             sym = kind_symbol(phase, kind)
-            kernels_decl[sym] = _kernel_decl(sym, io_by_kind[kind])
+            kernels_decl[sym] = _kernel_decl(sym, io_by_kind[kind], self.artifact_name)
         # The grouping is this graph's: decode may stack layers where prefill does not.
         groups = {kind: group_size(e[2] for e in io_by_kind[kind]) for kind in used}
         self.spine = self._plan_spine(groups)
@@ -321,6 +466,25 @@ class _DescriptorBuilder:
                         f"('{logical}{sublayer_tag(0)}'..'{logical}{sublayer_tag(group - 1)}')"
                     )
                 decl = {"type": ttype, "shape": list(shape), "dtype": dtype}
+                if ttype == "cache":
+                    # A per-slot graph binds a window of rows narrower than the cache; an
+                    # argument as wide as the cache has no slot to choose between.
+                    if per_cache_slot and shape[0] >= self.cache_rows:
+                        raise ValueError(
+                            f"{phase!r} is per_cache_slot but its state argument {logical!r} "
+                            f"already spans all {self.cache_rows} cache rows (shape {list(shape)})"
+                        )
+                    # Declared once at cache_rows, whichever phase adds it first: a smaller
+                    # (e.g. split-build prefill) argument still binds to this same N-row
+                    # tensor, a window of rows in each per-cache-slot copy (see cache_rows).
+                    # One row keeps the declared shape: a batch-less state would shrink 16-32x.
+                    if self.cache_rows != 1:
+                        if int(shape[0]) > self.cache_rows:
+                            raise ValueError(
+                                f"state tensor {logical!r} {tuple(shape)} has no leading batch "
+                                f"axis, so it cannot be declared at {self.cache_rows} rows"
+                            )
+                        decl["shape"] = [self.cache_rows, *shape[1:]]
                 if needs_bin:
                     decl["binary_path"] = f"outlined_weights/{tname}.bin"
                     self.binaries[tname] = (at, base)
@@ -340,13 +504,43 @@ class _DescriptorBuilder:
                 dest = self.shared_tensors if ttype in ("constant", "cache") else graph_tensors
                 # A tensor shared across phases must not be claimed by two regions: the
                 # graph allocates it once, so the second declaration would silently move
-                # the first kernel's buffer out from under it.
-                if dest.get(tname, decl).get("memory") != decl.get("memory"):
-                    raise ValueError(
-                        f"{tname!r} is declared in {dest[tname].get('memory')} and "
-                        f"{decl.get('memory')}"
+                # the first kernel's buffer out from under it. An unpinned argument (a
+                # kernel without DDR1 buffers) binds it wherever it lives.
+                regions = [d["memory"] for d in (dest.get(tname, {}), decl) if "memory" in d]
+                if len(set(regions)) > 1:
+                    raise ValueError(f"{tname!r} is declared in {' and '.join(regions)}")
+                # A per-layer constant is one tensor for every phase too, allocated and packed
+                # once: a second phase declaring it at another shape used to overwrite the
+                # first silently, leaving one phase's kernel reading past the end of it
+                # (Qwen3.5 Metis prefill read its per-token gates 128x past a decode-sized one;
+                # see "Qwen3.5 Metis fix 4 of 4" in qwen3_5/deltanet_impl.py).
+                if (
+                    ttype == "constant"
+                    and tname in dest
+                    and (
+                        dest[tname]["shape"] != decl["shape"]
+                        or dest[tname]["dtype"] != decl["dtype"]
                     )
-                dest[tname] = decl
+                ):
+                    raise ValueError(
+                        f"constant {tname!r} redeclared as {decl} (was {dest[tname]}); every "
+                        f"phase binds the one shared tensor, so the kernels must agree on its "
+                        f"shape and dtype -- give a phase-specific constant its own name"
+                    )
+                if ttype == "cache" and tname in dest:
+                    # A view (a verify's slot table) and its state agree on a slot; the
+                    # tensor takes the largest, every argument binds it from the start.
+                    was = dest[tname]
+                    small, big = sorted((was, decl), key=lambda d: math.prod(d["shape"]))
+                    one = len(small["shape"]) - len(big["shape"]) + 1  # a slot of the table
+                    if was["dtype"] != decl["dtype"] or big["shape"][1:] != small["shape"][one:]:
+                        raise ValueError(
+                            f"state tensor {tname!r} redeclared as {decl} (was {was}); "
+                            f"every phase's state argument for a layer must agree on dtype "
+                            f"and the shape of one slot"
+                        )
+                    decl = big
+                dest[tname] = decl | ({"memory": regions[0]} if regions else {})
                 arg_values.append({"name": logical, "tensor_name": tname})
             calls.append({"kernel": sym, "argument_values": arg_values})
             layer += group
@@ -355,66 +549,179 @@ class _DescriptorBuilder:
             "kernels": kernels_decl,
             "graph": calls,
         }
+        if per_cache_slot:
+            self.graphs[phase]["per_cache_slot"] = True
 
-    def add_tail_graph(self, tail: TailGraph, io: list) -> None:
-        """Add the tail graph: one call, whose constants are named by their logical name.
+    def add_tail_graph(self, tail: OneCallGraph, io: list, standalone: bool = True) -> str:
+        """Add the tail graph: one call, whose constants are named by their logical name (not
+        ``standalone``: only to fuse, as a verify's head).
 
         Classification is by data, not by name: an IO the tail has a packed buffer for is a
         constant, the kernel's output is the graph output, and the one left over is the
-        hidden state the host feeds each step.
+        hidden state the host feeds each step. Returns its name: the kind for decode's tail,
+        ``<kind>_b<rows>`` for another phase's (a split build's 1-row prefill head).
         """
-        sym = kind_symbol(tail.phase, tail.kind)
-        graph_tensors: dict[str, dict] = {}
-        arg_values = []
-        fed = []
-        for shape, dtype, logical, memory in io:
-            decl = {"shape": list(shape), "dtype": dtype}
-            if logical == OUTPUT_TENSOR:
-                graph_tensors[logical] = {"type": "output", **decl}
-            elif logical in tail.buffers:
-                if logical in self.shared_tensors:
-                    raise ValueError(
-                        f"tail constant {logical!r} collides with a layer constant: they share "
-                        "the shared_tensors declaration and the outlined_weights blob name"
-                    )
-                decl["binary_path"] = f"outlined_weights/{logical}.bin"
-                if memory != _UNPINNED_MEMORY:  # the head K-splits its vocab projection too
-                    decl["memory"] = memory
-                self.shared_tensors[logical] = {"type": "constant", **decl}
-                self.tail_binaries.add(logical)
-            else:
-                graph_tensors[logical] = {"type": "input", **decl}
-                fed.append(logical)
-            arg_values.append({"name": logical, "tensor_name": logical})
+        graph, fed = self._one_call(tail, io)
         if len(fed) != 1:
             raise ValueError(
                 f"tail graph {tail.kind!r} must take exactly one host-fed input (the hidden "
                 f"state); got {fed}. An unexpected name here means its packer did not produce "
                 f"a buffer the kernel declares."
             )
-        self.graphs[tail.kind] = {
-            "tensors": graph_tensors,
-            "kernels": {sym: _kernel_decl(sym, io)},
+        self.tails[(tail.phase, tail.kind)] = graph
+        rows = graph["tensors"][fed[0]]["shape"][0]
+        name = tail.kind if tail.phase == "decode" else width_graph_name(tail.kind, rows)
+        if standalone:
+            self.graphs[name] = graph
+        return name
+
+    def add_draft_graph(self, draft: OneCallGraph, io: list) -> None:
+        """Graph ``draft.phase``: one call of the drafter over its host inputs and own state."""
+        self.graphs[draft.phase] = self._one_call(draft, io)[0]
+
+    def front_writes(self, phase: str, io: list, into: str = EMBED_TENSOR) -> bool:
+        """Whether a front of rendered IO ``io`` outputs exactly graph ``phase``'s input
+        ``into`` (shape and dtype): a front compiled at that graph's prefill chunk width."""
+        embeds = {k: v for k, v in self.graphs[phase]["tensors"][into].items() if k != "type"}
+        return any(
+            split_sublayer(logical)[0] == OUTPUT_TENSOR
+            and {"shape": list(shape), "dtype": dtype} == embeds
+            for shape, dtype, logical, _ in io
+        )
+
+    def add_front(
+        self, phase: str, front: OneCallGraph, io: list, into: str = EMBED_TENSOR
+    ) -> None:
+        """Run ``front`` first in graph ``phase``: its output is the graph's input ``into`` (the
+        stack's embedding), its fed inputs (the token ids) become the graph's."""
+        if not self.front_writes(phase, io, into):
+            raise ValueError(f"front {front.kind!r} does not write the {phase!r} embedding")
+        graph = self.graphs[phase]
+        embeds = {k: v for k, v in graph["tensors"][into].items() if k != "type"}
+        first, _ = self._one_call(front, io)
+        del first["tensors"][OUTPUT_TENSOR]
+        (call,) = first["graph"]
+        for a in call["argument_values"]:
+            if a["tensor_name"] == OUTPUT_TENSOR:
+                a["tensor_name"] = into
+        graph["tensors"][into] = {"type": "temporary", **embeds}
+        graph["tensors"].update(first["tensors"])
+        graph["kernels"].update(first["kernels"])
+        graph["graph"].insert(0, call)
+
+    def add_chain(
+        self,
+        drafts: Sequence[OneCallGraph],
+        fronts: Sequence[OneCallGraph],
+        tails: Sequence[OneCallGraph],
+        io_of,
+    ) -> None:
+        """Add the drafts, then run each front first in the graphs of its phase and fuse each tail
+        into the graphs ending where it starts.
+
+        Called once the layer-stack graphs are added (one per compiled phase, e.g. "decode" and
+        "decode_ctx512"), and before anything else: those are the graphs fronts run first in and
+        tails fuse onto. `io_of(t)` is a front's, tail's or draft's rendered IO.
+
+        A context bucket's graph runs its base phase's chain. Its front is the one of its base
+        phase that writes its embedding: a front's width is the prefill chunk it was compiled at,
+        one per distinct width, so prefill buckets sharing a chunk width share a front, and
+        decode's one front (one token per row in every bucket) serves every decode bucket. A
+        graph no front of its phase fits is refused by `add_front`, so a missing width fails the
+        build rather than the run. The head and its sampler fuse onto every graph of their phase,
+        `decode_ctx{C}` included.
+        """
+        stack_graphs = list(self.graphs)
+        for draft in drafts:
+            self.add_draft_graph(draft, io_of(draft))
+        front_io = {f.phase: io_of(f) for f in fronts}
+        for graph in (*stack_graphs, *(d.phase for d in drafts)):
+            into = EMBED_TENSOR if graph in stack_graphs else "token_embeds"
+            base = split_bucket(graph)[0]
+            mine = [f for f in fronts if split_bucket(f.phase)[0] == base]
+            if mine:
+                front = next(
+                    (f for f in mine if self.front_writes(graph, front_io[f.phase], into)),
+                    mine[-1],  # none fits: add_front names the graph it cannot feed
+                )
+                self.add_front(graph, front, front_io[front.phase], into)
+        # The head fuses onto every graph of its phase, each later tail onto every graph ending in
+        # the one before (a draft graph ends in its own head).
+        ends: dict[str, list[str]] = {}
+        for graph in (*stack_graphs, *(d.phase for d in drafts)):
+            ends.setdefault(split_bucket(graph)[0], []).append(graph)
+        for tail in tails:
+            rows = split_rows_phase(tail.phase)[1] is not None
+            name = self.add_tail_graph(tail, io_of(tail), standalone=not rows)
+            # The prefill head reads the host's sliced last row, not the stack: standalone only.
+            fuse_onto = () if tail.phase == "prefill" else ends.get(tail.phase, ())
+            fused = [self.add_fused_graph(e, tail, rows and e in stack_graphs) for e in fuse_onto]
+            ends[tail.phase] = fused + ([] if rows else [name])
+
+    def _one_call(self, tail: OneCallGraph, io: list) -> tuple[dict, list]:
+        """``tail``'s one-call graph and its fed inputs, its IO by base name (a draft is a
+        one-layer block kernel); its constants and state go to shared_tensors."""
+        sym = kind_symbol(tail.phase, tail.kind)
+        tensors: dict[str, dict] = {}
+        arg_values = []
+        fed = []
+        for shape, dtype, logical, memory in io:
+            decl = {"shape": list(shape), "dtype": dtype}
+            tname = split_sublayer(logical)[0]
+            if re.fullmatch(rf"{OUTPUT_TENSOR}(_\d+)?", tname):  # output_name's forms
+                tensors[tname] = {"type": "output", **decl}
+            elif tname in tail.state:
+                tname = f"{tail.kind}_{tname}"
+                decl = {"type": "cache", **decl}
+                if memory != _UNPINNED_MEMORY:
+                    decl["memory"] = memory
+                self.shared_tensors[tname] = decl
+            elif tname in tail.buffers:
+                decl = {"type": "constant", **decl}
+                decl["binary_path"] = f"outlined_weights/{tname}.bin"
+                if memory != _UNPINNED_MEMORY:  # the head K-splits its vocab projection too
+                    decl["memory"] = memory
+                # A front's table is shared by its phases' kernels: re-declared, not redefined.
+                if self.shared_tensors.get(tname, decl) != decl:
+                    raise ValueError(
+                        f"tail constant {tname!r} collides with a layer constant: they share "
+                        "the shared_tensors declaration and the outlined_weights blob name"
+                    )
+                self.shared_tensors[tname] = decl
+                self.tail_binaries.add(tname)
+            else:
+                tensors[tname] = {"type": "input", **decl}
+                fed.append(tname)
+            arg_values.append({"name": logical, "tensor_name": tname})
+        graph = {
+            "tensors": tensors,
+            "kernels": {sym: _kernel_decl(sym, io, self.artifact_name)},
             "graph": [{"kernel": sym, "argument_values": arg_values}],
         }
+        return graph, fed
 
-    def add_fused_graph(self, phase: str, tail: TailGraph) -> str | None:
-        """Add ``phase``'s stack with the tail appended, as one graph: the head reads the
-        stack's output on the device instead of the host reading it back and feeding it in.
+    def add_fused_graph(self, phase: str, tail: OneCallGraph, keep_hidden: bool = False) -> str:
+        """Add graph ``phase`` with the tail appended, as one graph: the head reads the
+        stack's output on the device instead of the host reading it back and feeding it in
+        (``phase`` may itself end in a tail: the sampler chains onto the head).
 
         The two graphs stay as they are (prefill scoring still feeds the tail by itself);
         the fused one is a third graph over the same kernels and tensors. Dropping the host
         round trip saves the output and input DMAs, a job load and a launch.
 
-        Returns the new graph's name, or None when ``phase`` has no single-output stack to
-        fuse (a tap kind's extra outputs would need a second host read-back anyway).
+        The stack's other outputs stay outputs; ``keep_hidden`` keeps the one the tail reads
+        too (a verify returns its rows for the drafter). Returns the new graph's name.
         """
-        if phase not in self.graphs or tail.kind not in self.graphs:
+        if phase not in self.graphs or (tail.phase, tail.kind) not in self.tails:
             raise ValueError(f"add both the {phase!r} graph and the tail before fusing them")
-        stack, head = self.graphs[phase], self.graphs[tail.kind]
-        outputs = [n for n, t in stack["tensors"].items() if t["type"] == "output"]
-        if outputs != [OUTPUT_TENSOR]:
-            return None
+        stack, head = self.graphs[phase], self.tails[(tail.phase, tail.kind)]
+        if stack.get("per_cache_slot", False) is True:
+            # Codegen emits a per-cache-slot graph once per row; a fused copy would be emitted
+            # once, bound to row 0, so every fused call would write row 0's cache.
+            raise ValueError(
+                f"cannot fuse the tail into {phase!r}: it is per_cache_slot (a split build's "
+                "prefill), and the fused graph would bind only cache row 0"
+            )
         (fed,) = [n for n, t in head["tensors"].items() if t["type"] == "input"]
         hidden = {k: v for k, v in stack["tensors"][OUTPUT_TENSOR].items() if k != "type"}
         expected = {k: v for k, v in head["tensors"][fed].items() if k != "type"}
@@ -424,7 +731,7 @@ class _DescriptorBuilder:
                 "cannot be chained on the device"
             )
         tensors = {n: t for n, t in stack["tensors"].items() if n != OUTPUT_TENSOR}
-        tensors[fed] = {"type": "temporary", **hidden}
+        tensors[fed] = {"type": "output" if keep_hidden else "temporary", **hidden}
         tensors[OUTPUT_TENSOR] = head["tensors"][OUTPUT_TENSOR]
         calls = [
             {
@@ -468,27 +775,45 @@ def author_graph_model(
     *,
     threaded_inputs: frozenset = DEFAULT_THREADED_INPUTS,
     generation: str = "omega",
-    tail: TailGraph | None = None,
+    tails: Sequence[OneCallGraph] = (),
+    fronts: Sequence[OneCallGraph] = (),
+    drafts: Sequence[OneCallGraph] = (),
+    cache_rows: int = 1,
+    slot_graphs: bool = False,
+    target_control_ir: bool = False,
 ) -> dict:
     """Build the descriptor + run render_graph_model, unpacking into out_dir.
 
-    phase_kind_to_atex maps each (phase, kind) to its compiled model.atex; kinds
+    phase_kind_to_atex maps each (phase, kind) to its compiled model.atex (its ControlIR
+    model.json under target_control_ir, rendered with CONTROL_IR code placement); kinds
     is the per-layer kind list; contracts[kind] classifies each kind's IO;
     layer_buffers[layer][logical] provides the packed per-layer constants.
-    tail adds one standalone graph after the stack (the device lm_head), whose
-    (phase, kind) must also appear in phase_kind_to_atex; when its phase is one of the
-    stack's, a third graph fuses that phase's stack and the tail into one device call
-    (see _DescriptorBuilder.add_fused_graph).
+    tails (the device head, then its sampler) are graphs after the stack, each fused onto the
+    one before; fronts (the device embedding) run first in their phase's stack graphs; drafts
+    (the MTP) are graphs of their own, between their phase's front and sampler.
+    cache_rows sizes every persistent state tensor (see _DescriptorBuilder.cache_rows) -- the
+    decode batch size, since decode is what drives every row of the shared cache.
+
+    slot_graphs is for continuous batching serving workloads and marks the prefill graph `per_cache_slot`, so codegen emits it as one
+    `prefill_slot{row}` per cache slot in place of `prefill`. With context bucketing, each
+    bucket's `prefill_ctx{C}` graph is marked too, emitted as `prefill_ctx{C}_slot{row}`.
+
     Returns the emitted model.json.
     """
+    from axelera.codegen.axmodel import AxModelConfig
     from axelera.codegen.axmodel_graph._engine import render_graph_model
+    from axelera.codegen.axmodel_writer import AxrCodePlacement
 
     out_dir = Path(out_dir)
-    builder = _DescriptorBuilder(model_name, kinds, contracts, threaded_inputs)
+    artifact_name = "model.json" if target_control_ir else "model.atex"
+    builder = _DescriptorBuilder(
+        model_name, kinds, contracts, threaded_inputs, cache_rows, artifact_name
+    )
     # Group the compiled atexes by phase, then add one graph per phase.
     phases: dict[str, dict[str, Path]] = {}
+    standalone = {(t.phase, t.kind) for t in (*tails, *fronts, *drafts)}
     for (phase, kind), atex_path in phase_kind_to_atex.items():
-        if tail is not None and (phase, kind) == (tail.phase, tail.kind):
+        if (phase, kind) in standalone:
             continue  # a standalone graph, not one of the stack's phases
         phases.setdefault(phase, {})[kind] = atex_path
     for phase, kind_atex in phases.items():
@@ -496,13 +821,16 @@ def author_graph_model(
             kind: _render_phase_io(atex_path, kind_symbol(phase, kind))
             for kind, atex_path in kind_atex.items()
         }
-        builder.add_graph(phase, io_by_kind)
-    if tail is not None:
-        tail_atex = phase_kind_to_atex[(tail.phase, tail.kind)]
-        sym = kind_symbol(tail.phase, tail.kind)
-        builder.add_tail_graph(tail, _render_phase_io(tail_atex, sym))
-        if tail.phase in phases:
-            builder.add_fused_graph(tail.phase, tail)
+        builder.add_graph(
+            phase, io_by_kind, per_cache_slot=slot_graphs and split_bucket(phase)[0] == "prefill"
+        )
+
+    def io_of(t):
+        return _render_phase_io(
+            phase_kind_to_atex[(t.phase, t.kind)], kind_symbol(t.phase, t.kind)
+        )
+
+    builder.add_chain(drafts, fronts, tails, io_of)
     descriptor = builder.descriptor()
 
     # Lay out the single input artifact render_graph_model consumes.
@@ -515,21 +843,28 @@ def author_graph_model(
     for (phase, kind), atex_path in phase_kind_to_atex.items():
         kdir = src / "compiled_artifacts" / kind_symbol(phase, kind)
         kdir.mkdir(parents=True)
-        shutil.copyfile(atex_path, kdir / "model.atex")
+        _stage_artifact(atex_path, kdir / artifact_name)
     (src / "metadata_params" / "runtime_metadata.json").write_text(
         json.dumps(descriptor, indent=2)
     )
     for tname, (layer, logical) in builder.binaries.items():
         _write_blob(weights / f"{tname}.bin", layer_buffers[layer][logical])
-    if tail is not None:
-        for logical in builder.tail_binaries:
-            _write_blob(weights / f"{logical}.bin", tail.buffers[logical])
+    tail_buffers = tail_constants((*tails, *fronts, *drafts))
+    for logical in builder.tail_binaries:
+        _write_blob(weights / f"{logical}.bin", tail_buffers[logical])
 
     # Render, then unpack the AXM so model.json + its blobs sit at the top of out_dir.
     render_out = out_dir / "_graph_render"
     render_out.mkdir(parents=True, exist_ok=True)
+    render_config = AxModelConfig()
+    if target_control_ir:
+        render_config.code_placement = AxrCodePlacement.CONTROL_IR
     render_graph_model(
-        model_name=model_name, generation=generation, input_paths=[src], output_path=render_out
+        model_name=model_name,
+        generation=generation,
+        input_paths=[src],
+        output_path=render_out,
+        config=render_config,
     )
     axm = render_out / f"{model_name}.axm"
     with zipfile.ZipFile(axm) as z:

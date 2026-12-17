@@ -1,3 +1,6 @@
+---
+title: "Cascaded Inference Pipelines"
+---
 # Cascaded Inference Pipelines
 
 ## Overview
@@ -9,10 +12,10 @@ Cascaded pipelines require careful AIPU core allocation, coordinate space manage
 **Prerequisites:**
 - Completed [Quick Start](axruntime-python-quickstart.md) and [Basic Usage Tutorial](basic-usage-tutorial.md)
 - Understand Context, Model, Connection, ModelInstance, and resource allocation
-- SDK virtual environment activated: `source venv/bin/activate`
+- SDK virtual environment activated: `source venv_<version>/bin/activate`
 - Compiled models:
-  - Detection model: `voyager-sdk/build/yolo11s-coco-onnx/1/model.json`
-  - Pose model: `voyager-sdk/build/yolov8spose-coco-onnx/1/model.json`
+  - Detection model: `build/yolo11s-coco-onnx/yolo11s-coco-onnx/1/model.json`
+  - Pose model: `build/yolov8spose-coco-onnx/yolov8spose-coco-onnx/1/model.json`
   - You can download both precompiled models with: `axdownloadmodel yolo11s-coco-onnx yolov8spose-coco-onnx`
 
 
@@ -114,11 +117,11 @@ For the basics of batch size and the formula `num_instances = aipu_cores / batch
 
 ### Core Allocation Principle
 
-When using **multiple models** (cascaded pipelines), you must allocate AIPU cores between models. Each Metis device has 4 cores total.
+When using **multiple models** (cascaded pipelines), you must allocate AIPU cores between models. Each device has a fixed number of cores: 4 on Metis, 8 on Europa.
 
 **Key principle:**
 
-**Total cores used = Σ(batch_size × num_instances) for each model ≤ 4**
+**Total cores used = Σ(batch_size × num_instances) for each model ≤ cores on the device (4 on Metis, 8 on Europa)**
 
 The number of InferenceWorker threads should match the number of ModelInstances in use at once.
 
@@ -126,13 +129,16 @@ The number of InferenceWorker threads should match the number of ModelInstances 
 
 Core allocation should be based on performance testing. In general, heavier models should have more cores allocated.
 
-**Example allocations for 4 cores:**
+**Example allocations for the 4 cores of a Metis device:**
 
 | Configuration | Stage 1 Cores | Stage 2 Cores | Use Case |
 |--------------|---------------|---------------|----------|
 | Balanced | 2 | 2 | Similar computation time per stage |
 | Detection-heavy | 3 | 1 | Stage 1 processes full images, Stage 2 processes small ROIs |
 | Pose-heavy | 1 | 3 | Few detections per frame, expensive pose detection |
+
+> [!NOTE]
+> The [example script](../../../examples/axruntime/python/axruntime_cascaded_pipeline.py) assumes a Metis device: it rejects a `--stage1-cores` plus `--stage2-cores` total above 4 and does not read `DeviceInfo.subdevice_count`. The same principle applies to the 8 cores of a Europa device, but to allocate more than 4 cores you must raise that limit in your own code.
 
 ### Multi-Model Examples
 
@@ -153,7 +159,7 @@ Core allocation should be based on performance testing. In general, heavier mode
 batch_size = model.inputs()[0].shape[0]
 
 # Determine how many cores to use for this model
-aipu_cores = 2  # For cascaded pipeline, sharing 4 cores between 2 models
+aipu_cores = 2  # For cascaded pipeline, sharing the 4 cores of a Metis device between 2 models
 
 # Calculate number of instances
 num_instances = aipu_cores // batch_size
@@ -179,7 +185,7 @@ instances = [
 1. `num_sub_devices` = batch_size (reserves correct number of sub-devices; a sub-device is another name for a core)
 2. `aipu_cores` = must equal batch_size (allocates L2 resources correctly)
 3. Total cores used = `num_instances × batch_size`
-4. For each model, follow the same pattern shown in [axruntime_yolo11.py](../../../examples/axruntime/python/axruntime_yolo11.py#L356-L384)
+4. For each model, follow the same pattern shown in [`initialize_model()` in axruntime_yolo11.py](../../../examples/axruntime/python/axruntime_yolo11.py#L382-L397)
 
 ---
 
@@ -209,7 +215,7 @@ When Stage 2 processes cropped ROIs, the model outputs are in the **model's inpu
 
 ### Implementation
 
-See [axruntime_cascaded_pipeline.py:415-446](../../../examples/axruntime/python/axruntime_cascaded_pipeline.py#L415-L446) for full implementation:
+See the rescaling block of [`Stage2Pose.process_roi()` in axruntime_cascaded_pipeline.py](../../../examples/axruntime/python/axruntime_cascaded_pipeline.py#L378-L409) for the full implementation:
 
 ```python
 # After Stage 2 postprocessing, but before using coordinates
@@ -247,7 +253,7 @@ Without this rescaling, your Stage 2 outputs will be in the wrong coordinate sys
 
 When Stage 2 processes ROIs, you may get duplicate detections for the same object. Apply NMS (Non-Maximum Suppression) to filter overlapping detections based on IoU (Intersection over Union).
 
-See [axruntime_cascaded_pipeline.py:368-413](../../../examples/axruntime/python/axruntime_cascaded_pipeline.py#L368-L413) for full NMS implementation:
+See the NMS block of [`Stage2Pose.process_roi()` in axruntime_cascaded_pipeline.py](../../../examples/axruntime/python/axruntime_cascaded_pipeline.py#L332-L376) for the full NMS implementation:
 
 ```python
 # After postprocessing, before coordinate rescaling
@@ -291,7 +297,7 @@ if len(boxes) > 0:
 
 1. **CRITICAL: Always rescale Stage 2 outputs** from model space to ROI space
 2. **Apply NMS** when Stage 2 produces multiple overlapping detections
-3. **Validate total cores ≤ 4** before loading models
+3. **Validate total cores ≤ `DeviceInfo.subdevice_count`** (4 on Metis, 8 on Europa) before loading models
 4. **Start with 2+2 core split** and adjust based on profiling
 5. **Use batch_size=1** unless you have specific batching requirements
 6. **Profile each stage** to identify bottlenecks (CPU preprocessing vs inference time)
@@ -313,7 +319,3 @@ if len(boxes) > 0:
 - [Basic Usage Tutorial](basic-usage-tutorial.md) - Core API concepts and batch size fundamentals
 - [Multiple Devices](multiple-devices.md) - Scaling cascaded pipelines across devices
 - [API Reference](../../reference/apis/axruntime-py.md) - Complete API documentation
-
----
-
-**Last Updated**: 2026-02-11

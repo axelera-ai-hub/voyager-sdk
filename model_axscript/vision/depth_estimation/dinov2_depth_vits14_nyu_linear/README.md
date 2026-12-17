@@ -17,7 +17,7 @@ interchangeable in a consumer.
 
 Everything runs as ONE device graph in a single dispatch: the patch-embedding convolution,
 the 12 encoder blocks, the CLS broadcast and channel concatenation, the 4x bilinear upsample,
-the 1x1 convolution to 256 depth bins, the bin normalisation and the bin-centre weighted sum,
+the 1x1 convolution to 256 depth bins, the bin normalization and the bin-center weighted sum,
 and the resize back to the input grid. There is no host-side head and no second model. The
 host does image-processor normalization, an int8 pixel quantize and pad, and nothing else.
 
@@ -35,7 +35,7 @@ and is a different model.
 python -m model_axscript.vision build dinov2_depth_vits14_nyu_linear
 python -m model_axscript.vision run dinov2_depth_vits14_nyu_linear image.jpg
 python -m model_axscript.vision benchmark dinov2_depth_vits14_nyu_linear image.jpg
-python -m model_axscript.vision run dinov2_depth_vits14_nyu_linear image.jpg --device metis-0:2d:0
+python -m model_axscript.vision run dinov2_depth_vits14_nyu_linear image.jpg --device metis-0-2d-0
 ```
 
 `run` prints, per image, the depth range the device predicted and how far it is from the fp

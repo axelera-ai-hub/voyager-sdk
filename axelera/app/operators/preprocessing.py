@@ -16,6 +16,7 @@ from .. import gst_builder, logging_utils
 from ..torch_utils import torch
 from .base import PreprocessOperator, builtin
 from .custom_preprocessing import PermuteChannels
+from .utils import vulkan_option
 
 LOG = logging_utils.getLogger(__name__)
 
@@ -55,11 +56,13 @@ class Crop(PreprocessOperator):
     height: int
 
     def build_gst(self, gst: gst_builder.Builder, stream_idx: str):
-        opencl = gst.getconfig() is not None and gst.getconfig().opencl
+        opencl = gst.getconfig() is not None and gst.getconfig().cl_operators
         lib = "libtransform_roicrop_cl.so" if opencl else "libtransform_roicrop.so"
+        vulkan = vulkan_option(gst) if opencl else ''
         gst.axtransform(
             lib=lib,
-            options=f'left:{self.left};top:{self.top};width:{self.width};height:{self.height}',
+            options=f'left:{self.left};top:{self.top};width:{self.width};height:{self.height}'
+            + vulkan,
         )
 
     def exec_torch(self, image: types.Image) -> types.Image:
@@ -79,8 +82,8 @@ class CenterCrop(PreprocessOperator):
         if self.width <= 0 or self.height <= 0:
             raise ValueError(f"Invalid dimensions for CenterCrop: {self.width}x{self.height}")
         gst.axtransform(
-            lib='transform_centrecropextra.so',
-            options=f'crop_width:{self.width},crop_height:{self.height}',
+            lib='libtransform_centrecropextra.so',
+            options=f'crop_width:{self.width};crop_height:{self.height}',
         )
 
     def exec_torch(self, image: types.Image) -> types.Image:
@@ -180,6 +183,7 @@ class Normalize(PreprocessOperator):
             options=(
                 f'to_tensor:0;mean:{m};std:{s};'
                 f'quant_scale:{float(scale[0])};quant_zeropoint:{float(zero[0])}'
+                + vulkan_option(gst)
             ),
         )
 
@@ -341,11 +345,18 @@ class Resize(PreprocessOperator):
     def build_gst(self, gst: gst_builder.Builder, stream_idx: str):
         # preserve previous behaviour until we have a full gst solution
         w, h = (self.size, self.size) if self.size else (self.width, self.height)
-        if gst.getconfig() is not None and gst.getconfig().opencl:
+        if gst.getconfig() is not None and gst.getconfig().cl_operators:
             lib = 'libtransform_resize_cl.so'
+            vulkan = vulkan_option(gst)
         else:
             lib = 'libtransform_resize.so'
-        gst.axtransform(lib=lib, options=f'width:{w};height:{h};letterbox:0')
+            vulkan = ''
+        if self.interpolation is not InterpolationMode.bilinear:
+            LOG.warning(
+                f"Resize.build_gst does not forward interpolation, so {lib} runs "
+                f"'{self.interpolation.name}' as bilinear"
+            )
+        gst.axtransform(lib=lib, options=f'width:{w};height:{h};letterbox:0' + vulkan)
 
     def exec_torch(self, image: types.Image) -> types.Image:
         if self.half_pixel_centers:

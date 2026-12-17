@@ -5,7 +5,9 @@ endif
 
 # CUDA support is disabled by default
 # To enable CUDA, explicitly set CUDA_AVAILABLE=1
-# Requirements: nvidia GPU (nvidia-smi), cuda toolkit (nvcc), and libcudnn8-dev
+# Requirements: an NVIDIA GPU and driver, and at run time the CUDA 12 runtime libraries
+# (cudart, cublas, cublasLt, curand, cufft) and cuDNN 8 on the library path. The build
+# needs no CUDA toolkit; ONNX Runtime's CUDA provider loads these when a session starts.
 ifndef CUDA_AVAILABLE
   CUDA_AVAILABLE=0
 else
@@ -55,7 +57,14 @@ else
 ifeq ($(ARCH),x86_64)
   ONNX_RUNTIME_ARCH := x64
 else
+ifeq ($(ARCH),riscv64)
+  # No ONNX Runtime release exists for riscv64, so nothing is downloaded.
+  # CMake then uses an ONNX Runtime that the user provides: the
+  # libonnxruntime pkg-config module, or else the default search paths.
+  ONNX_RUNTIME_SYSTEM := 1
+else
   $(error Unsupported architecture: $(ARCH) "$(MACHINE_ARCH)")
+endif
 endif
 endif
 endif
@@ -78,6 +87,9 @@ ONNX_RUNTIME_VERSION := 1.17.1
 ONNX_RUNTIME_BASEDIR := onnxruntime
 # ONNX Runtime comes from Microsoft's NuGet packages, which carry the same binaries as
 # the GitHub release tarballs. The tree under $(ONNX_RUNTIME_DIR) keeps the tarball layout.
+# The build takes the package from Microsoft's feed first and from our Artifactory, which holds
+# an unmodified copy, if that fails; the pinned sha256 checks either copy.
+ONNX_RUNTIME_MIRROR := https://software.axelera.ai/artifactory/axelera-third-party/onnxruntime
 ifeq ($(CUDA_AVAILABLE),1)
   ONNX_RUNTIME_DIRNAME := onnxruntime-$(ONNX_RUNTIME_OS)-$(ONNX_RUNTIME_ARCH)-cuda-$(ONNX_RUNTIME_VERSION)
   ONNX_RUNTIME_PACKAGE := microsoft.ml.onnxruntime.gpu.linux
@@ -93,6 +105,7 @@ else
   ONNX_RUNTIME_INCLUDE := build/native/include
 endif
 ONNX_RUNTIME_NAME := $(ONNX_RUNTIME_PACKAGE).$(ONNX_RUNTIME_VERSION)
+ONNX_RUNTIME_MIRROR_URL := $(ONNX_RUNTIME_MIRROR)/$(ONNX_RUNTIME_NAME).nupkg
 ONNX_RUNTIME_URL := $(ONNX_RUNTIME_FEED)/$(ONNX_RUNTIME_PACKAGE)/$(ONNX_RUNTIME_VERSION)/$(ONNX_RUNTIME_NAME).nupkg
 # NuGet runtime identifier of the library to take from the package.
 ONNX_RUNTIME_RID := $(ONNX_RUNTIME_OS)-$(subst aarch64,arm64,$(ONNX_RUNTIME_ARCH))
@@ -104,18 +117,69 @@ else
   ONNX_RUNTIME_LIB_VERSIONED := libonnxruntime.so.$(ONNX_RUNTIME_VERSION)
 endif
 ONNX_RUNTIME_DIR := $(ONNX_RUNTIME_BASEDIR)/$(ONNX_RUNTIME_DIRNAME)
+ifeq ($(ONNX_RUNTIME_SYSTEM),1)
+  # No bundled ONNX Runtime, so the download rule has nothing to fetch.
+  ONNX_RUNTIME_DIR :=
+endif
 
 CMAKE_CACHE := $(BUILD_DIR)/CMakeCache.txt
+
+# [tracy] AX_ENABLE_TRACY=ON|OFF sets the CMake option of the same name. Left unset,
+# the build keeps what its cache holds. A value that differs from the cache
+# reconfigures and rebuilds (check_cmake_rerun), so switching needs no clobber.
+# The cached value is passed back explicitly when unset, because the --fresh
+# reconfigure of check_cmake_rerun discards the cache and would reset it to OFF.
+CACHED_TRACY := $(shell sed -n 's/^AX_ENABLE_TRACY:BOOL=//p' $(CMAKE_CACHE) 2>/dev/null)
+ifdef AX_ENABLE_TRACY
+  CMAKE_TRACY_FLAG := -DAX_ENABLE_TRACY=$(AX_ENABLE_TRACY)
+else ifneq ($(CACHED_TRACY),)
+  CMAKE_TRACY_FLAG := -DAX_ENABLE_TRACY=$(CACHED_TRACY)
+endif
+# AX_TRACY_NETWORK=ON|OFF sets whether the Tracy client accepts profilers from other
+# hosts (operators/AxTracy.cmake), the same way: sticky, carried across --fresh, and
+# a value that differs from the cache reconfigures, which rebuilds the client.
+CACHED_TRACY_NETWORK := $(shell sed -n 's/^AX_TRACY_NETWORK:BOOL=//p' $(CMAKE_CACHE) 2>/dev/null)
+ifdef AX_TRACY_NETWORK
+  CMAKE_TRACY_FLAG += -DAX_TRACY_NETWORK=$(AX_TRACY_NETWORK)
+else ifneq ($(CACHED_TRACY_NETWORK),)
+  CMAKE_TRACY_FLAG += -DAX_TRACY_NETWORK=$(CACHED_TRACY_NETWORK)
+endif
+# Whether a value passed on the command line differs from the cache.
+TRACY_RECONFIGURE :=
+ifdef AX_ENABLE_TRACY
+  ifneq ($(AX_ENABLE_TRACY),$(CACHED_TRACY))
+    TRACY_RECONFIGURE := 1
+  endif
+endif
+ifdef AX_TRACY_NETWORK
+  ifneq ($(AX_TRACY_NETWORK),$(CACHED_TRACY_NETWORK))
+    TRACY_RECONFIGURE := 1
+  endif
+endif
+# Whether this configure builds with Tracy. Its configure downloads the Tracy source,
+# so it can fail on a machine without network access. That failure must not remove
+# a working install: instead of clobber-it, the build is configured back without
+# Tracy, and lib/ and the onnxruntime download stay.
+TRACY_CONFIGURE := $(filter ON on 1 TRUE true YES yes,$(lastword $(subst =, ,$(filter -DAX_ENABLE_TRACY=%,$(CMAKE_TRACY_FLAG)))))
+define tracy-configure-failed
+	echo "\n*** The configure with AX_ENABLE_TRACY=ON failed, see above. The operators are" && \
+	echo "*** configured back with AX_ENABLE_TRACY=OFF; the installed libraries are left as" && \
+	echo "*** they were. If the Tracy download failed, see docs/tutorials/tracy-profiling.md" && \
+	echo "*** (offline build). If cmake reported missing packages, install them and run" && \
+	echo "*** make operators AX_ENABLE_TRACY=ON again.\n" && \
+	(cd $(BUILD_DIR) && PKG_CONFIG_PATH=$(PKG_CONFIG_PATH) cmake .. -DAX_ENABLE_TRACY=OFF > /dev/null 2>&1 || true)
+endef
 
 define run-cmake
 	mkdir -p $(BUILD_DIR)
 	cd $(BUILD_DIR) && \
-	PKG_CONFIG_PATH=$(PKG_CONFIG_PATH) cmake .. $(1) $(CMAKE_SANITIZER_FLAG) -GNinja -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) \
-		-DCMAKE_INSTALL_PREFIX=$(PREFIX_DIR) -DCMAKE_INSTALL_LIBDIR=lib -DCUDA_AVAILABLE=$(CUDA_AVAILABLE) || \
+	PKG_CONFIG_PATH=$(PKG_CONFIG_PATH) cmake .. $(1) $(CMAKE_SANITIZER_FLAG) $(CMAKE_TRACY_FLAG) $(CMAKE_EXTRA_ARGS) -GNinja -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) \
+		-DCMAKE_INSTALL_PREFIX=$(PREFIX_DIR) -DCMAKE_INSTALL_LIBDIR=lib -DCUDA_AVAILABLE=$(CUDA_AVAILABLE)$(if $(filter 1,$(ONNX_RUNTIME_SYSTEM)), -DONNX_RUNTIME_SYSTEM=1) || \
 		(cd .. && \
+		$(if $(TRACY_CONFIGURE),$(call tracy-configure-failed) && exit 1,\
 		echo "\n*** Some platforms may have different/extra package requirements not covered by SDK installation." && \
 		echo "*** If cmake has reported missing packages you may need to identify and install these separately.\n" && \
-		$(call clobber-it) && exit 1)
+		$(call clobber-it) && exit 1))
 endef
 
 gst_ops_install:  $(BUILD_DIR) $(ONNX_RUNTIME_DIR) $(INSTALL_DIR) | check_cmake_rerun
@@ -131,6 +195,10 @@ check_cmake_rerun:
 ifneq ($(wildcard $(BUILD_DIR)),)
 ifneq (,$(findstring build.ninja older,$(shell ninja -n -d explain -C $(BUILD_DIR) 2>&1)))
 	$(call run-cmake,--fresh)
+endif
+ifneq ($(TRACY_RECONFIGURE),)
+	$(call run-cmake)
+	ninja -C $(BUILD_DIR) install -j $(NINJA_JOBS)
 endif
 endif
 
@@ -156,18 +224,19 @@ ONNX_RUNTIME_STAGE := $(ONNX_RUNTIME_DIRNAME).part
 $(ONNX_RUNTIME_DIR):
 	mkdir -p $(ONNX_RUNTIME_BASEDIR)
 	(cd $(ONNX_RUNTIME_BASEDIR) && rm -rf $(ONNX_RUNTIME_STAGE) && \
-		wget -O $(ONNX_RUNTIME_NAME).nupkg $(ONNX_RUNTIME_URL) && \
+		(wget -O $(ONNX_RUNTIME_NAME).nupkg $(ONNX_RUNTIME_URL) || \
+			wget -O $(ONNX_RUNTIME_NAME).nupkg $(ONNX_RUNTIME_MIRROR_URL)) && \
 		echo "$(ONNX_RUNTIME_SHA256)  $(ONNX_RUNTIME_NAME).nupkg" | $(SHA256SUM) -c - && \
 		mkdir -p $(ONNX_RUNTIME_STAGE)/include && \
-		unzip -q -j $(ONNX_RUNTIME_NAME).nupkg '$(ONNX_RUNTIME_INCLUDE)/*.h' -d $(ONNX_RUNTIME_STAGE)/crlf && \
-		for h in $(ONNX_RUNTIME_STAGE)/crlf/*.h; do \
+		unzip -q -j $(ONNX_RUNTIME_NAME).nupkg '$(ONNX_RUNTIME_INCLUDE)/*' -d $(ONNX_RUNTIME_STAGE)/crlf && \
+		for h in $(ONNX_RUNTIME_STAGE)/crlf/*; do \
 			tr -d '\r' < "$$h" > "$(ONNX_RUNTIME_STAGE)/include/$${h##*/}" || exit 1; done && \
 		rm -rf $(ONNX_RUNTIME_STAGE)/crlf && \
 		unzip -q -j $(ONNX_RUNTIME_NAME).nupkg 'runtimes/$(ONNX_RUNTIME_RID)/native/*' -d $(ONNX_RUNTIME_STAGE)/lib && \
 		mv $(ONNX_RUNTIME_STAGE)/lib/$(ONNX_RUNTIME_LIB) $(ONNX_RUNTIME_STAGE)/lib/$(ONNX_RUNTIME_LIB_VERSIONED) && \
 		ln -s $(ONNX_RUNTIME_LIB_VERSIONED) $(ONNX_RUNTIME_STAGE)/lib/$(ONNX_RUNTIME_LIB) && \
 		unzip -q -j $(ONNX_RUNTIME_NAME).nupkg LICENSE ThirdPartyNotices.txt -d $(ONNX_RUNTIME_STAGE) && \
-		mv $(ONNX_RUNTIME_STAGE) $(ONNX_RUNTIME_DIRNAME)) || (cd .. && $(call clobber-it) && exit 1)
+		mv $(ONNX_RUNTIME_STAGE) $(ONNX_RUNTIME_DIRNAME)) || ($(call clobber-it) && exit 1)
 	ln -snf $(ONNX_RUNTIME_DIRNAME) onnxruntime/onnxruntime
 	mkdir -p lib
 	for lib in onnxruntime/onnxruntime/lib/*; do ln -snf "../$${lib}" lib; done

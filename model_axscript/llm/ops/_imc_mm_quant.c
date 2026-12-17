@@ -28,16 +28,21 @@
 // no scalar broadcast on that path); sb is already one value per lane and needs no
 // expansion.
 
-// The generated kernel enables the AI core's data cache (ecall_dcache_enable)
-// and the fp32 operands arrive by DMA, which writes L1 without invalidating
-// that cache. Every batch element stages at the SAME L1 offsets, so lines left
-// resident from the previous element shadow the DMA's new data. Measured: one
-// matmul of a 128-batch wrong about once per 10,000, always via the per-COLUMN
-// scales -- the column absmax is the first pass over b, reads a few stale rows,
-// and then evicts them itself, so the quantize pass that follows reads b
-// correctly and only inherits the bad scale. Hence scales off by 0.75x to 1.52x
-// (a max reduction cannot come out LOW over correct data) and qb wrong in
-// exactly the columns whose scale is wrong.
+// KEPT AGAINST enable_dcache=True, which is no longer the default -- see
+// AxModelConfig. The bareloader leaves the AI core's data cache off and only
+// codegen turns it on, so with the flag off none of the below can happen and
+// this walk is dead weight. It stays because it is cheap and the flag can come
+// back.
+//
+// With the cache on: the fp32 operands arrive by DMA, which writes L1 without
+// invalidating it. Every batch element stages at the SAME L1 offsets, so lines
+// left resident from the previous element shadow the DMA's new data. Measured:
+// one matmul of a 128-batch wrong about once per 10,000, always via the
+// per-COLUMN scales -- the column absmax is the first pass over b, reads a few
+// stale rows, and then evicts them itself, so the quantize pass that follows
+// reads b correctly and only inherits the bad scale. Hence scales off by 0.75x
+// to 1.52x (a max reduction cannot come out LOW over correct data) and qb wrong
+// in exactly the columns whose scale is wrong.
 //
 // Invalidating is what is needed, not ordering: ecall_fence() before the first
 // read and after the last store both measured no change in the rate.

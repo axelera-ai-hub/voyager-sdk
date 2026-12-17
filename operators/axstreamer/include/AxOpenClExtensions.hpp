@@ -26,6 +26,8 @@ cl_mem clCreateBufferWithProperties(cl_context context, const cl_mem_properties 
 #endif
 
 #include "AxDataInterface.h"
+#include "AxGpuWraps.hpp"
+#include "AxVulkanCompute.hpp"
 
 #include <memory>
 #include <span>
@@ -217,6 +219,17 @@ bool can_import_dmabuf(const cl_extensions &extensions);
 // accept-path for the dmabuf-import capability alongside the string check.
 bool device_supports_dmabuf_import(cl_platform_id platform, cl_device_id device);
 
+// True for a driver that claims dma_buf import but segfaults in clEnqueueNDRangeKernel
+// on any imported dma_buf: Intel's OpenCL before 26.14 (26.09.37435.1 crashes,
+// 26.14.37833.4 does not). Takes CL_PLATFORM_NAME and CL_DRIVER_VERSION.
+bool dmabuf_import_crashes_driver(
+    const std::string &platform_name, const std::string &driver_version);
+
+// True when the kernels can run in half precision: CL_DEVICE_HALF_FP_CONFIG
+// reports it is not emulated in software, and the platform (CL_PLATFORM_NAME)
+// can build the fp16 kernels.
+bool fp16_usable(cl_device_fp_config half_fp_config, const std::string &platform_name);
+
 bool can_import_va(const cl_extensions &extensions);
 
 int get_device_id(cl_platform_id platform, cl_device_id *device_id, cl_uint *num_devices,
@@ -237,6 +250,13 @@ struct opencl_buffer {
   //  executing.
   void *mapped{ nullptr };
   std::vector<void *> gst_memories{};
+  //  Vulkan imports of `data`, kept for as long as the memory is; see
+  //  ax_utils::GpuWraps. Whoever frees `data` resets this first.
+  std::unique_ptr<ax_utils::GpuWraps> gpu_wraps = std::make_unique<ax_utils::GpuWraps>();
+  //  Vulkan dispatches still reading or writing `data`, the counterpart of
+  //  `event`. Whoever reads or writes `data` finishes them first, and whoever
+  //  frees it or returns it to a pool clears this first, which waits for them.
+  ax_utils::VkPendingList vk_pending{};
 };
 
 //  Wraps opencl_buffer pointers for multi-plane formats when planes arrive in

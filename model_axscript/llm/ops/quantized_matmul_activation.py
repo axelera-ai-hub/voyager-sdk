@@ -1261,8 +1261,8 @@ class QuantizedMatMulActivation(ScriptOp):
                                 luts,
                                 n_luts,
                                 method,
-                                tmp.buffer,
-                                acc_lut.buffer,
+                                tmp,
+                                acc_lut,
                             )
                             dpu_stream.push(A.cast(regs[3], out_dtype))
 
@@ -1441,8 +1441,8 @@ class QuantizedMatMulActivation(ScriptOp):
                                 luts,
                                 n_luts,
                                 method,
-                                tmp.buffer,
-                                acc_lut.buffer,
+                                tmp,
+                                acc_lut,
                             )
                             regs[4] = A.cast(ifd1_stream.pop(), "float18x64")  # q_scale
                             regs[5] = A.cast(ifd1_stream.pop(), "float18x64")  # q_zp

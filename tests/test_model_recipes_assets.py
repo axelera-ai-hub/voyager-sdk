@@ -96,7 +96,9 @@ def test_fetch_reports_missing_s3_asset(tmp_path: Path):
     message = str(caught.value)
     assert 's3://axelera-model-card/missing.pt2' in message
     assert 'not be published yet' in message
-    assert 'axzoo export <config> --publish' in message
+    # A recipe runs on a customer's machine too, where the publish step does not exist.
+    assert 'AXZOO_ENDPOINT' in message
+    assert '--publish' not in message
 
 
 def test_fetch_reports_missing_boto3_for_s3_asset(tmp_path: Path):

@@ -20,7 +20,7 @@ def _sorted(elements):
 def _get_gst():
     Gst = pytest.importorskip("gi.repository.Gst")
     if not Gst.is_initialized():
-        Gst.init(None)
+        Gst.init([])
     return Gst
 
 
@@ -225,6 +225,21 @@ def test_handle_pair_validation():
             cached_meta.get_instance('task1', pair_validation.PairValidationMeta).results[1],
             embeddings2,
         )
+
+
+def test_gststream_stop_clears_loop_before_feeders_send_eos():
+    # The feeders end the stream with EOS; with loop still set axinferencenet would rewind
+    with patch.object(gst.GstStream, '__init__', return_value=None):
+        stream = gst.GstStream()
+    order = []
+    stream.pipeline = MagicMock()
+    agg = stream.pipeline.get_by_name.return_value
+    agg.set_property.side_effect = lambda *args: order.append(args)
+    stream._stop_event = MagicMock(**{'set.side_effect': lambda: order.append('stop')})
+    stream._handlers = {0: MagicMock()}
+    with patch.object(gst, 'Gst'), patch.object(gst.gst_helper, 'set_state_and_wait'):
+        stream.stop()
+    assert order == [('loop', False), 'stop']
 
 
 def test_gstpipe_loop_with_pair_validation():

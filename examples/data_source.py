@@ -17,8 +17,8 @@ from axelera.app.stream import create_inference_stream
 
 NETWORK = "yolov8s-coco"
 SOURCES = [
-    config.env.framework / "media/traffic1_720p.mp4",
-    config.env.framework / "media/traffic2_720p.mp4",
+    config.env.framework / "media/h265/traffic1_720p.mp4",
+    config.env.framework / "media/h265/traffic2_720p.mp4",
 ]
 
 TITLE = "Axelera Python Data Reader Example"

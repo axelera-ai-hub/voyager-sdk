@@ -6,17 +6,20 @@ The artifact is compiled locally, not downloaded.
 
 DINOv2-small is a headless ViT backbone, so its `task` is `feature_extraction` (it emits
 embeddings, not labels); downstream heads (segmentation, depth, detection, ...) are separate
-cards under their own task, reusing this backbone. The device recipe is the DINOv2
-implementation under `model_axscript/llm/models/dino/`, reached through this family's
-`EncoderSource` seam (`model_axscript/vision/shared/`), so this package is a configuration
-and the seams its driver calls, and nothing else.
+cards under their own task, reusing this backbone. The card builds through axten
+(`implementation="dinov2-axten"`): `model_axscript/vision/shared/axten_encoder.py` hands the
+upstream module to `axelera.compiler.axten`, which matches and lowers it. Setting
+`implementation="dinov2-metis"` builds the DINOv2 implementation under
+`model_axscript/llm/models/dino/` instead, reached through this family's `EncoderSource` seam
+(`model_axscript/vision/shared/`). Either way this package is a configuration and the seams its
+driver calls, and nothing else.
 
 ## How it is compiled (AxScript, ALTO-direct)
 
 The whole model - patch-embedding conv, the 12 identical encoder blocks, and the final
-LayerNorm - is authored as ONE device graph and runs in a single `_run_graph` dispatch
+LayerNorm - is authored as ONE device graph and runs in a single `run_graph` dispatch
 (pixels -> last_hidden_state). The host does only image-processor normalization, an int8 pixel
-quantize + pad, and an output slice. It reuses the LLM device op stack (int8 matmul + dequant,
+quantize, and an output slice. It reuses the LLM device op stack (int8 matmul + dequant,
 scaled-dot-product attention, GELU LUT) without any autoregressive-decoder machinery (no KV
 cache, no causal mask, no RoPE, no token embedding / lm_head). Two pieces the decoder-LLM path
 lacks and this block adds:
@@ -26,7 +29,8 @@ lacks and this block adds:
 - **bidirectional attention**: `QuantSDPA` is called with `attn_mask=None` (full attention over
   all patches); the device analogue is an all-zero mask. DINOv2's token count (num_patches + 1
   CLS) is not a multiple of 64, so the sequence is padded to a multiple and the padded key
-  columns are masked out with an additive `-127` sentinel (`_MASK_NEG`).
+  columns are masked out with an additive `-127` sentinel. axten does both inside its kernel
+  builder; the in-tree builder pads on the host and ships the mask (`_MASK_NEG`) in the artifact.
 
 ## How to build and run it
 
@@ -37,7 +41,7 @@ the run device never recompiles:
 python -m model_axscript.vision build dinov2-vits14                # compile the artifact
 python -m model_axscript.vision run dinov2-vits14 image.jpg        # build if needed, then extract features
 python -m model_axscript.vision benchmark dinov2-vits14 image.jpg  # + ms / fps
-python -m model_axscript.vision run dinov2-vits14 image.jpg --device metis-0:2d:0  # a named device
+python -m model_axscript.vision run dinov2-vits14 image.jpg --device metis-0-2d-0  # a named device
 ```
 
 Calibration uses the GPU automatically (`--cal-device cpu` to force CPU) on real natural images
@@ -56,12 +60,13 @@ returns, and the refusal prints it.
 
 ## Bring your own weights (upstream is pluggable)
 
-HuggingFace is the DEFAULT upstream, not a hard requirement. Weight sourcing lives behind
+Hugging Face is the DEFAULT upstream, not a hard requirement. Weight sourcing lives behind
 `vision/shared/source.py::EncoderSource`; `vision/shared/hf.py::HFSource` is one
 implementation. To bring the same
-ViT architecture from a different upstream (torchvision, a local checkpoint, our export + SoT
-flow), implement `EncoderSource` (load the fp reference, its processor, its per-block config, and
-map its weights into `reference.DinoV2Model`) and pass it as `EncoderConfig(source=...)`. The
+ViT architecture from a different upstream (torchvision, a local checkpoint, a weight you
+exported), implement `EncoderSource` (load the fp reference, its processor, its per-block config, and,
+for the in-tree builder, map its weights into `reference.DinoV2Model`) and pass it as
+`EncoderConfig(source=...)`. The
 on-chip recipe (the torch fake-quant reference + the ALTO graph) is unchanged; only where the fp
 weights come from differs. `repo_id` stays the identity used for naming / `meta.json`.
 

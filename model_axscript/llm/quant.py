@@ -9,6 +9,8 @@ orchestration for post-training-quantizing a decoder LLM.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from contextlib import contextmanager
 import enum
 import math
 
@@ -35,8 +37,13 @@ class ActivationObserver(nn.Module):
     codes (the per-channel part comes from SmoothQuant). FAKE_QUANT does a
     quantize-dequantize round-trip; DISABLED (default) is a no-op; OBSERVE tracks
     running min/max and, when num_features is given, a per-input-channel abs_max
-    for SmoothQuant.
+    for SmoothQuant. per_channel promotes those channel stats to the quantizer's own
+    range, so the scale is per feature instead of per tensor.
     """
+
+    #: The (scale, zero_point) _frozen_quantization holds for a pass. A class attribute, so an
+    #: observer unpickled without __init__ reads None too.
+    _frozen_qparams = None
 
     def __init__(
         self,
@@ -44,6 +51,7 @@ class ActivationObserver(nn.Module):
         symmetric: bool = True,
         *,
         num_features: int | None = None,
+        per_channel: bool = False,
         pinned_zero: bool | None = None,
         signed_full_range: bool | None = None,
         eps: float = 1e-12,
@@ -85,6 +93,21 @@ class ActivationObserver(nn.Module):
             self.channel_abs_max = None
             self.channel_min = None
             self.channel_max = None
+        # per_channel makes those stats the QUANTIZER's range rather than SmoothQuant
+        # input, giving one scale per feature. Only legal with a pinned zero point: a
+        # per-channel zero point would not factor out of a matmul that reduces over a
+        # DIFFERENT axis, which is the only situation this is used in (V in P@V).
+        self.per_channel = per_channel
+        if per_channel:
+            if num_features is None:
+                raise ValueError("per_channel quantization needs num_features")
+            if not self.pinned_zero:
+                raise ValueError("per_channel quantization needs a pinned zero point")
+            if calib_method != "minmax":
+                raise ValueError(
+                    "per_channel quantization needs calib_method='minmax'; a percentile "
+                    "clip reads one global histogram and cannot give a per-channel range"
+                )
         # Histogram over [hist_lo, hist_hi] for percentile calibration (HIST pass).
         self.register_buffer("hist", torch.zeros(n_bins), persistent=False)
         self.register_buffer("hist_lo", torch.zeros(()), persistent=False)
@@ -109,7 +132,17 @@ class ActivationObserver(nn.Module):
         return torch.maximum(self.min_val.abs(), self.max_val.abs())
 
     def qparams(self) -> tuple[torch.Tensor, torch.Tensor]:
-        """Static (scale, zero_point) from the observed min/max (or percentile clip)."""
+        """Static (scale, zero_point) from the observed min/max (or percentile clip).
+
+        Shaped [num_features] when per_channel, else scalar. The per-channel scale
+        broadcasts against the last axis, which is what makes _fake_quant work unchanged.
+        Returns the pair _frozen_quantization holds while this observer is still in
+        FAKE_QUANT; an observer switched to another mode inside a hold derives its own.
+        """
+        if self._frozen_qparams is not None and self.mode is QuantMode.FAKE_QUANT:
+            return self._frozen_qparams
+        if self.per_channel:
+            return self._range_to_qparams(self.channel_min, self.channel_max)
         if self.calib_method == "percentile" and float(self.hist.sum()) > 0:
             a = (100.0 - self.percentile) / 100.0
             lo = self._hist_quantile(a)
@@ -261,11 +294,25 @@ class RangeObserver(nn.Module):
         self.max_val.fill_(float("-inf"))
         self.num_batches.zero_()
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, valid: torch.Tensor | None = None) -> torch.Tensor:
+        """Returns x; while recording, folds the range of its ``valid`` elements (all of
+        them when ``valid`` is None or selects none) into the running min/max.
+
+        The selection is reduced on the device: indexing x by ``valid`` would wait for the
+        GPU on every call to learn the result's size.
+        """
+        if valid is not None and valid.shape != x.shape:
+            raise ValueError(f"valid mask shape {tuple(valid.shape)} != input {tuple(x.shape)}")
         if self.recording:
             xd = x.detach()
-            self.min_val = torch.minimum(self.min_val, xd.min().to(self.min_val.dtype))
-            self.max_val = torch.maximum(self.max_val, xd.max().to(self.max_val.dtype))
+            if valid is None:
+                lo, hi = xd.min(), xd.max()
+            else:
+                valid = valid | ~valid.any()  # none selected: record the whole input
+                lo = torch.where(valid, xd, math.inf).min()
+                hi = torch.where(valid, xd, -math.inf).max()
+            self.min_val = torch.minimum(self.min_val, lo.to(self.min_val.dtype))
+            self.max_val = torch.maximum(self.max_val, hi.to(self.max_val.dtype))
             self.num_batches += 1
         return x
 
@@ -292,10 +339,53 @@ def record_lut_ranges(module: nn.Module, calibration) -> None:
     """
     reset_lut_ranges(module)
     set_lut_recording(module, True)
-    with torch.no_grad():
-        for batch in calibration:
-            module(batch)
-    set_lut_recording(module, False)
+    try:
+        with torch.no_grad(), _frozen_quantization(module):
+            for batch in calibration:
+                module(batch)
+    finally:
+        set_lut_recording(module, False)
+
+
+#: Marks an attribute _frozen_quantization found unset, so its exit removes it again.
+_UNSET = object()
+
+
+@contextmanager
+def _frozen_quantization(module: nn.Module):
+    """Derive each fake-quant scale once for the body instead of in every forward.
+
+    Nothing in a forward changes a FAKE_QUANT observer's statistics or a QuantLinear's
+    weight, so every forward would rederive the same tensors. Holding each observer's
+    (scale, zero_point) and each weight's per-row scale saves about a dozen kernel launches
+    per observer and a reduction over every weight per forward; the forward still divides,
+    rounds and clamps the weight with the held scale, so its result is the same tensor bit
+    for bit and the only memory held is one scale per output row. Observers in any other
+    mode are left alone. Whatever an enclosing hold set is put back on exit, also when the
+    body or the setup raises.
+
+    Nothing inside the body may change a weight or an observer's statistics: a QuantLinear
+    keeps dividing by the scale held at setup, and so does any observer that is still in
+    FAKE_QUANT. An observer switched to another mode derives its scale again.
+    """
+    held = []  # (owner, attribute, the value it had before)
+    try:
+        for m in module.modules():
+            if isinstance(m, ActivationObserver) and m.mode is QuantMode.FAKE_QUANT:
+                attr, value = "_frozen_qparams", m.qparams()
+            elif isinstance(m, QuantLinear) and m.weight_quant:
+                attr, value = "_frozen_weight_scale", m.row_scales()
+            else:
+                continue
+            held.append((m, attr, m.__dict__.get(attr, _UNSET)))
+            setattr(m, attr, value)
+        yield
+    finally:
+        for m, attr, previous in reversed(held):
+            if previous is _UNSET:
+                m.__dict__.pop(attr, None)
+            else:
+                setattr(m, attr, previous)
 
 
 #: Elements of a weight that quantization arithmetic will materialise at once. Past this,
@@ -372,6 +462,13 @@ class QuantLinear(nn.Module):
         # not be checkpointed, and this keeps it out of HF state-dict loading.
         self.smoothing_enabled = False
         self.register_buffer("smooth_scale", torch.ones(in_features), persistent=False)
+        #: Quantize the input per row (token) with its own absmax / 127 instead of the static
+        #: scale, once fake-quantized. Opt in with enable_per_token_input.
+        self.per_token_input = False
+
+    #: The per-row weight scale _frozen_quantization holds for a pass; a class attribute, so
+    #: a layer unpickled without __init__ reads None too.
+    _frozen_weight_scale = None
 
     @property
     def weight_qmax(self) -> int:
@@ -386,11 +483,21 @@ class QuantLinear(nn.Module):
         abs_max = self.weight[rows].detach().abs().amax(dim=1, keepdim=True)
         return (abs_max / self.weight_qmax).clamp_min(self.eps)
 
+    def row_scales(self) -> torch.Tensor:
+        """weight_scale in the weight's dtype, as the fake-quant multiplies by it, built in
+        row bands so the temporaries stay bounded."""
+        return torch.cat(
+            [self.weight_scale(band).to(self.weight.dtype) for band in row_bands(self.weight)]
+        )
+
     def _quantized_weight(self, rows: slice = slice(None)) -> torch.Tensor:
         weight = self.weight[rows]
         if not self.weight_quant:
             return weight
-        scale = self.weight_scale(rows).to(weight.dtype)
+        if self._frozen_weight_scale is not None:
+            scale = self._frozen_weight_scale[rows]
+        else:
+            scale = self.weight_scale(rows).to(weight.dtype)
         q = torch.clamp(torch.round(weight / scale), -self.weight_qmax, self.weight_qmax)
         return q * scale
 
@@ -409,7 +516,15 @@ class QuantLinear(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.smoothing_enabled:
             x = x / self.smooth_scale
-        x = self.act_observer(x)
+        # getattr: AxQLinear is made by swapping the class of a built module, so it may predate
+        # the attribute.
+        if (
+            getattr(self, "per_token_input", False)
+            and self.act_observer.mode is QuantMode.FAKE_QUANT
+        ):
+            x = self._quantize_rows(x)
+        else:
+            x = self.act_observer(x)
         # See row_bands: a vocabulary-sized head cannot be fake-quantized in one shot on a
         # calibration GPU. Banding leaves the quantization unchanged, though the result is
         # not bitwise equal to the one-shot path -- float32 F.linear picks different kernels
@@ -421,6 +536,35 @@ class QuantLinear(nn.Module):
         for band in bands:
             out[..., band] = F.linear(x, self._quantized_weight(band))
         return out
+
+    def _quantize_rows(self, x: torch.Tensor) -> torch.Tensor:
+        """Symmetric int8 per row: s = absmax / 127, codes clamped to [-127, 127].
+
+        The row scale in the kernel's units (the input after the exported static quantize
+        multiplier, 1 / act_scale) is recorded in ``row_scale``: it is the range the device's
+        reciprocal LUT spans (models.qwen3.multicore_impl.DOWN_ROW_SCALE_SITE).
+        """
+        s = (x.abs().amax(dim=-1, keepdim=True) / 127.0).clamp_min(self.eps)
+        self.row_scale(s / self.act_observer.qparams()[0].reshape(()).to(s.dtype))
+        return torch.clamp(torch.round(x / s), -127, 127) * s
+
+
+def enable_per_token_input(module: nn.Module, suffix: str = "mlp.down_proj") -> list[str]:
+    """Quantize the input of every QuantLinear whose path ends in ``suffix`` per token
+    (QuantLinear.per_token_input). Returns the paths. May run at any time: calibration still
+    fits the static scale, which the kernel uses as a plain multiplier before the per-row
+    quantize, and the row-scale range is recorded by record_lut_ranges."""
+    changed = []
+    for name, layer in module.named_modules():
+        if (
+            isinstance(layer, QuantLinear)
+            and name.endswith(suffix)
+            and not getattr(layer, "per_token_input", False)
+        ):
+            layer.per_token_input = True
+            layer.row_scale = RangeObserver("reciprocal")
+            changed.append(name)
+    return changed
 
 
 class PerChannelActivationObserver(ActivationObserver):
@@ -592,21 +736,37 @@ def apply_smooth_quant(
     set of activation quant params; the grouping is the caller's responsibility.
     """
     for group in groups:
-        # Shared per-channel activation max across members; elementwise max to be safe.
-        act_max = None
-        weight_max = None
-        for layer in group:
-            cam = layer.act_observer.channel_abs_max
-            if cam is None or int(layer.act_observer.num_batches.item()) == 0:
-                raise RuntimeError("calibrate before smooth_quant (no activation stats)")
-            wm = layer.weight.detach().abs().amax(dim=0)  # [in_features]
-            act_max = cam if act_max is None else torch.maximum(act_max, cam)
-            weight_max = wm if weight_max is None else torch.maximum(weight_max, wm)
-        s = (
-            act_max.clamp_min(eps).pow(alpha) / weight_max.clamp_min(eps).pow(1 - alpha)
-        ).clamp_min(eps)
+        s = smooth_quant_scale(group, alpha=alpha, eps=eps)
         for layer in group:
             layer.apply_smoothing(s)
+
+
+def smooth_quant_scale(
+    group: list[QuantLinear], alpha: float = 0.8, eps: float = 1e-5
+) -> torch.Tensor:
+    """The per-input-channel SmoothQuant factor for one input-sharing group.
+
+    Split out from apply_smooth_quant so a caller can compute the factors WITHOUT folding
+    them: a streaming quantizer applies them to one checkpoint tensor at a time and never
+    holds a smoothed copy of the model (see axq.quantize_checkpoint).
+
+    The weight max is taken a band of output rows at a time. A max needs no accumulator,
+    so banding it is exact, and it keeps a vocabulary-sized head from materializing its own
+    abs() -- 2.4 GB at a 27B lm_head.
+    """
+    act_max = None
+    weight_max = None
+    for layer in group:
+        cam = layer.act_observer.channel_abs_max
+        if cam is None or int(layer.act_observer.num_batches.item()) == 0:
+            raise RuntimeError("calibrate before smooth_quant (no activation stats)")
+        for band in row_bands(layer.weight):
+            wm = layer.weight[band].detach().abs().amax(dim=0)  # [in_features]
+            weight_max = wm if weight_max is None else torch.maximum(weight_max, wm)
+        act_max = cam if act_max is None else torch.maximum(act_max, cam)
+    return (
+        act_max.clamp_min(eps).pow(alpha) / weight_max.clamp_min(eps).pow(1 - alpha)
+    ).clamp_min(eps)
 
 
 def smooth_qk(module: nn.Module, alpha: float = 0.5, eps: float = 1e-5) -> None:
@@ -654,18 +814,54 @@ def set_calibration_method(
     return n
 
 
+#: Tokens per lm_head slice during calibration. The head's logits are (tokens x vocab)
+#: and Qwen3.5's vocab is 248320, so at fp32 a 512-token window is 0.47 GB -- larger than
+#: a third of an 0.8B model, and the whole of what --calib-batch multiplies (measured
+#: 0.48 / 1.91 / 3.81 GB of transient at batch 1 / 4 / 8).
+_HEAD_CHUNK = 64
+
+
+def _calibration_forward(module: nn.Module, batch) -> None:
+    """One calibration forward, without materialising the whole logits tensor.
+
+    The head is still RUN -- its ActivationObserver watches its INPUT, and
+    `export_linear_quant_params` exports every QuantLinear including this one, so skipping
+    it would silently ship an uncalibrated head. But nothing reads the logits, so off the
+    host the sequence is fed through in slices and each slice's output dropped. The
+    observer sees exactly the same values either way: it reduces over the input, and both
+    the min/max and the histogram passes are order-independent.
+    """
+    backbone = getattr(module, "model", None)
+    head = getattr(module, "lm_head", None)
+    if backbone is None or head is None:
+        module(batch)
+        return
+    out = backbone(batch)
+    hidden = out[0] if isinstance(out, (tuple, list)) else getattr(out, "last_hidden_state", out)
+    # Slicing bounds the logits tensor on a calibration GPU, and costs one pass over the
+    # vocabulary-sized weight per slice: at 248320x4096 the 16 slices of a 1024-token
+    # window measured 25.6s against 0.33s for the single call, 62% of the whole
+    # calibration pass. The host has room for the logits, so it takes the window whole.
+    chunk = hidden.shape[-2] if hidden.device.type == "cpu" else _HEAD_CHUNK
+    for i in range(0, hidden.shape[-2], chunk):
+        head(hidden[..., i : i + chunk, :])
+
+
 def calibrate(module: nn.Module, calibration) -> None:
     """Run calibration through module in OBSERVE mode (resetting first).
 
     Percentile observers get a second HIST pass: the OBSERVE pass fixes each one's
     histogram range to its min/max, then HIST accumulates the distribution so qparams
     can clip the tails at the requested percentile.
+
+    Observers are reset and driven on the WHOLE module; only the head's output is
+    chunked -- see ``_calibration_forward``.
     """
     reset_observers(module)
     set_quant_mode(module, QuantMode.OBSERVE)
     with torch.no_grad():
         for batch in calibration:
-            module(batch)
+            _calibration_forward(module, batch)
     hist_obs = [
         o
         for o in module.modules()
@@ -678,7 +874,181 @@ def calibrate(module: nn.Module, calibration) -> None:
             o.mode = QuantMode.HIST
         with torch.no_grad():
             for batch in calibration:
-                module(batch)
+                _calibration_forward(module, batch)
+
+
+#: Candidate scales of a searched input range, as fractions of its calibrated min/max.
+CLIP_RATIOS = (1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2)
+
+
+class CalibrationBatches(list):
+    """A calibration list whose entries may stack several samples, carrying beside each entry
+    the original index of each of its rows (``rows[e][r]``), so a reader can find a sample
+    whatever the stacking (generate._stack). Survives ``list()`` in quantize_model by being
+    read before it."""
+
+    def __init__(self, entries, rows):
+        super().__init__(entries)
+        self.rows = list(rows)
+
+    def replace(self, entries) -> "CalibrationBatches":
+        """The same stacking over new entries (the entries moved to a device)."""
+        return CalibrationBatches(entries, self.rows)
+
+
+def _search_rows(calibration, samples: int, rows_of=None) -> list:
+    """``samples`` calibration rows spread evenly over the samples, each as a batch of one.
+
+    The rows are ordered by their original sample index (``rows_of``, from
+    CalibrationBatches), so the same samples are picked, and run alone, whatever calib_batch
+    stacked them into. Without it, the list order is the sample order. An entry that is not a
+    [batch, ...] tensor (a dict of inputs) counts as one row.
+    """
+    rows = []
+    for entry, batch in enumerate(calibration):
+        stacked = isinstance(batch, torch.Tensor) and batch.dim() >= 2
+        for r in range(batch.shape[0] if stacked else 1):
+            index = rows_of[entry][r] if rows_of is not None else len(rows)
+            rows.append((index, entry, r if stacked else None))
+    if not rows:
+        return []
+    rows = [(entry, r) for _, entry, r in sorted(rows)]
+    picks = torch.linspace(0, len(rows) - 1, min(samples, len(rows))).round().long().unique()
+    out = []
+    for i in picks.tolist():
+        entry, r = rows[i]
+        batch = calibration[entry]
+        out.append(batch if r is None else batch[r : r + 1])
+    return out
+
+
+def search_input_clip(
+    module: nn.Module,
+    calibration,
+    linears: Sequence[QuantLinear],
+    *,
+    ratios: Sequence[float] = CLIP_RATIOS,
+    samples: int = 64,
+    rows_of=None,
+) -> list[float]:
+    """Scale each linear's calibrated input range by the ratio that minimises its output error.
+
+    A min/max range is sized by the largest values the calibration ever saw. When a few values
+    are far above the rest (the first-token values of a SwiGLU output, which down_proj takes),
+    that grid rounds most other values to the zero point. For every candidate ratio c the
+    linear's input is fake-quantized on [c * min, c * max] and its weight as in its forward, and
+    the error is the mean over tokens of |out - ref|^2 / |ref|^2 against the fp output, over
+    ``samples`` calibration rows spread evenly over the set (_search_rows): each token weighs
+    the same, so the few clipped values cost only their own tokens, and a token's |ref|^2 is
+    floored at 1e-4 of its batch's mean so a near-zero output cannot decide the choice. The
+    ranges must be final (after smoothing), and it runs once: a second call would clip the
+    clipped range again. Observer modes are restored. Returns the chosen ratio per linear.
+    """
+    if not linears:
+        return []
+    if any(getattr(layer, "input_clip_searched", False) for layer in linears):
+        raise RuntimeError("search_input_clip already applied; it must run only once")
+    errors = {layer: torch.zeros(len(ratios), dtype=torch.float64) for layer in linears}
+
+    def measure(layer, inputs):
+        x = inputs[0].detach().reshape(-1, inputs[0].shape[-1]).float()
+        if layer.smoothing_enabled:
+            x = x / layer.smooth_scale.float()
+        observer = layer.act_observer
+        weight = layer.weight.detach().float()
+        w_scale = layer.weight_scale().float()  # the per-row grid the forward uses
+        quantized_weight = (
+            torch.clamp(torch.round(weight / w_scale), -layer.weight_qmax, layer.weight_qmax)
+            * w_scale
+        )
+        ref = F.linear(x, weight)
+        norm = ref.pow(2).sum(-1)
+        norm = norm.clamp_min(max(1e-4 * float(norm.mean()), 1e-30))
+        for i, c in enumerate(ratios):
+            scale, zero_point = observer._range_to_qparams(
+                observer.min_val * c, observer.max_val * c
+            )
+            out = F.linear(
+                observer._fake_quant(x, scale.float(), zero_point.float()), quantized_weight
+            )
+            errors[layer][i] += float(((out - ref).pow(2).sum(-1) / norm).sum())
+
+    modes = {o: o.mode for o in module.modules() if isinstance(o, ActivationObserver)}
+    set_quant_mode(module, QuantMode.DISABLED)  # the fp forward, as in calibration
+    handles = [layer.register_forward_pre_hook(measure) for layer in linears]
+    try:
+        with torch.no_grad():
+            for batch in _search_rows(calibration, samples, rows_of):
+                _calibration_forward(module, batch)
+    finally:
+        for handle in handles:
+            handle.remove()
+        for observer, mode in modes.items():
+            observer.mode = mode
+    chosen = []
+    for layer in linears:
+        c = ratios[int(torch.argmin(errors[layer]))]
+        layer.act_observer.min_val = layer.act_observer.min_val * c
+        layer.act_observer.max_val = layer.act_observer.max_val * c
+        layer.input_clip_searched = True
+        chosen.append(c)
+    return chosen
+
+
+def clip_input_range_linears(module: nn.Module) -> list[QuantLinear]:
+    """The clip sites with the clip enabled whose input is a static min/max per-tensor range.
+
+    A clip site is a linear whose ``clip_site`` is set (each SwiGLU down_proj); its clip is on
+    only once ``set_input_clip`` enables it. An AxQ linear (``axq_enabled`` present) quantizes
+    on its own scheme and is left out, as is a percentile or per-channel observer, whose range
+    is not a min/max to scale.
+    """
+    if not isinstance(module, nn.Module):
+        return []
+    return [
+        m
+        for m in module.modules()
+        if isinstance(m, QuantLinear)
+        and getattr(m, "clip_site", False)
+        and getattr(m, "clip_input_range", False)
+        and not hasattr(m, "axq_enabled")
+        and m.act_observer.calib_method == "minmax"
+        and not m.act_observer.per_channel
+    ]
+
+
+def set_input_clip(module: nn.Module, enabled: bool) -> int:
+    """Turn the input clip of every clip site under module on or off; returns the site count.
+
+    A build calls it through ``apply_down_proj_clip``, which resolves the architecture's
+    declared default and GenerationConfig.clip_down_proj.
+    """
+    count = 0
+    for m in module.modules() if isinstance(module, nn.Module) else ():
+        if isinstance(m, QuantLinear) and getattr(m, "clip_site", False):
+            m.clip_input_range = bool(enabled)
+            count += 1
+    return count
+
+
+def exclude_input_clip(module: nn.Module) -> None:
+    """Remove every clip site under module for good: a vision or audio tower built from a text
+    decoder's layers is never clipped, whatever a build enables."""
+    for m in module.modules():
+        if isinstance(m, QuantLinear):
+            m.clip_site = False
+            m.clip_input_range = False
+
+
+def apply_down_proj_clip(module: nn.Module, architecture: str, setting: bool | None) -> bool:
+    """Enable or disable the down_proj clip of a loaded model before it is quantized: the
+    architecture's declared default (shared.config.CLIP_DOWN_PROJ_ON_BY_DEFAULT) when
+    ``setting`` is None, else ``setting``. Returns whether it is on."""
+    from .shared.config import clip_down_proj_enabled
+
+    enabled = clip_down_proj_enabled(architecture, setting)
+    set_input_clip(module, enabled)
+    return enabled
 
 
 def _smoothed_observers(module: nn.Module) -> list:
@@ -704,6 +1074,7 @@ def quantize_model(
     groups: list[list[QuantLinear]] | None = None,
     smooth_alpha: float | None = 0.8,
     qk_alpha: float | None = 0.5,
+    clip_searched: Sequence[QuantLinear] | None = None,
 ) -> None:
     """Calibrate and enable W8A8 (+ SmoothQuant / QK-smoothing) in one call.
 
@@ -711,10 +1082,13 @@ def quantize_model(
     smooth_alpha/groups, attention via qk_alpha; each skipped when its
     alpha is None or nothing is smoothable), re-calibrate on the smoothed
     activations, then switch to fake-quant. groups is the input-sharing
-    grouping (per-layer singletons when None).
+    grouping (per-layer singletons when None). clip_searched names linears whose
+    final input range is then clipped by search_input_clip; None (the default) means every
+    clip site whose clip is enabled (clip_input_range_linears), and () turns the clip off.
 
     Must run on a freshly-loaded model — the smoothing folds are one-shot.
     """
+    rows_of = getattr(calibration, "rows", None)  # CalibrationBatches: the sample of each row
     calibration = list(calibration)
     if groups is None:
         groups = [[m] for m in module.modules() if isinstance(m, QuantLinear)]
@@ -742,4 +1116,7 @@ def quantize_model(
                 observer.rescale_from_channels(scale)
         else:
             calibrate(module, calibration)  # per-tensor scales must see smoothed inputs
+    if clip_searched is None:
+        clip_searched = clip_input_range_linears(module)
+    search_input_clip(module, calibration, clip_searched, rows_of=rows_of)
     enable_w8a8(module)

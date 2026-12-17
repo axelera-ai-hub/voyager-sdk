@@ -2,6 +2,7 @@
 import argparse
 import builtins
 import contextlib
+import dataclasses
 import os
 from pathlib import Path
 import shlex
@@ -198,10 +199,89 @@ def test_hardware_caps_detect(vaapi, opencl, opengl, avails, exp_vaapi, exp_open
     with patch.object(utils, 'is_vaapi_available', return_value='vaapi' in avails):
         with patch.object(utils, 'is_opencl_available', return_value='opencl' in avails):
             with patch.object(utils, 'is_opengl_available', return_value='opengl' in avails):
-                got = _caps(vaapi, opencl, opengl).detect_caps()
+                with patch.object(utils, 'is_vulkan_available', return_value=False):
+                    with patch.object(utils, 'opencl_unavailable_reason', return_value=''):
+                        got = _caps(vaapi, opencl, opengl).detect_caps()
 
     exp = _caps(exp_vaapi, exp_opencl, exp_opengl)
+    exp.vulkan = config.HardwareEnable.disable
     assert got == exp
+
+
+@pytest.mark.parametrize(
+    "args, avails, exp_opencl, exp_vulkan",
+    [
+        ('', 'opencl|vulkan', 'enable', 'disable'),
+        ('', 'vulkan', 'disable', 'enable'),
+        ('', 'opencl', 'enable', 'disable'),
+        ('', '', 'disable', 'disable'),
+        ('--enable-vulkan', 'opencl|vulkan', 'enable', 'enable'),
+        ('--enable-vulkan', 'vulkan', 'disable', 'enable'),
+        ('--enable-vulkan', 'opencl', 'Vulkan was enabled', None),
+        ('--enable-vulkan', '', 'Vulkan was enabled', None),
+        ('--enable-vulkan --enable-opencl', 'opencl|vulkan', 'enable', 'enable'),
+        ('--enable-vulkan --enable-opencl', 'vulkan', 'OpenCL was enabled', None),
+        ('--enable-opencl', 'opencl|vulkan', 'enable', 'disable'),
+        ('--enable-opencl', 'vulkan', 'OpenCL was enabled', None),
+        ('--disable-opencl', 'opencl|vulkan', 'disable', 'enable'),
+        ('--disable-vulkan', 'vulkan', 'disable', 'disable'),
+        ('--disable-opencl --disable-vulkan', 'opencl|vulkan', 'disable', 'disable'),
+    ],
+)
+def test_hardware_caps_vulkan_priority(args, avails, exp_opencl, exp_vulkan):
+    parser = argparse.ArgumentParser()
+    config.HardwareCaps.add_to_argparser(parser)
+    caps = config.HardwareCaps.from_parsed_args(parser.parse_args(shlex.split(args)))
+    caps = dataclasses.replace(caps, vaapi=config.HardwareEnable.disable)
+    reason = '' if 'opencl' in avails else 'No OpenCL platforms found'
+    with patch.object(utils, 'is_opencl_available', return_value='opencl' in avails):
+        with patch.object(utils, 'opencl_unavailable_reason', return_value=reason):
+            with patch.object(utils, 'is_vulkan_available', return_value='vulkan' in avails):
+                if exp_vulkan is None:
+                    with pytest.raises(RuntimeError, match=exp_opencl):
+                        caps.detect_caps()
+                    return
+                got = caps.detect_caps()
+                #  Resolved caps are resolved again, and round-trip through as_argv.
+                assert got.detect_caps() == got
+    assert got.opencl == getattr(config.HardwareEnable, exp_opencl)
+    assert got.vulkan == getattr(config.HardwareEnable, exp_vulkan)
+    assert got.cl_operators == (exp_opencl == 'enable' or exp_vulkan == 'enable')
+
+
+@pytest.mark.parametrize(
+    "args, avails, warned",
+    [
+        ('', '', True),
+        ('--disable-opencl', '', True),
+        ('', 'opencl', False),
+        ('', 'vulkan', False),
+        ('--disable-vulkan', '', False),
+    ],
+)
+def test_hardware_caps_warns_when_vulkan_is_missing_too(caplog, args, avails, warned):
+    parser = argparse.ArgumentParser()
+    config.HardwareCaps.add_to_argparser(parser)
+    caps = config.HardwareCaps.from_parsed_args(parser.parse_args(shlex.split(args)))
+    caps = dataclasses.replace(caps, vaapi=config.HardwareEnable.disable)
+    with patch.object(utils, 'is_opencl_available', return_value='opencl' in avails):
+        with patch.object(utils, 'is_vulkan_available', return_value='vulkan' in avails):
+            caps.detect_caps()
+    assert ('Vulkan compute is not available either' in caplog.text) == warned
+
+
+@pytest.mark.parametrize("args, exp_vulkan", [('', 'disable'), ('--enable-vulkan', 'enable')])
+def test_hardware_caps_picks_a_software_vulkan_only_when_asked(args, exp_vulkan):
+    #  lavapipe runs the kernels on the CPU, so detection passes over it.
+    parser = argparse.ArgumentParser()
+    config.HardwareCaps.add_to_argparser(parser)
+    caps = config.HardwareCaps.from_parsed_args(parser.parse_args(shlex.split(args)))
+    caps = dataclasses.replace(caps, vaapi=config.HardwareEnable.disable)
+    software_only = lambda hardware_only=False: not hardware_only
+    with patch.object(utils, 'is_opencl_available', return_value=False):
+        with patch.object(utils, 'is_vulkan_available', side_effect=software_only):
+            got = caps.detect_caps()
+    assert got.vulkan == getattr(config.HardwareEnable, exp_vulkan)
 
 
 NETWORK_YAML = yaml_parser.NetworkYamlInfo()
@@ -336,10 +416,25 @@ DEFAULT_BUILD_ROOT = Path('/some_build_root')
         ),
         ('yolo dataset', dict(cl_platform='auto', enable_opencl=config.HardwareEnable.detect)),
         (
+            # Any platform-name substring is accepted; the C++ resolves it.
+            'yolo dataset --cl-platform="Portable Computing Language"',
+            dict(
+                cl_platform='Portable Computing Language',
+                enable_opencl=config.HardwareEnable.enable,
+            ),
+        ),
+        (
             'yolo dataset --cl-platform=intel --disable-opencl',
             dict(cl_platform='intel', enable_opencl=config.HardwareEnable.disable),
         ),
+        (
+            # Forcing OpenCL here would override the Vulkan request.
+            'yolo dataset --cl-platform=intel --enable-vulkan',
+            dict(cl_platform='intel', enable_opencl=config.HardwareEnable.detect),
+        ),
         ('yolo dataset --show-stats', dict(show_stats=True)),
+        ('yolo dataset', dict(show_device_log=True)),
+        ('yolo dataset --no-show-device-log', dict(show_device_log=False)),
         ('yolo dataset --show-stats --pipe=torch', dict(show_stats=False)),
         ('yolo dataset --aipu-cores=1', dict(aipu_cores=1)),
         ('yolo dataset --pipe=torch-aipu', dict(aipu_cores=1)),
@@ -1219,3 +1314,18 @@ def test_fullscreen_is_not_resolved_when_not_given():
     with patch.object(config, '_window_size') as window_size:
         parser.parse_args([])
     window_size.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    'flag, expected',
+    [
+        ([], config.Board.none),
+        (['--board=pcie'], config.Board.pcie),
+        (['--board=110m'], config.Board.m2),
+        (['--board=europa'], config.Board.europa),
+    ],
+)
+def test_inference_board_reaches_system_config(flag, expected):
+    parser = config.create_inference_argparser(NETWORK_YAML)
+    args = parser.parse_args(['yolo', 'fakevideo', *flag])
+    assert config.SystemConfig.from_parsed_args(args).board is expected

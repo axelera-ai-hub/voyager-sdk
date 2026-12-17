@@ -95,13 +95,27 @@ _BUNDLED = False
 #: Each name is both the package and the reference module inside it (`lfm2/lfm2.py`), and the
 #: MODULE is what gets imported: the package registers nothing, so a caller that wants a
 #: device kernel calls `implementation.register_kernels` and never reaches torch.
+#:
+#: The names are the framework's model families, named by release where Qwen reuses one HF
+#: architecture: `qwen3.5` is HF `qwen3_5` (dense); `qwen3.8` is the same HF architecture
+#: with the 27B's loading defaults and the AxQ policy; `qwen3.6` is HF `qwen3_5_moe`
+#: (Qwen3.5 with a MoE MLP). The `-axq8` names are their AxQ8-quantized forms. They are not
+#: renamed because artifacts and quantized bundles record them and load by them. A
+#: checkpoint's `model_type` resolves to the plain family (`qwen3_5` -> `qwen3.5`,
+#: `qwen3_5_moe` -> `qwen3.6`), see `architecture_for_model_type`.
 _BUNDLED_ARCHITECTURES = (
     "domyn",
+    "domyn_edge",
     "lfm2",
     "lfm2vl",
+    "lfm3",
+    "lfm3vl",
     "llama",
+    "ministral3",
     "qwen3",
     "qwen3_5",
+    "qwen3_6",
+    "qwen3_8",
     "qwen3vl",
     "smolvlm2",
 )
@@ -124,8 +138,12 @@ def register_architectures() -> None:
         return
     _BUNDLED = True
     import importlib
+    import importlib.util
 
     for name in _BUNDLED_ARCHITECTURES:
+        # Skipped when the export left the family out, as `register_kernels` does.
+        if importlib.util.find_spec(f"{__package__}.{name}") is None:
+            continue
         importlib.import_module(f"{__package__}.{name}.{name}")
 
 
@@ -135,3 +153,38 @@ def get_architecture(name: str) -> LLMArchitecture:
         return _REGISTRY[name]
     except KeyError:
         raise KeyError(f"unknown architecture {name!r}; registered: {sorted(_REGISTRY)}") from None
+
+
+def _folded(name: str) -> str:
+    return name.replace("_", "").replace(".", "").replace("-", "")
+
+
+#: HF ``model_type`` values whose family is registered under a release name, not a respelling.
+_MODEL_TYPE_FAMILIES = {"qwen3_5_moe": "qwen3.6"}
+
+
+def architecture_for_model_type(model_type: str) -> str:
+    """The registered architecture a checkpoint's HF ``model_type`` names.
+
+    A type in `_MODEL_TYPE_FAMILIES` maps through that table. Otherwise the two spellings differ
+    only in separators: ``qwen3_5`` registers as ``qwen3.5``, and Domyn Edge's ``domynedge`` as
+    ``domyn_edge``. So the names are compared with every ``_``, ``.`` and ``-`` removed, and the
+    match must be unique.
+    """
+    register_architectures()
+    if model_type in _MODEL_TYPE_FAMILIES:
+        name = _MODEL_TYPE_FAMILIES[model_type]
+        if name not in _REGISTRY:
+            raise KeyError(
+                f"unknown architecture {name!r} for model_type {model_type!r}; "
+                f"registered: {sorted(_REGISTRY)}"
+            )
+        return name
+    matches = [name for name in _REGISTRY if _folded(name) == _folded(model_type)]
+    if len(matches) != 1:
+        raise KeyError(
+            f"unknown architecture for model_type {model_type!r}"
+            f"{' (ambiguous: ' + ', '.join(sorted(matches)) + ')' if matches else ''}; "
+            f"registered: {sorted(_REGISTRY)}"
+        )
+    return matches[0]

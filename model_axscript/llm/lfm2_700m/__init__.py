@@ -17,6 +17,10 @@ from pathlib import Path
 
 MODEL_TAG = "lfm2-700m"
 
+# The licence the checkpoint's publisher states (the card's `license`).
+LICENSE = "lfm1.0"
+# Licence file: https://huggingface.co/LiquidAI/LFM2-700M/blob/86f49fc9a3800c3a325b7320bde179c318062583/LICENSE
+
 
 def make_config(artifact_dir, cal_device: str = ""):
     """Per-model build+run config (implementation, checkpoint, context length).

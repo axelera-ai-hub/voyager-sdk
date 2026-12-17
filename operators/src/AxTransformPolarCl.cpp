@@ -1,14 +1,21 @@
 // Copyright Axelera AI, 2025
 #include <array>
+#include <filesystem>
+#include <fstream>
+#include <set>
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
+#include "AxClKernels.hpp"
 #include "AxDataInterface.h"
 #include "AxLog.hpp"
 #include "AxMeta.hpp"
 #include "AxOpUtils.hpp"
 #include "AxOpenCl.hpp"
+
+#include <optional>
 #include "AxUtils.hpp"
+#include "AxVulkanFrame.hpp"
 
 
 class CLPolarTransform;
@@ -28,102 +35,32 @@ struct polar_properties {
   std::unique_ptr<CLPolarTransform> polar_transform;
 };
 
-const char *polar_transform_kernel = R"##(
-
-#undef M_PI
-#define M_PI 3.14159265358979323846f
-
-float2 polar_to_cartesian(float start_angle, float rho, float theta, float center_x, float center_y, float max_radius, int linear_polar)
+//  The same kernel in GLSL, for the Vulkan compute path. Polar samples
+//  bilinear at a coordinate found by mapping between cartesian and polar
+//  space, in either direction and in either a linear or a semi-log radius.
+std::string
+build_glsl_kernel_source(AxVideoFormat in_format, AxVideoFormat out_format,
+    int num_planes, bool has_fp16)
 {
-    if (linear_polar) {
-        // Linear polar mapping
-        rho = rho * max_radius;
-    } else {
-        // Semi-log polar mapping
-        rho = exp(rho * log(max_radius + 1.0f)) - 1.0f;
-    }
+  const auto input = ax_utils::get_glsl_input_details(
+      in_format, ax_utils::Interpolation::bilinear, num_planes);
+  const auto output = ax_utils::get_glsl_output_details(in_format, out_format,
+      /*normalized=*/false);
 
-    float x = center_x + rho * cos(theta-start_angle);
-    float y = center_y + rho * sin(theta-start_angle);
-
-    return (float2)(x, y);
+  std::string src = ax_utils::get_glsl_kernel_utils(has_fp16);
+  src += ax_utils::get_glsl_buffer_declarations(in_format, num_planes);
+  src += ax_utils::get_glsl_params_block(in_format, num_planes, ax_cl_kernels::polar_glsl_params);
+  //  The OpenCL leaves the image description's crop at zero and passes fill 0.
+  src += ax_utils::get_glsl_image_description({ "p.image_dims.x", "p.image_dims.y" });
+  src += ax_utils::get_glsl_common_utils();
+  src += input.input_params;
+  src += output.input_params;
+  src += ax_cl_kernels::polar_glsl;
+  src += input.sampler;
+  src += output.sampler;
+  src += "}\n";
+  return src;
 }
-
-float2 cartesian_to_polar(float start_angle, float x, float y, float center_x, float center_y, float max_radius, int linear_polar)
-{
-    float dx = x - center_x;
-    float dy = y - center_y;
-
-    float rho = sqrt(dx * dx + dy * dy);
-    float theta = atan2(dy, dx);
-    theta -= start_angle;
-
-    // Normalize theta to [0, 2*PI]
-    if (theta < 0.0f) theta += 2.0f * (float)M_PI;
-
-    if (linear_polar) {
-        // Linear polar mapping
-        rho = rho / max_radius;
-    } else {
-        // Semi-log polar mapping
-        rho = log(rho + 1.0f) / log(max_radius + 1.0f);
-    }
-
-    return (float2)(rho, theta);
-}
-
-
-float2 transform_coordinates(int row, int col, int in_width, int in_height, int out_width, int out_height,
-                           float center_x, float center_y, float max_radius, int inverse, int linear_polar,
-                           float start_angle, int rotate180) {
-    float2 src_coords;
-    if (!inverse) {
-        // Polar to Cartesian (unwrap polar image back to cartesian)
-        float rho = (float)row / (float)(out_height - 1);
-        float theta = (float)col / (float)(out_width - 1) * 2.0f * (float)M_PI;
-        if (rotate180) {
-          rho = 1.0f - rho;
-          theta += (float)M_PI;
-          if (theta >= 2.0f * (float)M_PI) theta -= 2.0f * (float)M_PI;
-        }
-        src_coords = polar_to_cartesian(start_angle, rho, theta, center_x * in_width, center_y * in_height, max_radius, linear_polar);
-    } else {
-        // Cartesian to Polar (wrap cartesian image to polar)
-        float x = (float)col;
-        float y = (float)row;
-        float2 polar = cartesian_to_polar(start_angle, x, y, center_x * out_width, center_y * out_height, max_radius,  linear_polar);
-
-        // Map polar coordinates to output space
-        float rho_norm = polar.x;
-        float theta_norm = polar.y / (2.0f * (float)M_PI);
-
-        src_coords.x = theta_norm * (in_width - 1);
-        src_coords.y = rho_norm * (in_height - 1);
-
-        if (rotate180) {
-            // Rotate input coordinates by 180 degrees
-            src_coords.x = in_width - 1 - src_coords.x;
-            src_coords.y = in_height - 1 - src_coords.y;
-        }
-    }
-    return src_coords;
-}
-
-__kernel void polar_transform(%s__global %s *out, int4 image_dims,
-                        int4 strides, int4 offsets, float center_x, float center_y, float max_radius, int inverse, int linear_polar, float start_angle, int rotate180,
-                        float16 color_matrix) {
-
-    const int col = get_global_id(0);
-    const int row = get_global_id(1);
-    if (row >= image_dims.w || col >= image_dims.z) {
-      return;
-    }
-    float2 corrected = transform_coordinates(row, col, image_dims.x, image_dims.y, image_dims.z, image_dims.w,
-                           center_x, center_y, max_radius, inverse, linear_polar,
-                           start_angle, rotate180);
-    image_description img = { .image_dims = image_dims, .strides = strides, .offsets = offsets };
-    uchar fill = 0;
-)##";
 
 using ax_utils::buffer_details;
 using ax_utils::CLProgram;
@@ -134,7 +71,9 @@ class CLPolarTransform
 
   public:
   CLPolarTransform(opencl_details *context, Ax::Logger &logger)
-      : program("", context, logger)
+      : cl_context(context ? std::optional<ax_utils::opencl_details>(*context) : std::nullopt),
+        cl_logger(logger),
+        vk_frames(logger, "polar_cl")
   {
   }
 
@@ -156,8 +95,6 @@ class CLPolarTransform
   ax_utils::CLProgram::ax_kernel build_kernel(ax_utils::CLProgram &program,
       AxVideoFormat in_format, AxVideoFormat out_format, int flip_type, int num_planes)
   {
-    std::string kernel_code = polar_transform_kernel;
-
     auto input_details = ax_utils::get_input_details(
         in_format, ax_utils::Interpolation::bilinear, num_planes);
     auto output_details = ax_utils::get_output_details(in_format, out_format);
@@ -166,10 +103,10 @@ class CLPolarTransform
     const auto &output_code = output_details.sampler;
     const auto &sampler_code = input_details.sampler;
 
-    auto n = snprintf(nullptr, 0, kernel_code.c_str(),
+    auto n = snprintf(nullptr, 0, ax_cl_kernels::polar,
         input_details.input_params.c_str(), out_type.c_str());
     std::vector<char> buffer(n + 1);
-    snprintf(buffer.data(), buffer.size(), kernel_code.c_str(),
+    snprintf(buffer.data(), buffer.size(), ax_cl_kernels::polar,
         input_details.input_params.c_str(), out_type.c_str());
     auto final_kernel = std::string(buffer.data());
 
@@ -177,7 +114,7 @@ class CLPolarTransform
     final_kernel += output_code;
     final_kernel = ax_utils::get_kernel_utils(flip_type, program.has_fp16()) + final_kernel;
 
-    return program.build_kernel_from_source(final_kernel, "polar_transform");
+    return program.build_kernel_from_source(final_kernel, ax_cl_kernels::polar_name);
   }
 
 
@@ -192,37 +129,90 @@ class CLPolarTransform
   int run(const buffer_details &in, const buffer_details &out, const polar_properties &prop)
   {
     auto num_planes = ax_utils::get_num_planes(in);
-    auto converter = get_converter(program, in.format, out.format, num_planes);
     bool start_flush = prop.downstream_supports_opencl == 0;
-    auto outbuf = program.create_buffer(out, CL_MEM_WRITE_ONLY | CL_MEM_USE_HOST_PTR);
     cl_float max_radius = prop.max_radius;
     if (max_radius == 0.0f) {
       max_radius = calculate_max_radius(in, prop.center_x, prop.center_y);
     }
     cl_int4 image_dims = { in.width, in.height, out.width, out.height };
-    auto ri = ax_utils::prepare_run_inputs(program, in, out, num_planes);
-    program.set_kernel_args(converter, 0, ri.in_bufs, *outbuf, image_dims,
+
+    if (auto frame = vk_frames.frame(in, out)) {
+      auto &vk_kernel = frame->program->build_kernel_from_source(
+          build_glsl_kernel_source(
+              in.format, out.format, num_planes, frame->program->has_fp16()),
+          "main");
+      const auto color_matrix
+          = ax_utils::get_color_conversion_matrix(in.format, out.format);
+      frame->program->set_kernel_args(vk_kernel, 0, frame->in, frame->out, image_dims,
+          ax_utils::build_strides(in, out), ax_utils::build_offsets(in, out, num_planes),
+          static_cast<cl_float>(prop.center_x),
+          static_cast<cl_float>(prop.center_y), max_radius,
+          static_cast<cl_int>(prop.inverse), static_cast<cl_int>(prop.linear_polar),
+          static_cast<cl_float>(prop.start_angle), static_cast<cl_int>(prop.rotate180),
+          ax_utils::VkProgram::Mat34Rows{ color_matrix.s });
+      ax_utils::dispatch_vulkan(*frame->program, vk_kernel, out.width, out.height, in, out);
+      return 0;
+    }
+
+    //  Everything below this point builds or touches OpenCL, so it all sits
+    //  after the Vulkan decision: on a machine with no OpenCL device, asking
+    //  for one is fatal rather than merely wasteful.
+    auto converter = get_converter(cl(), in.format, out.format, num_planes);
+    auto outbuf = cl().create_buffer(out, CL_MEM_WRITE_ONLY | CL_MEM_USE_HOST_PTR);
+    auto ri = ax_utils::prepare_run_inputs(cl(), in, out, num_planes);
+    cl().set_kernel_args(converter, 0, ri.in_bufs, *outbuf, image_dims,
         ri.strides, ri.offsets, static_cast<cl_float>(prop.center_x),
         static_cast<cl_float>(prop.center_y), max_radius,
         static_cast<cl_int>(prop.inverse), static_cast<cl_int>(prop.linear_polar),
         static_cast<cl_float>(prop.start_angle),
         static_cast<cl_int>(prop.rotate180), ri.color_matrix);
-    return run_kernel(program, converter, in, out, ri.in_bufs[0], outbuf, start_flush);
+    return run_kernel(cl(), converter, in, out, ri.in_bufs[0], outbuf, start_flush);
+  }
+
+  //  The `vulkan` property: how a pipeline asks this operator to run its
+  //  kernel on Vulkan rather than OpenCL.
+  void request_vulkan(bool requested)
+  {
+    vk_frames.request(requested);
+  }
+
+  bool can_use_dmabuf() const
+  {
+    //  Asked during caps negotiation, before any frame. With Vulkan requested
+    //  it must not build an OpenCL device to answer; the Vulkan device does.
+    return vk_frames.requested() ? ax_utils::vulkan_compute_can_import_dmabuf() :
+                                   cl().can_use_dmabuf();
+  }
+
+  //  Built on first OpenCL use, never at construction: a run whose every frame
+  //  goes to Vulkan must work on a box that has no OpenCL device at all, and
+  //  CLProgram's constructor needs one.
+  ax_utils::CLProgram &cl() const
+  {
+    if (!cl_program) {
+      cl_program.emplace("", cl_context ? &*cl_context : nullptr, cl_logger);
+    }
+    return *cl_program;
   }
 
   private:
-  CLProgram program;
+  //  A copy, not the caller's pointer: the handle behind it is destroyed when
+  //  initialisation returns, while the device may not be built until the
+  //  first frame that needs one.
+  mutable std::optional<ax_utils::opencl_details> cl_context;
+  Ax::Logger &cl_logger;
+  mutable std::optional<ax_utils::CLProgram> cl_program;
+  ax_utils::VulkanFrames vk_frames;
   int error{};
   ax_utils::KernelCache kernel_cache;
 };
-
 
 extern "C" const std::unordered_set<std::string> &
 allowed_properties()
 {
   static const std::unordered_set<std::string> allowed_properties{ "center_x",
     "center_y", "max_radius", "inverse", "linear_polar", "format", "width",
-    "height", "size", "start_angle", "rotate180" };
+    "height", "size", "start_angle", "rotate180", "vulkan" };
   return allowed_properties;
 }
 
@@ -253,6 +243,8 @@ init_and_set_static_properties_with_context(
 
   prop->polar_transform = std::make_unique<CLPolarTransform>(
       static_cast<opencl_details *>(context), logger);
+  prop->polar_transform->request_vulkan(
+      Ax::get_property(input, "vulkan", "polar_static_properties", false));
   if (prop->size > 0 && (prop->width > 0 || prop->height > 0)) {
     throw std::runtime_error("You must provide only one of width/height or size");
   }
@@ -344,6 +336,9 @@ query_supports(Ax::PluginFeature feature, const polar_properties *prop, Ax::Logg
 {
   if (feature == Ax::PluginFeature::opencl_buffers) {
     return 1;
+  }
+  if (feature == Ax::PluginFeature::dmabuf_buffers) {
+    return prop->polar_transform->can_use_dmabuf();
   }
   return 0;
 }

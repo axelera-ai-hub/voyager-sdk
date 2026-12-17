@@ -10,7 +10,9 @@
 #include "AxOpenCl.hpp"
 #include "AxStreamerUtils.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
@@ -21,6 +23,7 @@
 #include <queue>
 #include <unordered_map>
 #include <vector>
+#include "AxTracy.hpp" // [tracy] no-op unless AX_ENABLE_TRACY
 
 
 namespace Ax
@@ -38,6 +41,7 @@ struct Frame : public CompletedFrame {
 
   // these are used in the low latency inference mode only
   uint64_t global_frame_idx{ 0 };
+  int batch_slot{ 0 };
   bool inference_ready{ false };
   std::shared_ptr<BatchedBuffer> inf_batched_input;
   std::shared_ptr<BatchedBuffer> inf_batched_output;
@@ -82,6 +86,10 @@ class Operator
 
   virtual bool supports_dmabuf() const = 0;
 
+  virtual bool passes_dmabuf_through() const = 0;
+
+  virtual void downstream_supports_dmabuf(bool) = 0;
+
   virtual ~Operator() = default;
 
   Ax::Logger &logger;
@@ -93,16 +101,29 @@ class Operator
 class OperatorList
 {
   public:
+  // [tracy] `phase` is "pre" or "post". Exactly two OperatorList instances exist
+  // (pre_ops / post_ops), so the phase is already implicit in which one you are
+  // looking at - this just makes it visible in a trace, on the thread label.
   explicit OperatorList(Logger &logger, LatencyCallback log_latency,
       Ax::DataInterfaceAllocator &default_alloc, Ax::DataInterfaceAllocator &null_alloc,
-      std::vector<std::unique_ptr<Ax::Plugin>> &&plugins);
+      std::vector<std::unique_ptr<Ax::Plugin>> &&plugins, const char *phase);
 
   AxDataInterface compile(const AxDataInterface &input, int batch_size,
       std::function<void(std::unique_ptr<Ax::Frame>)> release_frame);
 
-  void set_last_allocator(int batch_size, DataInterfaceAllocator &allocator)
+  void set_last_allocator(int batch_size, DataInterfaceAllocator &allocator, bool dmabuf_downstream)
   {
     operators.back()->set_allocator(batch_size, allocator);
+    operators.back()->downstream_supports_dmabuf(dmabuf_downstream);
+    //  A last op that hands a dma_buf on unchanged lets the op before it write
+    //  the model input itself, when that op can write a dma_buf.
+    if (dmabuf_downstream && batch_size == 1 && operators.size() > 1
+        && operators.back()->passes_dmabuf_through()) {
+      auto &before = operators[operators.size() - 2];
+      if (before->supports_dmabuf()) {
+        before->set_allocator(batch_size, allocator);
+      }
+    }
   }
 
   BlockingQueue<std::unique_ptr<Ax::Frame>> &input_queue()
@@ -120,6 +141,9 @@ class OperatorList
     for (auto &q : links) {
       q.stop();
     }
+    // With the queues stopped each thread returns after its current execute(), so a
+    // stopped list leaves nothing running that uses the logger or the frame pool.
+    threads.clear();
   }
 
   bool supports_opencl_buffers()
@@ -142,6 +166,16 @@ class OperatorList
   LatencyCallback log_latency;
   Ax::DataInterfaceAllocator &default_alloc;
   Ax::DataInterfaceAllocator &null_alloc;
+  // [tracy] "pre" or "post"; only used to label threads. [[maybe_unused]]
+  // because with Tracy disabled AX_TRACY_THREAD_NAME discards its arguments,
+  // leaving this member written but never read - which clang's -Wall reports as
+  // -Wunused-private-field and this tree compiles with -Werror. GCC has no such
+  // warning, so a GCC-only check would not catch it. The attribute is clang-only
+  // in turn: GCC 11 ignores it on a data member and warns (-Werror=attributes).
+#if defined(__clang__)
+  [[maybe_unused]]
+#endif
+  const char *phase_;
   std::deque<BlockingQueue<std::unique_ptr<Ax::Frame>>> links;
   std::vector<std::unique_ptr<Operator>> operators;
   struct OpCallParams {
@@ -216,8 +250,8 @@ class AxInferenceNet : public InferenceNet
 {
   public:
   AxInferenceNet(Ax::LoadedInferenceNetProperties &&properties,
-      AxAllocationContext *context, Ax::Logger &logger,
-      InferenceDoneCallback done_callback, LatencyCallback latency_callback);
+      AxAllocationContext *context, Ax::Logger &logger, InferenceDoneCallback done_callback,
+      LatencyCallback latency_callback, InferenceFactory make_inference);
 
   void push_new_frame(std::shared_ptr<void> &&buffer,
       const AxVideoInterface &video, MetaMap &axmetamap, int stream_id) override;
@@ -402,6 +436,10 @@ class TransformOp : public Ax::Operator
                            .opencl_buffers = supports_opencl(),
                            .dmabuffers = supports_dmabuf(),
                        });
+        //  A frame after the end of input starts a new batch: this one is
+        //  unmapped, and a dma_buf's views are null once it is.
+        out_buf.reset();
+        current_batch = 0;
       }
       return input;
     }
@@ -512,6 +550,17 @@ class TransformOp : public Ax::Operator
         { { "downstream_supports_opencl", supports ? "1" : "0" } });
   }
 
+  bool passes_dmabuf_through() const override
+  {
+    return plugin.query_supports(PluginFeature::dmabuf_passthrough);
+  }
+
+  void downstream_supports_dmabuf(bool supports) override
+  {
+    plugin.set_dynamic_properties(
+        { { "downstream_supports_dmabuf", supports ? "1" : "0" } });
+  }
+
   bool consumes_frames() const override
   {
     return false;
@@ -595,6 +644,15 @@ class InPlaceOp : public Ax::Operator
   {
     return false;
   }
+
+  bool passes_dmabuf_through() const override
+  {
+    return false;
+  }
+
+  void downstream_supports_dmabuf(bool) override
+  {
+  }
   Ax::InPlace &plugin;
 };
 
@@ -666,6 +724,15 @@ class DecodeOp : public Ax::Operator
     return false;
   }
 
+  bool passes_dmabuf_through() const override
+  {
+    return false;
+  }
+
+  void downstream_supports_dmabuf(bool) override
+  {
+  }
+
   private:
   Ax::Decode &plugin;
   Ax::DataInterfaceAllocator &allocator;
@@ -721,9 +788,24 @@ Ax::OperatorList::operator_thread(
   auto &input_queue = links[which];
   auto &output_queue = links[which + 1];
   auto &op = *operators[which];
+  // [tracy] EVERY pre- and post-processing operator runs on its own thread here,
+  // queue-linked. Naming the thread "[pre] <operator>" makes each row
+  // self-identifying AND groups the two halves of the pipeline visually, so the
+  // zones below need no dynamic names. Tracy COPIES the thread name
+  // (tracy_malloc+memcpy in TracySystem.cpp), so a temporary std::string is safe --
+  // unlike zone names, which are kept by pointer. The order keeps the pre stages
+  // above the runtime rows and the post stages below, each in pipeline position.
+  AX_TRACY_THREAD_NAME(Ax::tracy_thread_label(phase_, op.name()).c_str(),
+      Ax::tracy_thread_order(phase_, which));
   auto previous_frame = std::unique_ptr<Ax::Frame>{};
   while (true) {
-    auto frame = input_queue.wait_one();
+    // [tracy] Blocking wait for upstream work. A LONG zone here means this stage
+    // is starved (the pipeline is not keeping it fed); a short one means it is the
+    // bottleneck. This is the primary overlap signal for the vision path.
+    auto frame = [&] {
+      AX_ZONE(WAIT, "[gst] wait_one");
+      return input_queue.wait_one();
+    }();
     if (!frame) {
       return;
     }
@@ -734,6 +816,11 @@ Ax::OperatorList::operator_thread(
     if (frame->end_of_input) {
       //  Here we just flush any pending frames and then send on the
       //  EOS/Gap frame
+      // [tracy] Instrumented separately from the steady-state branch below: this is
+      // the path a pipeline hangs on at shutdown, where the two pushes below can
+      // block on a full depth-1 queue. Without a zone here the operator row simply
+      // stops, hiding the one stall that is hardest to diagnose.
+      AX_ZONE(PIPELINE, "[gst] flush (end of input)");
       auto out = op.execute({}, {}, 0, 1, meta_map);
       log_throughput(op.name(), now, frame->latency_start);
       if (out) {
@@ -746,8 +833,23 @@ Ax::OperatorList::operator_thread(
       const auto &video = frame->video;
       auto subframe_index = frame->subframe_index;
       auto number_of_subframes = frame->number_of_subframes;
-      auto out = op.execute(video, std::move(frame->op_input), subframe_index,
-          number_of_subframes, meta_map);
+      // [tracy] The actual CPU/GPU work of this operator: resize, colour
+      // convert, NMS, decode, whichever op this thread owns. The thread name
+      // says which.
+      auto out = [&] {
+        AX_ZONE(PIPELINE, "[gst] execute");
+        // [tracy] Stamp the frame id so ONE frame can be followed across every
+        // operator row and matched against the "pipeline frame" mark at the
+        // end. It is the caller-assigned id from CompletedFrame, counted per
+        // stream, so the stream goes in the high 32 bits (AX_TRACY_FRAME_VALUE)
+        // and frame 42 of two streams differ; stream 0's value is the id
+        // itself, which matches the application's own logs.
+        AX_ZONE_VALUE(AX_TRACY_FRAME_VALUE(frame->stream_id, frame->frame_id));
+        // [tracy] ...and hand it to the operator zone opened below this one.
+        AX_TRACY_FRAME_SCOPE(AX_TRACY_FRAME_VALUE(frame->stream_id, frame->frame_id));
+        return op.execute(video, std::move(frame->op_input), subframe_index,
+            number_of_subframes, meta_map);
+      }();
       log_throughput(op.name(), now, frame->latency_start);
       if (out) {
         if (op.consumes_frames()) {
@@ -759,7 +861,18 @@ Ax::OperatorList::operator_thread(
           std::swap(frame, previous_frame);
         }
         frame->op_input = std::move(out);
-        output_queue.push({ std::move(frame) });
+        // [tracy] BACKPRESSURE. The inter-stage queues are depth 1
+        // (queues.emplace_back(1) above) and BlockingQueue::push waits on
+        // full_condition until the downstream stage consumes
+        // (AxStreamerUtils.hpp:648). A long zone here means this stage is being
+        // held back by the one after it, which is why pre-processing cannot
+        // run ahead through the whole input. That blocking time is neither
+        // wait_one nor execute, so only this zone shows it.
+        {
+          AX_ZONE(WAIT, "[gst] push");
+          AX_ZONE_VALUE(AX_TRACY_FRAME_VALUE(frame->stream_id, frame->frame_id));
+          output_queue.push({ std::move(frame) });
+        }
       } else if (op.consumes_frames()) {
         release_frame(std::move(frame));
       } else {
@@ -771,11 +884,12 @@ Ax::OperatorList::operator_thread(
 
 OperatorList::OperatorList(Logger &logger, LatencyCallback log_latency,
     Ax::DataInterfaceAllocator &default_alloc, Ax::DataInterfaceAllocator &null_alloc,
-    std::vector<std::unique_ptr<Ax::Plugin>> &&plugins)
+    std::vector<std::unique_ptr<Ax::Plugin>> &&plugins, const char *phase)
     : logger(logger),
       log_latency(log_latency),
       default_alloc(default_alloc),
-      null_alloc(null_alloc)
+      null_alloc(null_alloc),
+      phase_(phase)
 {
   for (auto &plugin : plugins) {
     if (dynamic_cast<Ax::Transform *>(plugin.get())) {
@@ -833,8 +947,8 @@ Ax::OperatorList::log_throughput(
 }
 
 AxInferenceNet::AxInferenceNet(Ax::LoadedInferenceNetProperties &&properties,
-    AxAllocationContext *context, Ax::Logger &logger,
-    InferenceDoneCallback done_callback, LatencyCallback latency_callback)
+    AxAllocationContext *context, Ax::Logger &logger, InferenceDoneCallback done_callback,
+    LatencyCallback latency_callback, InferenceFactory make_inference)
     : properties(properties),
       context_(context ? ax_utils::clone_context(context) : AxAllocationContextHandle()),
       logger(logger),
@@ -844,11 +958,11 @@ AxInferenceNet::AxInferenceNet(Ax::LoadedInferenceNetProperties &&properties,
       done_callback(done_callback),
       latency_callback(latency_callback),
       pre_ops(logger, latency_callback, *allocator, *null_allocator,
-          std::move(properties.preproc)),
-      inference(create_inference(logger, properties,
+          std::move(properties.preproc), "pre"),
+      inference(make_inference(
           [this](uint64_t idx, bool ok) { inference_low_latency_ready(idx, ok); })),
       post_ops(logger, latency_callback, *allocator, *null_allocator,
-          std::move(properties.postproc))
+          std::move(properties.postproc), "post")
 {
   logger(AX_INFO) << "InferenceNet created, low_latency=" << inference->is_low_latency()
                   << std::endl;
@@ -910,7 +1024,17 @@ AxInferenceNet::next_frame(bool at_eos, const Ax::SharedBatchBufferView &last_go
     fr->latency_start = std::chrono::high_resolution_clock::now();
   } else {
     //  We are not at EOS so we can just get the next frame
+    // [tracy] The inference thread's ONLY blocking point while filling a batch.
+    // A long zone here means the device is starved because pre-processing has
+    // not produced batch_size frames yet.
+    AX_ZONE(WAIT, "[gst][pre] batch assemble (wait for frame)");
     fr = pre_ops.output_queue().wait_one();
+    // [tracy] The frame this wait was for, known only once it arrives. It joins a
+    // long wait to that frame's pre-processing zones, which carry the same id, and
+    // the batch_size waits before a dispatch list the frames of that batch.
+    if (fr) {
+      AX_ZONE_VALUE(AX_TRACY_FRAME_VALUE(fr->stream_id, fr->frame_id));
+    }
   }
   if (fr) {
     fr->global_frame_idx = global_frame_idx++;
@@ -943,6 +1067,8 @@ bump_inferences_count(Frame &frame)
 void
 AxInferenceNet::inference_thread(const int batch_size)
 {
+  // [tracy] The dispatch row sits first in the runtime band, above the instances.
+  AX_TRACY_THREAD_NAME("[gst] inference dispatch", AX_TRACY_THREAD_ORDER_RUNTIME);
   std::queue<std::unique_ptr<Frame>> pending_frames;
   std::queue<params> pending_params;
 
@@ -952,6 +1078,9 @@ AxInferenceNet::inference_thread(const int batch_size)
   auto this_batched_input = inf_input_pool->new_batched_buffer();
   auto last_good_input = get_shared_view_of_batch_buffer(this_batched_input, 0);
   int current_batch = 0;
+  // [tracy] Frame id of the first frame of the batch being filled, for the
+  // dispatch zone.
+  [[maybe_unused]] uint64_t batch_first_frame_id = 0;
 
   auto features_supported = supported_features{
     .opencl_buffers = false,
@@ -980,6 +1109,7 @@ AxInferenceNet::inference_thread(const int batch_size)
     if (current_batch == 0) {
       //  We use the input from the first frane of the batch
       last_good_input = frame->op_input;
+      batch_first_frame_id = AX_TRACY_FRAME_VALUE(frame->stream_id, frame->frame_id);
     }
     auto batched_input = last_good_input.underlying();
     bump_inferences_count(*frame);
@@ -992,12 +1122,26 @@ AxInferenceNet::inference_thread(const int batch_size)
     auto batched_output = inf_output_pool->new_batched_buffer();
     const auto &input = batched_input->get_batched();
     const auto &output = batched_output->get_batched();
-    map(batched_input, features_supported, Ax::MAP_READ_ONLY);
-    map(batched_output, features_supported, Ax::MAP_WRITE_ONLY);
+    {
+      // [tracy] Buffer mapping, not a DMA but not free either: on the OpenCL
+      // and dmabuf paths this is where host/device visibility is synchronised.
+      // Counted before the kernel because that is when it happens.
+      AX_ZONE(PIPELINE, "[gst][pre] map batched buffers");
+      map(batched_input, features_supported, Ax::MAP_READ_ONLY);
+      map(batched_output, features_supported, Ax::MAP_WRITE_ONLY);
+    }
     pending_params.push({ batched_input, batched_output });
     const auto gidx = uint64_t{ global_frame_idx++ }; // unused in high-latency mode
-    inference->dispatch(
-        { input.buffers(), input.fds(), output.buffers(), output.fds(), gidx });
+    {
+      // [tracy] The BATCH identity for the device segment. One dispatch serves
+      // batch_size frames, so no single frame id describes it: the value is the
+      // id of the batch's first frame, which tells one batch from the others.
+      // The batch_size "batch assemble" zones before it carry the rest.
+      AX_ZONE(DISPATCH, "[gst] inference dispatch (one batch)");
+      AX_ZONE_VALUE(batch_first_frame_id);
+      inference->dispatch(
+          { input.buffers(), input.fds(), output.buffers(), output.fds(), gidx });
+    }
     if (pre_fill) {
       --pre_fill;
       log_latency("inference", current);
@@ -1007,17 +1151,43 @@ AxInferenceNet::inference_thread(const int batch_size)
     auto [op_input, inf_output] = Ax::pop_queue(pending_params);
     if (num_to_drop) {
       --num_to_drop;
-      inference->collect();
-      unmap(inf_output, features_supported);
+      // [tracy] Start-up only: these batches are collected and thrown away to
+      // line the host up with the runtime's double-buffered output lag. Same
+      // zones as the steady-state path below, so they are comparable.
+      {
+        AX_ZONE(WAIT, "[gst][post] collect (wait for device)");
+        inference->collect();
+      }
+      {
+        AX_ZONE(PIPELINE, "[gst][post] unmap output");
+        unmap(inf_output, features_supported);
+      }
       log_latency("inference", current);
       continue;
     }
-    inference->collect();
-    unmap(inf_output, features_supported);
+    {
+      // [tracy] Waiting for the device to hand back a finished batch. Because of the
+      // run-ahead this is the batch dispatched pre_fill+1 iterations ago, NOT the one
+      // just submitted, so a short zone here does not mean the device was fast.
+      AX_ZONE(WAIT, "[gst][post] collect (wait for device)");
+      inference->collect();
+    }
+    {
+      // [tracy] Sits exactly in the gap between the kernel finishing and
+      // post-processing starting.
+      AX_ZONE(PIPELINE, "[gst][post] unmap output");
+      unmap(inf_output, features_supported);
+    }
     log_latency("inference", current);
     //  This can potentially block, so we do not want to include it in the latency
-    auto eos = unbatch(pending_frames, inf_output, batch_size, current_batch,
-        inf_output->get_batched());
+    // [tracy] One batch -> batch_size frames, each pushed into post_ops. The comment
+    // above is the reason to watch it: the push CAN block, so this zone covers both the
+    // unpacking and any backpressure from the first post-processing stage.
+    auto eos = [&] {
+      AX_ZONE(PIPELINE, "[gst][post] unbatch (batch -> frames)");
+      return unbatch(pending_frames, inf_output, batch_size, current_batch,
+          inf_output->get_batched());
+    }();
     if (eos) {
       Ax::clear_queue(pending_frames);
       Ax::clear_queue(pending_params);
@@ -1029,6 +1199,8 @@ AxInferenceNet::inference_thread(const int batch_size)
 void
 AxInferenceNet::inference_thread_low_latency()
 {
+  // [tracy] The dispatch row sits first in the runtime band, above the instances.
+  AX_TRACY_THREAD_NAME("[gst] inference dispatch", AX_TRACY_THREAD_ORDER_RUNTIME);
 
   auto in_features_supported = supported_features{
     .opencl_buffers = false,
@@ -1039,20 +1211,58 @@ AxInferenceNet::inference_thread_low_latency()
     .dmabuffers = true,
   };
   // This is an optimised version of the inference thread where we know that
-  // the batch size is 1 and double buffering is disabled. This allows us to
-  // avoid some of the overhead of the normal inference thread
+  // double buffering is disabled. This allows us to avoid some of the
+  // overhead of the normal inference thread
   //
   // In this mode the approach is a bit different.  We will not do any prefill
   // and instead of checking for output being ready in this thread we will
   // receive the inference ready callback and stick it in the inf out queue
+  //
+  // Frames are gathered until a batch is full and the batch is dispatched as
+  // one inference. Its frames share one global_frame_idx, so its single
+  // completion callback readies all of them.
+  const auto batch_size = size_t(inference->batch_size());
+  std::vector<std::unique_ptr<Frame>> batch;
+  auto dispatch_batch = [&]() {
+    const auto idx = global_frame_idx++;
+    const auto inference_start = std::chrono::high_resolution_clock::now();
+    //  Preprocessing writes every frame of a batch into the first frame's buffer
+    auto batched_input = batch.front()->op_input.underlying();
+    auto batched_output = inf_output_pool->new_batched_buffer();
+    const auto &input = batched_input->get_batched();
+    const auto &output = batched_output->get_batched();
+    map(batched_input, in_features_supported, Ax::MAP_READ_ONLY);
+    map(batched_output, out_features_supported, Ax::MAP_WRITE_ONLY);
+    {
+      std::unique_lock lock(reorder_mutex);
+      for (size_t slot = 0; slot != batch.size(); ++slot) {
+        auto &frame = batch[slot];
+        frame->global_frame_idx = idx;
+        frame->batch_slot = int(slot);
+        frame->inference_ready = false;
+        frame->inference_start = inference_start;
+        frame->inf_batched_input = batched_input;
+        frame->inf_batched_output = batched_output;
+        reorder_queue.push_back(std::move(frame));
+      }
+    }
+    batch.clear();
+    inference->dispatch(
+        { input.buffers(), input.fds(), output.buffers(), output.fds(), idx });
+  };
   while (true) {
     auto frame = pre_ops.output_queue().wait_one();
     if (!frame) {
       return;
     }
-    const auto idx = frame->global_frame_idx = global_frame_idx++;
-    frame->inference_ready = false;
     if (frame->end_of_input) {
+      if (!batch.empty()) {
+        //  A partial batch at end of input: the unused slots hold stale data
+        //  and have no frame, so their results are never forwarded.
+        dispatch_batch();
+      }
+      frame->global_frame_idx = global_frame_idx++;
+      frame->inference_ready = false;
       // Wait for all previously-dispatched frames to complete and be
       // forwarded before propagating end-of-input, otherwise this marker can
       // reach post_ops ahead of frames still completing asynchronously (e.g.
@@ -1064,20 +1274,10 @@ AxInferenceNet::inference_thread_low_latency()
       log_latency("inference", moved_frame->timestamp);
       break;
     }
-
-    frame->inference_start = std::chrono::high_resolution_clock::now();
-    frame->inf_batched_input = frame->op_input.underlying();
-    frame->inf_batched_output = inf_output_pool->new_batched_buffer();
-    const auto &input = frame->inf_batched_input->get_batched();
-    const auto &output = frame->inf_batched_output->get_batched();
-    map(frame->inf_batched_input, in_features_supported, Ax::MAP_READ_ONLY);
-    map(frame->inf_batched_output, out_features_supported, Ax::MAP_WRITE_ONLY);
-    {
-      std::unique_lock lock(reorder_mutex);
-      reorder_queue.push_back(std::move(frame));
+    batch.push_back(std::move(frame));
+    if (batch.size() == batch_size) {
+      dispatch_batch();
     }
-    inference->dispatch(
-        { input.buffers(), input.fds(), output.buffers(), output.fds(), idx });
   }
 }
 
@@ -1107,13 +1307,16 @@ AxInferenceNet::inference_low_latency_ready(uint64_t idx, bool ok)
   std::vector<std::unique_ptr<Ax::Frame>> inferenced;
   {
     std::unique_lock lock(reorder_mutex);
-    // First mark the now ready frame as ready.
-    auto new_ready_frame = std::find_if(reorder_queue.begin(), reorder_queue.end(),
-        [idx](const auto &frame) { return frame->global_frame_idx == idx; });
-    if (new_ready_frame != reorder_queue.end()) {
-      (*new_ready_frame)->inference_ready = true;
-      (*new_ready_frame)->inference_failed = !ok;
-    } else {
+    // First mark the now ready frames (every frame of the batch) as ready.
+    auto found = false;
+    for (auto &frame : reorder_queue) {
+      if (frame->global_frame_idx == idx) {
+        frame->inference_ready = true;
+        frame->inference_failed = !ok;
+        found = true;
+      }
+    }
+    if (!found) {
       logger(AX_ERROR) << "New ready frame not found in reorder_queue list, idx: " << idx
                        << std::endl;
       assert(0);
@@ -1125,7 +1328,8 @@ AxInferenceNet::inference_low_latency_ready(uint64_t idx, bool ok)
       auto frame = Ax::pop_queue(reorder_queue);
       // q insertion can potentially block, so we do not want to include it in
       // the latency log_latency("inference", current);
-      frame->op_input = get_shared_view_of_batch_buffer(frame->inf_batched_output, 0);
+      frame->op_input = get_shared_view_of_batch_buffer(
+          frame->inf_batched_output, frame->batch_slot);
 
       update_frame_latency(*frame, "Inference latency");
       inferenced.push_back(std::move(frame));
@@ -1134,7 +1338,11 @@ AxInferenceNet::inference_low_latency_ready(uint64_t idx, bool ok)
   }
   for (auto &f : inferenced) {
     bump_inferences_count(*f);
-    f->inf_batched_output->map(Ax::MAP_READ_ONLY);
+    //  Map once per batch: map() rewrites the views an earlier frame of the
+    //  batch may already be reading in post_ops.
+    if (f->batch_slot == 0) {
+      f->inf_batched_output->map(Ax::MAP_READ_ONLY);
+    }
     if (f->inference_failed) {
       // The device/queue call for this frame failed: inf_batched_output was
       // never actually written by a successful inference, so its contents
@@ -1183,8 +1391,16 @@ AxInferenceNet::drain_reorder_queue()
 void
 AxInferenceNet::finalize_thread()
 {
+  // [tracy] The end of the pipeline, so its row sits below the post stages.
+  AX_TRACY_THREAD_NAME("[gst] collector", AX_TRACY_THREAD_ORDER_CLOSING);
   while (true) {
-    auto frame = post_ops.output_queue().wait_one();
+    // [tracy] The collector waiting for post-processing to finish a frame. This thread
+    // also runs done_callback (application code), so a long zone here means the
+    // pipeline is behind, while a long "deliver" means the APPLICATION is.
+    auto frame = [&] {
+      AX_ZONE(WAIT, "[gst][post] collector idle (wait for frame)");
+      return post_ops.output_queue().wait_one();
+    }();
     if (!frame) {
       return;
     }
@@ -1194,7 +1410,15 @@ AxInferenceNet::finalize_thread()
     if (!frame->end_of_input) {
       log_latency("Total latency", frame->timestamp);
     }
-    done_callback(*frame);
+    {
+      // [tracy] THE TRUE END OF THE PIPELINE for one frame: this is the same point
+      // the framework itself calls "Total latency". The zone covers the consumer's
+      // callback, which is application code and may be expensive (drawing,
+      // encoding), so it is worth seeing separately from our own stages.
+      AX_ZONE(PIPELINE, "[gst] deliver (pipeline end)");
+      AX_ZONE_VALUE(AX_TRACY_FRAME_VALUE(frame->stream_id, frame->frame_id));
+      done_callback(*frame);
+    }
     release_frame(std::move(frame));
   }
 }
@@ -1311,8 +1535,16 @@ get_number_of_subframes(MetaMap &axmetamap,
 void
 AxInferenceNet::distributor_thread()
 {
+  // [tracy] The entry of the pipeline, so its row sits at the top.
+  AX_TRACY_THREAD_NAME("[gst] distributor", AX_TRACY_THREAD_ORDER_ORCHESTRATOR);
   while (true) {
-    auto frame = distributor_queue.wait_one();
+    // [tracy] The distributor waiting for GStreamer to hand it a buffer. A long
+    // zone here means the SOURCE is the limit (demux/decode upstream), not our
+    // pipeline. It is the only zone that can distinguish those two cases.
+    auto frame = [&] {
+      AX_ZONE(WAIT, "[gst][pre] distributor idle (wait for buffer)");
+      return distributor_queue.wait_one();
+    }();
     if (!frame) {
       return;
     }
@@ -1328,7 +1560,16 @@ AxInferenceNet::distributor_thread()
     const auto num = get_number_of_subframes(*axmetamap, properties.meta, video);
     auto &preq = pre_ops.input_queue();
     //  It is one or more subframes
-    preq.push(std::move(frame));
+    {
+      // [tracy] The distributor's OWN backpressure. Its "idle" zone covers only
+      // waiting for a buffer, not waiting to hand one on, which on a device-limited
+      // pipeline is where this thread spends its time.
+      // Long here = the pipeline cannot accept frames as fast as the source produces
+      // them, i.e. the source is NOT the limit. It is the upstream twin of "[gst] push".
+      AX_ZONE(WAIT, "[gst][pre] distributor push (pipeline full)");
+      AX_ZONE_VALUE(AX_TRACY_FRAME_VALUE(stream_id, frame_id));
+      preq.push(std::move(frame));
+    }
     for (int n = 1; n < num; ++n) {
       auto subframe = new_frame();
       subframe->buffer_handle = buffer_handle;
@@ -1409,7 +1650,7 @@ AxInferenceNet::initialise_pipeline(const AxVideoInterface &video)
                             create_dma_buf_allocator() :
                             create_opencl_allocator(context_.get(), logger);
   const auto batch_size = inference->batch_size();
-  pre_ops.set_last_allocator(batch_size, *inf_input_allocator);
+  pre_ops.set_last_allocator(batch_size, *inf_input_allocator, properties.dmabuf_inputs);
   auto inf_input_template = pre_ops.compile(video, 1, releaser);
   const auto exp_model_input
       = Ax::to_string(AxDataInterface(inference->input_shapes()));
@@ -1431,7 +1672,6 @@ AxInferenceNet::initialise_pipeline(const AxVideoInterface &video)
       batch_size, inf_output_template, *inf_output_allocator);
 
   if (inference->is_low_latency()) {
-    assert(batch_size == 1);
     threads.emplace_back(&AxInferenceNet::inference_thread_low_latency, this);
   } else {
     threads.emplace_back(&AxInferenceNet::inference_thread, this, batch_size);
@@ -1509,9 +1749,22 @@ Ax::create_inference_net(LoadedInferenceNetProperties &&properties,
     Ax::Logger &logger, InferenceDoneCallback done_callback,
     LatencyCallback latency_callback, AxAllocationContext *context)
 {
+  InferenceProperties props = properties;
+  auto make_inference = [&logger, props](InferenceReadyCallback callback) {
+    return create_inference(logger, props, std::move(callback));
+  };
+  return create_inference_net(std::move(properties), logger, done_callback,
+      latency_callback, context, make_inference);
+}
+
+std::unique_ptr<Ax::InferenceNet>
+Ax::create_inference_net(LoadedInferenceNetProperties &&properties, Ax::Logger &logger,
+    InferenceDoneCallback done_callback, LatencyCallback latency_callback,
+    AxAllocationContext *context, InferenceFactory make_inference)
+{
   auto lcb = latency_callback ? latency_callback : default_latency_callback;
-  return std::make_unique<AxInferenceNet>(
-      std::move(properties), context, logger, done_callback, lcb);
+  return std::make_unique<AxInferenceNet>(std::move(properties), context,
+      logger, done_callback, lcb, make_inference);
 }
 
 static bool
@@ -1552,6 +1805,12 @@ Ax::read_inferencenet_properties(std::istream &s, Ax::Logger &logger)
         props.dmabuf_outputs = as_bool(value);
       } else if (key == "num_children") {
         props.num_children = std::stoi(value);
+      } else if (key == "margin") {
+        const auto margin = std::stof(value);
+        if (!(margin >= 0.0F && margin <= 1.0F)) {
+          throw std::invalid_argument("margin must be between 0 and 1, got " + value);
+        }
+        props.margin = margin;
       } else if (key == "inference_skip_rate") {
         const auto rate = Ax::parse_skip_rate(value);
         props.skip_stride = rate.stride;
@@ -1566,8 +1825,15 @@ Ax::read_inferencenet_properties(std::istream &s, Ax::Logger &logger)
         auto *ops = key.starts_with("preprocess") ? props.preproc : props.postproc;
         const auto under = key.find("_");
         const auto prefixlen = key.starts_with("preprocess") ? 10 : 11;
-        const auto num = std::stoi(key.substr(prefixlen, under - prefixlen));
-        if (under == std::string::npos || num >= MAX_OPERATORS) {
+        const auto index = under == std::string::npos ?
+                               std::string{} :
+                               key.substr(prefixlen, under - prefixlen);
+        const bool is_number
+            = !index.empty()
+              && std::all_of(index.begin(), index.end(),
+                  [](unsigned char c) { return std::isdigit(c); });
+        const auto num = is_number && index.size() < 3 ? std::stoi(index) : MAX_OPERATORS;
+        if (num >= MAX_OPERATORS) {
           logger(AX_WARN) << "Invalid operator keyname in InferenceNetProperties: " << key
                           << std::endl;
           continue;
@@ -1613,14 +1879,29 @@ Ax::load_inferencenet_plugins(const InferenceNetProperties &properties,
     Ax::Logger &logger, AxAllocationContext *allocation_context)
 {
   LoadedInferenceNetProperties loaded(properties);
-  auto load = [&logger, allocation_context](const auto &in, auto &out) {
+  // [tracy] `phase` is passed through to the plugin only so its zones can be
+  // labelled "[gst][pre] ..." / "[gst][post] ...". This lambda is the one place
+  // that knows the phase authoritatively: it is invoked once per config section
+  // (preprocess<N>_* vs postprocess<N>_*).
+  auto load = [&logger, allocation_context](const auto &in, auto &out,
+                  const char *kind, const char *phase) {
+    const auto first_empty = std::find_if(std::begin(in), std::end(in),
+        [](const auto &op) { return op.lib.empty(); });
+    const auto after_gap = std::find_if(first_empty, std::end(in),
+        [](const auto &op) { return !op.lib.empty(); });
+    if (after_gap != std::end(in)) {
+      throw std::runtime_error(
+          std::string{ kind } + std::to_string(after_gap - std::begin(in))
+          + "_lib is set but " + kind + std::to_string(first_empty - std::begin(in))
+          + "_lib is empty: operators must be listed without gaps");
+    }
     for (const auto &op : in) {
       if (op.lib.empty()) {
         break;
       }
       try {
-        out.push_back(
-            Ax::load_plugin(logger, op.lib, op.options, allocation_context, op.mode));
+        out.push_back(Ax::load_plugin(
+            logger, op.lib, op.options, allocation_context, op.mode, phase));
         logger(AX_INFO) << "Loaded " << op.lib;
       } catch (const std::exception &e) {
         logger(AX_ERROR) << "Failed to load " << op.lib << ": " << e.what() << std::endl;
@@ -1628,7 +1909,7 @@ Ax::load_inferencenet_plugins(const InferenceNetProperties &properties,
       }
     }
   };
-  load(properties.preproc, loaded.preproc);
-  load(properties.postproc, loaded.postproc);
+  load(properties.preproc, loaded.preproc, "preprocess", "pre");
+  load(properties.postproc, loaded.postproc, "postprocess", "post");
   return loaded;
 }

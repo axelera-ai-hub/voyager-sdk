@@ -13,6 +13,7 @@
 #include "AxDataInterface.h"
 #include "AxFFMpegVideoDecoder.hpp"
 #include "AxOpenCVVideoDecoder.hpp"
+#include "AxUtils.hpp"
 #include "AxVideoBuffer.hpp"
 
 namespace
@@ -675,4 +676,51 @@ TEST(VideoDecode, MultipleDecoders)
   for (size_t i = 1; i < trackers.size(); i++) {
     EXPECT_NEAR(trackers[i]->frame_count(), trackers[0]->frame_count(), 1);
   }
+}
+
+// An odd 4:2:0 or 4:2:2 frame keeps its last chroma row and column: rows are
+// padded to an even width, and 4:2:0 chroma rows round up.
+TEST(VideoBuffer, OddSizeKeepsTheLastChromaRowAndColumn)
+{
+  struct Layout {
+    AxVideoFormat format;
+    std::vector<size_t> strides;
+    std::vector<size_t> offsets;
+    size_t size;
+  };
+  for (const auto &want : std::vector<Layout>{
+           { AxVideoFormat::NV12, { 6, 6 }, { 0, 30 }, 48 },
+           { AxVideoFormat::I420, { 6, 3, 3 }, { 0, 30, 39 }, 48 },
+           { AxVideoFormat::NV16, { 6, 6 }, { 0, 30 }, 60 },
+           { AxVideoFormat::Y42B, { 6, 3, 3 }, { 0, 30, 45 }, 60 },
+       }) {
+    Ax::VideoBuffer buffer(5, 5, want.format);
+    auto video = buffer.to_video_interface();
+    EXPECT_EQ(video.strides, want.strides);
+    EXPECT_EQ(video.offsets, want.offsets);
+    EXPECT_EQ(buffer.size(), want.size);
+  }
+}
+
+// A strided odd I420 frame, laid out as GStreamer does, copies its last chroma
+// sample, and the luma padding column repeats the edge pixel.
+TEST(VideoBuffer, StridedOddI420CopiesItsLastChromaSample)
+{
+  std::vector<uint8_t> src(72);
+  for (size_t i = 0; i < src.size(); ++i) {
+    src[i] = static_cast<uint8_t>(i);
+  }
+  AxVideoInterface video{ { 5, 5, 8, 0, AxVideoFormat::I420 }, src.data(),
+    { 8, 4, 4 }, { 0, 48, 60 }, -1 };
+  auto buffer = Ax::VideoBuffer::from_video_interface(video);
+  EXPECT_EQ(buffer.y_plane()[4 * 6 + 5], src[4 * 8 + 4]);
+  EXPECT_EQ(buffer.v_plane()[2 * 3 + 2], src[60 + 2 * 4 + 2]);
+}
+
+// video_from_cvmat finds an I420 frame's V plane where to_cvmat put it.
+TEST(VideoBuffer, VideoFromCvmatFindsTheI420VPlane)
+{
+  Ax::VideoBuffer buffer(6, 5, AxVideoFormat::I420);
+  auto video = Ax::video_from_cvmat(buffer.to_cvmat(), AxVideoFormat::I420);
+  EXPECT_EQ(video.offsets, buffer.to_video_interface().offsets);
 }

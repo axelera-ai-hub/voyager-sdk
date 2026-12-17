@@ -32,9 +32,9 @@ Run it (needs a device):
 re-rendered and re-prefilled each turn (the device holds one position-indexed KV cache),
 and `/image` or `/video` swaps what is attached and clears the history with it.
 
-`axelera.llm.demo_qwen3vl` is the same demo with a browser page instead of flags
+`axelera.zoo.demo.qwen3vl` is the same demo with a browser page instead of flags
 (upload or paste paths/links, type a prompt, watch it answer) --
-`python -m axelera.llm.demo_qwen3vl`.
+`axzoo demo qwen3-vl-2b-instruct`, or `python -m axelera.zoo.demo.qwen3vl`.
 
 Either way the device timings come out as they are known: the vision + prefill cost the
 moment the first token lands, then the full line when the answer ends --
@@ -60,16 +60,17 @@ from __future__ import annotations
 
 import argparse
 import logging
-from queue import Empty
-from threading import Thread
 
+from ...shared.vl_session import questions as _questions
+from ...shared.vl_session import sampling_kwargs, stream_answer
+from ....shared.decoding import decoding_line
 from .helpers import device_name
 from .pipeline import VIDEO_SUFFIXES, add_artifact_args
 from .pipeline import open_media as pipeline_media
 
 logger = logging.getLogger(__name__)
 
-#: Wikimedia pictures, the same two the SmolVLM examples use.
+#: Britannica pictures, the same two the SmolVLM examples use.
 DEFAULT_IMAGES = (
     "https://cdn.britannica.com/61/93061-050-99147DCE/Statue-of-Liberty-Island-New-York-Bay.jpg",
     "https://cdn.britannica.com/59/94459-050-DBA42467/Skyline-Chicago.jpg",
@@ -133,24 +134,6 @@ def open_media(model, sources, *, frames: int | None = None, max_new_tokens: int
     return model.fit_images(images), None
 
 
-def sampling_kwargs(args) -> dict:
-    """Only the generate() parameters the user asked for.
-
-    Everything left out stays whatever the repo's own `generation_config` says, as it
-    would for a stock HF model.
-    """
-    knobs = {"max_new_tokens": args.max_new_tokens}
-    if args.greedy:
-        knobs["do_sample"] = False
-    elif args.do_sample:
-        knobs["do_sample"] = True
-    for name in ("temperature", "top_k", "top_p", "min_p", "repetition_penalty"):
-        value = getattr(args, name)
-        if value is not None:
-            knobs[name] = value
-    return knobs
-
-
 def user_turn(question: str, *, images=None, video=None, first: bool = True) -> dict:
     """One user message: the question, with the media placeholders on the FIRST turn."""
     content = (
@@ -188,52 +171,6 @@ def build_inputs(model, question: str, *, images=None, video=None, history=None)
             "do_resize": False,
         }
     return processor(text=prompt, images=images or None, return_tensors="pt", **extra)
-
-
-#: How long a stream waits for the next token before assuming generation is wedged. Well
-#: clear of a slow first token (vision + a full prefill) but not an infinite hang.
-_STREAM_TIMEOUT_S = 300.0
-
-
-def stream_answer(model, inputs, **generate_kwargs):
-    """Yield the answer chunk by chunk: HF's documented streaming pattern.
-
-    `generate` runs in a thread and `TextIteratorStreamer` hands back text as tokens
-    land; `model.stats` is live throughout, so a caller can show tok/s while it types.
-
-    A `generate` that raises never sends the streamer's end signal, so an unguarded
-    `yield from streamer` would wait for ever. The thread's exception is captured and
-    re-raised here, and the read has a timeout: however generation dies, the caller hears.
-    """
-    from transformers import TextIteratorStreamer
-
-    streamer = TextIteratorStreamer(
-        model.tokenizer, skip_prompt=True, skip_special_tokens=True, timeout=_STREAM_TIMEOUT_S
-    )
-    failure = []
-
-    def run():
-        try:
-            model.generate(**inputs, streamer=streamer, **generate_kwargs)
-        except BaseException as exc:  # re-raised in the caller below
-            failure.append(exc)
-
-    thread = Thread(target=run)
-    thread.start()
-    try:
-        try:
-            yield from streamer
-        except Empty:
-            # Nothing arrived within the timeout. A dead generate is the likely cause and
-            # its exception is the useful one, so let the finally clause raise that.
-            if not failure and thread.is_alive():
-                raise TimeoutError(
-                    f"no token in {_STREAM_TIMEOUT_S:.0f}s and generate is still running"
-                ) from None
-    finally:
-        thread.join()
-        if failure:
-            raise failure[0]
 
 
 def ask(
@@ -311,19 +248,6 @@ def _attach(model, line: str, frames: int | None, max_new_tokens: int):
             "attach a picture with /image"
         )
     return [], video, f"[video] {len(video[0])} frames attached"
-
-
-def _questions(first: str | None):
-    """`--prompt` if there was one, then whatever is typed, until EOF/Ctrl-D."""
-    if first:
-        print(f"\n> {first}")
-        yield first
-    while True:
-        try:
-            yield input("\n> ").strip()
-        except EOFError:
-            print()
-            return
 
 
 def repl(
@@ -460,10 +384,13 @@ def main(argv=None) -> int:
 
     sources = list(args.image or []) + ([args.video] if args.video else [])
     if not sources and not args.prompt and not args.interactive:  # the copy-paste example
+        # The tour is the HuggingFace snippet verbatim, so it ignores the sampler flags.
+        print(decoding_line(model, {}))
         print("\n> [2 images] Describe the images.")
         example(model, args.max_new_tokens)
         print_performance(model)
         return 0
+    print(decoding_line(model, knobs))
 
     # A one-shot run with nothing attached still shows the tour's two pictures; the REPL
     # starts empty instead, because /image is how it attaches anything.

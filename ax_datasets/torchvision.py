@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import pickle
+import re
 import textwrap
 from typing import Any, Tuple
 
@@ -17,6 +18,7 @@ import axelera.app.yaml as YAML
 from axelera.app.yaml import MapYAMLtoFunction
 
 LOG = logging_utils.getLogger(__name__)
+_WNID = re.compile(r'n\d{8}')
 
 
 def _safe_unlink(split: str, root: Path):
@@ -52,8 +54,31 @@ class ImageNet(torchvision.datasets.ImageNet):
         data_utils.check_and_download_dataset('ImageNet', root, split)
 
         kwargs = yargs.get_kwargs()
-        super().__init__(root, transform=transform, split=split, **kwargs)
+        if self._unpacked_without_devkit(Path(root), split):
+            # The devkit only adds class names, which nothing here reads: labels are the
+            # sorted-WNID index either way, and names come from the model's labels file.
+            torchvision.datasets.ImageFolder.__init__(
+                self, os.path.join(root, split), transform=transform, **kwargs
+            )
+            self.root, self.split = str(root), split
+            self.wnids, self.wnid_to_idx = self.classes, self.class_to_idx
+        else:
+            super().__init__(root, transform=transform, split=split, **kwargs)
         _safe_unlink(split, root)
+
+    def find_classes(self, directory: str) -> Tuple[list[str], dict[str, int]]:
+        # A stray folder such as .ipynb_checkpoints would otherwise take a label and shift the rest.
+        classes = [c for c in super().find_classes(directory)[0] if _WNID.fullmatch(c)]
+        return classes, {c: i for i, c in enumerate(classes)}
+
+    @staticmethod
+    def _unpacked_without_devkit(root: Path, split: str) -> bool:
+        """A `<split>/<wnid>/<image>` tree with neither meta.bin nor the devkit beside it."""
+        from torchvision.datasets.imagenet import ARCHIVE_META, META_FILE
+
+        devkit = ARCHIVE_META['devkit'][0]
+        no_meta = not (root / META_FILE).exists() and not (root / devkit).exists()
+        return no_meta and (root / split).is_dir()
 
     def parse_archives(self) -> None:
         """Overwrite to handle subset split"""
@@ -217,7 +242,7 @@ def _init_lfw_with_fallback(
                 dataset_key,
                 root,
                 'val',
-                is_private=False,
+                is_private=True,
             )
             utils.extract(root / 'lfw-py/lfw-deepfunneled.tgz', dest=root / 'lfw-py')
             constructor(download=False)

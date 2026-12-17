@@ -60,3 +60,6 @@ datasets:
     dataset_name: LFWPeople
     data_dir_name: LFW
     image_set: deepfunneled
+
+model-env:
+  dependencies: [matplotlib]

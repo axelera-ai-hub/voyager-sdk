@@ -104,22 +104,27 @@ class Lfm2VlPrompt:
 # --- kernel/packer adapters: the LFM2 ones over the TEXT half of a VL config ------------
 
 
-def make_vl_attention_kernel(config, ctx_len, phase, chunk_len=None, cores: int = 1):
+def make_vl_attention_kernel(
+    config, ctx_len, phase, chunk_len=None, cores: int = 1, batch_size: int = 1
+):
     """The full-attention layer kernel, built from the text sub-config.
 
     The sharded builder by name: lfm2vl is the configuration these shards were measured
     at, and binding it here keeps the text-only ``lfm2-metis-opt`` goldens on the
-    unsharded program they describe.
+    unsharded program they describe. ``batch_size`` is the LFM2 builder's (1: the
+    unbatched program).
     """
     return make_attention_layer_kernel_multicore(
-        config.text, ctx_len, phase, chunk_len=chunk_len, cores=cores
+        config.text, ctx_len, phase, chunk_len=chunk_len, cores=cores, batch_size=batch_size
     )
 
 
-def make_vl_conv_kernel(config, ctx_len, phase, chunk_len=None, cores: int = 1):
+def make_vl_conv_kernel(
+    config, ctx_len, phase, chunk_len=None, cores: int = 1, batch_size: int = 1
+):
     """The short-conv layer kernel, built from the text sub-config (sharded builder)."""
     return make_conv_layer_kernel_multicore(
-        config.text, ctx_len, phase, chunk_len=chunk_len, cores=cores
+        config.text, ctx_len, phase, chunk_len=chunk_len, cores=cores, batch_size=batch_size
     )
 
 
@@ -154,19 +159,52 @@ class Lfm2VlTextImplementation(Lfm2OptimizedImplementation):
 
     The registry hands out one implementation instance, so the prompt context is set for
     the duration of a generation and cleared after (one generation at a time per process).
+    A single request sets one prompt (`set_prompt`, lane 0 of a batch of one); a batch sets
+    one per request row (`set_row_prompts`) and the driver binds the rows each call's lanes
+    carry (`bind_rows`), so every lane splices its own request's image rows.
     """
 
     name = "lfm2vl-metis-opt"
     architecture = "lfm2vl"
 
+    #: The LFM2 kernels carry a batch axis (and the conv's pad mask), and the splice below is
+    #: per lane: each row of a batch takes its own request's image rows, at its own
+    #: placeholders, wherever its left pad puts them.
+    supports_batching = True
+
     def __init__(self) -> None:
         self._prompt: Lfm2VlPrompt | None = None
         self._prefill_graph = "prefill"
+        #: One request row's prompt each (None: a row without a picture, or a filler), and the
+        #: request row each lane of the next calls carries. Unset: the batch-1 `set_prompt`.
+        self._row_prompts: list[Lfm2VlPrompt | None] | None = None
+        self._bound_rows: tuple[int, ...] | None = None
 
     # --- prompt context -------------------------------------------------------------
 
     def set_prompt(self, prompt: Lfm2VlPrompt | None) -> None:
         self._prompt = prompt
+
+    def set_row_prompts(self, rows) -> None:
+        """Attach (or clear, with None) every request row's prompt for a batch.
+
+        Entry r is row r's `Lfm2VlPrompt` (its ids, placeholder positions and image rows), or
+        None for a row with nothing to splice. Binds every row to its own lane until
+        `bind_rows` says otherwise.
+        """
+        if rows is None:
+            self._row_prompts, self._bound_rows = None, None
+            return
+        self._row_prompts = list(rows)
+        self._bound_rows = tuple(range(len(self._row_prompts)))
+
+    def bind_rows(self, rows) -> None:
+        self._bound_rows = tuple(int(r) for r in rows)
+
+    def _lane_prompts(self, lanes: int) -> list:
+        """The prompt each of ``lanes`` lanes carries (None: nothing to splice)."""
+        bound = self._bound_rows if self._bound_rows is not None else tuple(range(lanes))
+        return [self._row_prompts[bound[b]] if b < len(bound) else None for b in range(lanes)]
 
     def prompt(self) -> Lfm2VlPrompt:
         if self._prompt is None:
@@ -194,8 +232,12 @@ class Lfm2VlTextImplementation(Lfm2OptimizedImplementation):
             for kind, (build, buffers) in adapters.items()
         }
 
-    def select_prefill(self, n_tokens, chunk_len, context_len, available=()) -> int | None:
+    def select_prefill(
+        self, n_tokens, chunk_len, context_len, available=(), batch_size=1, **layout
+    ) -> int | None:
         """Choose how to ingest a prompt of this length; returns the chunk length or None.
+
+        By `plan_prefill` alone: this artifact has no width rungs, so ``layout`` changes nothing.
 
         Also records which graph :meth:`_prefill_graph_name` will name, because the shared
         decode loop asks for the graph and reads ``config.chunk_len`` separately, and the
@@ -206,14 +248,13 @@ class Lfm2VlTextImplementation(Lfm2OptimizedImplementation):
             self._prefill_graph = "prefill"
             return planned
         if chunk_len and FULL_PREFILL_GRAPH not in set(available):
-            # A chunked artifact built before the full-context graph existed: chunking is
-            # all there is, so use it, but say what the remainder will cost.
+            # A chunked artifact with no full-context graph (built before that graph existed,
+            # or at a context too long for one to compile): chunking is all there is.
             logger.warning(
-                "%d-token prompt leaves %d tokens to replay one at a time, which costs more "
-                "than a full-context prefill would -- but this artifact has no %s graph. "
-                "Rebuild it (current builds carry both) or drop --chunk-len.",
+                "%d-token prompt: plan_prefill estimates a full-context prefill as cheaper "
+                "than %d-token chunks, but this artifact has no %s graph, so it is chunked.",
                 n_tokens,
-                n_tokens % chunk_len,
+                chunk_len,
                 FULL_PREFILL_GRAPH,
             )
             self._prefill_graph = "prefill"
@@ -248,22 +289,69 @@ class Lfm2VlTextImplementation(Lfm2OptimizedImplementation):
         embeds[0, positions[inside] - base_position] = rows.reshape(rows.shape[0], -1, 64)
         return np.ascontiguousarray(embeds)
 
-    def prefill_inputs(self, host_params, token_ids, context_len):
-        inputs = super().prefill_inputs(host_params, token_ids, context_len)
-        inputs["inputs_embeds"] = self._splice(inputs["inputs_embeds"], 0, context_len)
+    def _splice_lanes(self, embeds: np.ndarray, layout, base_slot: int, count: int) -> np.ndarray:
+        """Write each lane's image rows over its placeholders among slots
+        ``[base_slot, base_slot + count)``: the batched form of `_splice`.
+
+        Lane b's slot s holds its prompt position ``s - layout.pads[b]`` (absolute, as
+        `_splice`'s positions are; a left pad shifts it, a continuation's ``base_slot`` is
+        already in it). The rows go by position, never by token id, so each call takes the
+        rows of exactly the placeholders inside its window, and a generated token is embedded
+        as itself whatever its id.
+        """
+        slots = np.arange(base_slot, base_slot + count)
+        for lane, prompt in enumerate(self._lane_prompts(layout.batch_size)):
+            if prompt is None or prompt.image_embeds is None:
+                continue
+            fed = np.asarray(layout.prompts[lane]).reshape(-1)
+            ids = np.asarray(prompt.input_ids).reshape(-1)
+            start = layout.base_slot
+            if not np.array_equal(ids[start : start + fed.size], fed):
+                raise ValueError(
+                    f"lane {lane} carries prompt ids that are not its bound request row's "
+                    f"(bound rows {self._bound_rows}); its image rows would land in another "
+                    f"request's prompt. Bind each lane to the row it carries (bind_rows)."
+                )
+            positions = np.asarray(prompt.image_positions, dtype=np.int64)
+            index = slots - layout.pads[lane]
+            hit = np.isin(index, positions)
+            if not hit.any():
+                continue
+            k = np.searchsorted(positions, index[hit])
+            rows = np.asarray(prompt.image_embeds, dtype=np.float32)[k]
+            embeds[lane, hit] = rows.reshape(k.size, -1, 64)
+        return np.ascontiguousarray(embeds)
+
+    def _splice_call(self, embeds, layout, base_slot: int, count: int) -> np.ndarray:
+        """A batch's per-lane splice when row prompts are set, else the batch-1 `_splice`."""
+        # getattr: an instance built without this __init__ (a subclass's, a test double) has
+        # only ever had a batch-1 prompt.
+        if getattr(self, "_row_prompts", None) is not None:
+            return self._splice_lanes(np.array(embeds, dtype=np.float32), layout, base_slot, count)
+        return self._splice(embeds, base_slot, count)
+
+    def _batch_prefill_inputs(self, host_params, layout, context_len):
+        inputs = super()._batch_prefill_inputs(host_params, layout, context_len)
+        inputs["inputs_embeds"] = self._splice_call(
+            inputs["inputs_embeds"], layout, 0, context_len
+        )
         return inputs
 
-    def _chunk_inputs(self, host_params, chunk_tokens, base_pos, context_len, chunk_len):
-        inputs = super()._chunk_inputs(host_params, chunk_tokens, base_pos, context_len, chunk_len)
-        inputs["inputs_embeds"] = self._splice(inputs["inputs_embeds"], base_pos, chunk_len)
+    def _batch_chunk_inputs(self, host_params, layout, base_write_slot, context_len, chunk_len):
+        inputs = super()._batch_chunk_inputs(
+            host_params, layout, base_write_slot, context_len, chunk_len
+        )
+        inputs["inputs_embeds"] = self._splice_call(
+            inputs["inputs_embeds"], layout, base_write_slot, chunk_len
+        )
         return inputs
 
-    def step_inputs(self, host_params, token_id, position, context_len):
-        inputs = super().step_inputs(host_params, token_id, position, context_len)
+    def _batch_step_inputs(self, host_params, token_ids, slot, layout, context_len):
+        inputs = super()._batch_step_inputs(host_params, token_ids, slot, layout, context_len)
         # A generated token is never an image placeholder, so this is a no-op during
         # decode; it is not during the token-by-token prompt replay of an artifact
         # compiled without a prefill graph, which walks the prompt through this path.
-        inputs["inputs_embeds"] = self._splice(inputs["inputs_embeds"], position, 1)
+        inputs["inputs_embeds"] = self._splice_call(inputs["inputs_embeds"], layout, slot, 1)
         return inputs
 
 

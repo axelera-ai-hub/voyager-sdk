@@ -643,9 +643,12 @@ def catchtime(
 
 class SystemResourceMonitor:
     '''
-    Monitor memory and CPU usage for a specified process.
+    Monitor memory and CPU usage for a specified process and every process it starts.
     This is mostly for product validation and debugging.
     The CPU usage is the average CPU usage across all cores.
+
+    Each sample sums the process tree, so a tool that runs its work in a child process (as
+    `axzoo build` runs a recipe) reads as that work, not as the launcher's own footprint.
     '''
 
     def __init__(self, pid, interval=1):
@@ -655,6 +658,16 @@ class SystemResourceMonitor:
         self.thread = None
         self.memory_snapshots = []
         self.cpu_snapshots = []
+        self._procs = {}
+
+    def _tree(self):
+        try:
+            children = self.process.children(recursive=True)
+        except psutil.Error:
+            children = []
+        # Keep one Process per pid, so cpu_percent measures since that pid's previous sample.
+        self._procs = {p.pid: self._procs.get(p.pid, p) for p in [self.process, *children]}
+        return list(self._procs.values())
 
     def start(self):
         self.running = True
@@ -667,10 +680,22 @@ class SystemResourceMonitor:
 
     def monitor(self):
         while self.running:
-            current_memory = self.process.memory_info().rss / (1024**2)  # MB
-            current_cpu = self.process.cpu_percent(interval=None)
-            self.memory_snapshots.append(current_memory)
-            self.cpu_snapshots.append(current_cpu)
+            current_memory = current_cpu = 0.0
+            sampled = 0
+            for proc in self._tree():
+                try:
+                    # An exited but unreaped child is a zombie: psutil reads its rss as 0
+                    # rather than raising, so it counts as exited too.
+                    if proc.status() == psutil.STATUS_ZOMBIE:
+                        continue
+                    current_memory += proc.memory_info().rss / (1024**2)  # MB
+                    current_cpu += proc.cpu_percent(interval=None)
+                    sampled += 1
+                except psutil.Error:
+                    pass  # it exited between the listing and the sample
+            if sampled:  # the whole tree has exited: no sample, not a zero
+                self.memory_snapshots.append(current_memory)
+                self.cpu_snapshots.append(current_cpu)
             time.sleep(self.interval)
 
     @property
@@ -894,49 +919,90 @@ def is_vaapi_available():
     )
 
 
-def is_opencl_available():
-    CHECK_DOCS = "Please check the documentation for installation instructions"
+def _find_opencl():
+    '''Return (GPU found, CPU found, why no GPU) for the OpenCL platforms here.'''
     try:
         import pyopencl
 
     except ImportError as e:
-        LOG.warning(f"pyopencl not installed/imported, could not detect OpenCL platforms : {e}")
-        return False
+        return (
+            False,
+            False,
+            f"pyopencl not installed/imported, could not detect OpenCL platforms : {e}",
+        )
     try:
         platforms = pyopencl.get_platforms()
     except Exception as e:
-        LOG.warning(f"Failed to get OpenCL platforms : {e}")
-        LOG.warning(CHECK_DOCS)
-        return False
+        return False, False, f"Failed to get OpenCL platforms : {e}"
+    if not platforms:
+        return False, False, "No OpenCL platforms found"
+    found_cpu, why = False, "No OpenCL GPU or CPU devices found"
+    for p in platforms:
+        try:
+            if devs := p.get_devices(pyopencl.device_type.GPU):
+                sdevs = ', '.join(d.name for d in devs)
+                LOG.debug(f"Found OpenCL GPU devices for platform {p.name}: {sdevs}")
+                return True, found_cpu, ''
+            elif devs := p.get_devices(pyopencl.device_type.CPU):
+                sdevs = ', '.join(d.name for d in devs)
+                LOG.debug(f"Found OpenCL CPU devices for platform {p.name}: {sdevs}")
+                found_cpu = True
+            else:
+                LOG.debug(f"No GPU or CPU OpenCL devices in platform {p.name}")
+        except Exception as e:
+            why = f"Failed to get OpenCL devices for platform {p.name} : {e}"
+    if found_cpu:
+        why = "Only OpenCL CPU devices found; CPU OpenCL must be forced from the command line"
+    return False, found_cpu, why
+
+
+def is_opencl_available():
+    gpu, _, why = _find_opencl()
+    if not gpu:
+        LOG.warning(f"{why}. Please check the documentation for installation instructions")
+    return gpu
+
+
+def opencl_unavailable_reason():
+    '''Why no OpenCL device, GPU or the CPU that --enable-opencl can force, can be
+    used here. Empty when one can, or when pyopencl is missing and cannot tell.'''
+    try:
+        import pyopencl  # noqa: F401
+    except ImportError:
+        return ''
+    gpu, cpu, why = _find_opencl()
+    return '' if gpu or cpu else why
+
+
+def is_vulkan_available(hardware_only=False):
+    '''True when the CL operators' library can run its kernels on Vulkan compute.
+
+    Asked of libaxstreamer itself, as it needs more than a Vulkan device: 8-bit
+    storage and glslang as well. hardware_only refuses a software device such as
+    lavapipe, which is no faster than the CPU path.
+    '''
+    import ctypes
+
+    for lib in ('libaxstreamer.so', f'{env.framework}/operators/lib/libaxstreamer.so'):
+        try:
+            axstreamer = ctypes.CDLL(lib)
+            break
+        except OSError as e:
+            LOG.debug(f"Could not load {lib} to detect Vulkan compute : {e}")
     else:
-        if not platforms:
-            LOG.warning("No OpenCL platforms found")
-            LOG.warning(CHECK_DOCS)
-            return False
-        found_cpu = False
-        for p in platforms:
-            try:
-                if devs := p.get_devices(pyopencl.device_type.GPU):
-                    sdevs = ', '.join(d.name for d in devs)
-                    LOG.debug(f"Found OpenCL GPU devices for platform {p.name}: {sdevs}")
-                    return True
-                elif devs := p.get_devices(pyopencl.device_type.CPU):
-                    sdevs = ', '.join(d.name for d in devs)
-                    # CPU OpenCL must be forced from the command line
-                    LOG.debug(f"Found OpenCL CPU devices for platform {p.name}: {sdevs}")
-                    found_cpu = True
-                else:
-                    LOG.debug(f"No GPU or CPU OpenCL devices in platform {p.name}")
-            except Exception as e:
-                LOG.warning(f"Failed to get OpenCL devices for platform {p.name} : {e}")
-        if found_cpu:
-            LOG.warning(
-                "Only OpenCL CPU devices found; CPU OpenCL must be forced from the command line"
-            )
-        else:
-            LOG.warning("No OpenCL GPU or CPU devices found")
-        LOG.warning(CHECK_DOCS)
         return False
+    try:
+        probe = getattr(
+            axstreamer,
+            'ax_vulkan_compute_on_hardware' if hardware_only else 'ax_vulkan_compute_available',
+        )
+    except AttributeError:
+        LOG.debug(f"{lib} predates Vulkan compute detection; rebuild the operators")
+        return False
+    probe.restype = ctypes.c_bool
+    available = probe()
+    LOG.debug(f"Vulkan compute {'is' if available else 'is not'} available")
+    return available
 
 
 # cl_ext.h / cl_khr_external_memory: not yet known to pyopencl's device_info enum, so

@@ -1,3 +1,6 @@
+---
+title: "AIPU support of ONNX opset16 operators"
+---
 <!--- SPDX-License-Identifier: Apache-2.0 -->
 
 # AIPU support of ONNX opset16 operators
@@ -742,7 +745,7 @@ Constrain index tensor to int64
 
 **Axelera's notes for developers**
 
-Only MaxPool operators with explicit padding (i.e., auto_pad = "NOTSET") and row major order (i.e. storage_order=0) are currently supported.
+Only MaxPool operators with explicit padding (i.e., auto_pad = "NOTSET") and row major order (i.e., storage_order=0) are currently supported.
 
 **AIPU Acceleration Constraints**
 - rule: `auto_pad=="NOTSET"`
@@ -966,9 +969,9 @@ Operator is supported in any configurations.
   First input is the data tensor, second input is a shape tensor which specifies the output shape. It outputs the reshaped tensor.
   At most one dimension of the new shape can be -1. In this case, the value is
   inferred from the size of the tensor and the remaining dimensions. A dimension
-  could also be 0, in which case the actual dimension value is unchanged (i.e. taken
+  could also be 0, in which case the actual dimension value is unchanged (i.e., taken
   from the input tensor). If 'allowzero' is set, and the new shape includes 0, the
-  dimension will be set explicitly to zero (i.e. not taken from input tensor).
+  dimension will be set explicitly to zero (i.e., not taken from input tensor).
   Shape (second input) could be an empty shape, which means converting to a scalar.
   The input tensor's shape and the output tensor's shape are required to have the same number of elements.
 
@@ -1426,7 +1429,7 @@ Constrain input and output types to all tensor types.
 
 **Axelera's notes for developers**
 
-Transpose operations that are not the no-op, trivial case (i.e. perm=[0, 1, 2, 3]), are not supported. Transpose with perm=[0, 1, 3, 2] is supported only when it is part of the attention block used by the YOLO11 family of networks.
+Transpose operations that are not the no-op, trivial case (i.e., perm=[0, 1, 2, 3]), are not supported. Transpose with perm=[0, 1, 3, 2] is supported only when it is part of the attention block used by the YOLO11 family of networks.
 
 **AIPU Acceleration Constraints**
 - rule: `perm == [0, 1, 2, 3]`

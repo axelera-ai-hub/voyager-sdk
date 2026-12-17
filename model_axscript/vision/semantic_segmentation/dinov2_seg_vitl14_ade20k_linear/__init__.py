@@ -24,6 +24,9 @@ from ...shared.ade20k_seg import (  # noqa: F401 - the seams the vision driver c
 
 MODEL_TAG = "dinov2_seg_vitl14_ade20k_linear"
 
+# The licence the checkpoint's publisher states (the card's `license`).
+LICENSE = "Apache-2.0"
+
 #: The backbone this head was trained on. Names both the checkpoint and the head file.
 _BACKBONE = "vitl14"
 _REPO_ID = "facebook/dinov2-large"
@@ -39,7 +42,13 @@ def make_config(artifact_dir, cal_device: str = ""):
     from ...shared.hf import HFSource  # deferred: torch-dependent
 
     return EncoderConfig(
-        implementation="dinov2-axten",
+        # The in-tree builder with DPU unroll: at 518 on four cores it measures faster than
+        # axten (which splits work across cores at a cost) at the same accuracy.
+        implementation="dinov2-metis",
+        dpu_unroll=True,
+        # No softmax zero point: with one, a 1370-token sequence spans several SDPA tiles and the
+        # compiler fails it with "Cannot derive KPN node type for targets ['m_ifd_1']". The zero
+        # point would give the small softmax weights the whole int8 range.
         repo_id=_REPO_ID,
         source=HFSource(_REPO_ID),
         head=_BACKBONE,

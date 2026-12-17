@@ -29,7 +29,7 @@ def reader():
     for path, expected in images:
         img = cv2.imread(f'{config.env.framework}/examples/images/{path}')
         if img is None:
-            print(f"Failed to read image {path}.jpg")
+            print(f"Failed to read image {path}")
             continue
         queued.append((path, expected))
         yield img

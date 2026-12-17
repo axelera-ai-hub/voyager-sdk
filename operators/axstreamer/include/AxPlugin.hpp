@@ -24,6 +24,9 @@ enum class PluginFeature {
   opencl_buffers,
   crop_meta,
   video_meta,
+  //  The transform hands a dma_buf input on unchanged, so the op before it may
+  //  write into the allocator this one was given.
+  dmabuf_passthrough,
 };
 
 inline bool
@@ -172,8 +175,12 @@ class Decode : public Plugin
 /// @param options Options string to pass to the plugin
 /// @param context Allocation context to use for the plugin
 /// @param mode Mode string to pass to the plugin, this is only relevant to InPlace plugins.
+/// @param phase "pre" or "post" when the caller knows which side of inference this
+///        operator runs on. Only used to label profiling zones; empty means unknown,
+///        which is the honest answer on the standalone GStreamer element path (there
+///        the phase is decided by the pipeline builder and never reaches C++).
 std::unique_ptr<Plugin> load_plugin(Logger &logger, const std::string &name,
     const std::string &options = "", AxAllocationContext *context = nullptr,
-    const std::string &mode = "none");
+    const std::string &mode = "none", const std::string &phase = "");
 
 } // namespace Ax

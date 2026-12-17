@@ -14,11 +14,9 @@ vocabulary. So it reuses hidden_norm_quant and quantized_matmul_activation_multi
 Two properties of the vocabulary drive the layout:
 
   * The N shard does NOT have to divide evenly. `shards` (axol.core.matmul._common) partitions
-    N_BLOCKS by divmod and hands the first `remainder` cores one extra block. Nothing is padded,
-    so there are no pad rows to produce a spurious logit and the host needs no slice before
-    sampling. Only PWORD alignment is required, which every target vocab already satisfies
-    (Qwen3 151936 = 2374 * 64, Llama 128256 = 2004 * 64); `split_output=True` would require even
-    division, so the head must stay on the default unified-output path.
+    N_BLOCKS by divmod and hands the first `remainder` cores one extra block; `split_output=True`
+    would require even division, so the head must stay on the default unified-output path. A
+    vocabulary of partial PWORDs is padded with zero-weight rows the host slices off.
   * The head is the one weight that must stay int8 under W4A8: per-output-channel int4 breaches
     the perplexity gate, and collapses outright once the per-channel activation scale is folded
     in (the folded weight's dynamic range needs more than 15 levels).
@@ -43,12 +41,7 @@ FINAL_NORM_FOLD = NormFold("lm_head_qparams", FINAL_NORM_PATH)
 
 def vocab_blocks(vocab_size: int) -> int:
     """The vocabulary as PWORD output blocks (the matmul's N_BLOCKS)."""
-    if vocab_size % PWORD:
-        raise ValueError(
-            f"vocab_size {vocab_size} is not a multiple of PWORD ({PWORD}); the head would need "
-            "pad rows, whose zero weight yields a logit of 0 rather than -inf"
-        )
-    return vocab_size // PWORD
+    return -(-vocab_size // PWORD)
 
 
 def make_lm_head_kernel(
@@ -60,13 +53,14 @@ def make_lm_head_kernel(
     generation=None,
     *,
     spec: ModelSpec,
+    batch_size: int = 1,
 ):
     """Build the lm_head IRModule: hidden -> final RMSNorm -> int8 quantize -> logits.
 
-    ``phase`` sizes the query width exactly as a decoder layer does: "decode" is seq_len 1,
-    a prefill phase is chunk_len (or ctx_len) positions. The weight and its dequant table are
-    phase-independent. ``spec`` is the implementation's, so the head takes the same norm arm
-    (dpu_reduce vs Kahan) its decoder layers do. ``generation`` is the compile target, which
+    The head scores one position per row in every phase, so ``batch_size`` (the rows of the
+    stack it reads) is its only width. The weight and its dequant table are phase-independent.
+    ``spec`` is the implementation's, so the head takes the same norm arm (dpu_reduce vs Kahan)
+    its decoder layers do. ``generation`` is the compile target, which
     only the caller knows at trace time -- see upper_shard_scope.
     """
     from axelera.compiler.alto import script as A
@@ -76,21 +70,27 @@ def make_lm_head_kernel(
         quantized_matmul_activation,
         quantized_matmul_activation_multicore,
     )
+    from .batching_helpers import batch_view, rows_view
     from .multicore_layer import hidden_norm_quant, upper_shard_scope
 
     # The head consumes the hidden state, so only the hidden dims matter; head_dim is
     # irrelevant here but layer_dims requires it, and 1 keeps use_dpu_hidden_norm honest.
+    # phase="decode" is layer_dims' seq_len 1: every phase's head scores one position per row.
     d = layer_dims(
         config,
         head_dim_pw=1,
         logical_head_dim=PWORD,
         ctx_len=ctx_len,
-        phase=phase,
+        phase="decode",
         chunk_len=chunk_len,
         spec=spec,
+        batch_size=batch_size,
     )
     seq_len, hidden_dim, hidden_dim_pw = d.seq_len, d.hidden_dim, d.hidden_dim_pw
     vocab_pw = vocab_blocks(config.vocab_size)
+    # Rows fold into M, so the vocabulary weight streams once for the whole batch. The norm
+    # reads the row count from ``d`` (the Kahan arm sizes its buffers by it), so take it there.
+    batch, rows = d.batch_size, d.rows
 
     _ddr1 = upper_shard_scope(generation)
     _multicore = bool(cores and cores > 1)
@@ -103,7 +103,7 @@ def make_lm_head_kernel(
     class LMHeadFunctional:
         @A.prim_func
         def main(
-            head_hidden: A.Buffer((1, seq_len, hidden_dim_pw), "float32x64", scope=A.DDR),
+            head_hidden: A.Buffer((batch, seq_len, hidden_dim_pw), "float32x64", scope=A.DDR),
             final_norm_consts: A.Buffer((4,), "float32x64", scope=A.DDR),
             lm_head_qparams: A.Buffer((2 * hidden_dim_pw,), "float32x64", scope=A.DDR),
             lm_head_w: A.Buffer((vocab_pw, head_k_lo), "int8x64", scope=A.DDR),
@@ -112,7 +112,11 @@ def make_lm_head_kernel(
         ):  # noqa: F821
 
             head_q = hidden_norm_quant(
-                head_hidden, final_norm_consts, lm_head_qparams, d, FINAL_NORM_FOLD
+                rows_view(head_hidden, rows, hidden_dim_pw),
+                final_norm_consts,
+                lm_head_qparams,
+                d,
+                FINAL_NORM_FOLD,
             )
             logits = _matmul(
                 head_q,
@@ -120,10 +124,10 @@ def make_lm_head_kernel(
                 lm_head_dq,
                 **_cores_kw,
                 matrix_b1=lm_head_w1,
-                pipeline_weights=phase == "decode",
+                pipeline_weights=True,
                 output=BufferInfo(dtype="float32x64"),
             )
-            A.output(logits)
+            A.output(batch_view(logits, batch, seq_len, vocab_pw))
 
     return LMHeadFunctional
 
@@ -146,6 +150,16 @@ def lm_head_buffers(bundle, spec, layer=0):
         )
 
     buffers: dict = {}
+    pad = PWORD * vocab_blocks(len(head["w"])) - len(head["w"])
+    if pad:
+        head = {
+            **head,
+            "w": torch.nn.functional.pad(head["w"], (0, 0, 0, pad)),
+            **{
+                f: torch.nn.functional.pad(torch.as_tensor(head[f]), (0, pad))
+                for f in ("dz", "ds")
+            },
+        }
 
     if "lm_head_w" in spec:
         (vocab_pw, k_lo, lane), _ = spec["lm_head_w"]

@@ -1,40 +1,21 @@
 // Copyright Axelera AI, 2024
 #include <array>
+#include <filesystem>
+#include <fstream>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
+#include "AxClKernels.hpp"
 #include "AxDataInterface.h"
 #include "AxLog.hpp"
 #include "AxMeta.hpp"
 #include "AxOpUtils.hpp"
 #include "AxOpenCl.hpp"
+
+#include <optional>
 #include "AxStreamerUtils.hpp"
 #include "AxUtils.hpp"
-
-//
-// strides hold strides_in[3], strideout
-// offsets hold offsets_in[3],
-// color_matrix holds the color conversion matrix
-//
-const char *kernel_sig = R"##(
-
-__kernel void informat_to_outformat(int width, int height, int4 strides,
-    int4 offsets, float16 color_matrix, float16 transform_matrix,
-    %s__global %s *out) {
-    const int col = get_global_id(0);
-    const int row = get_global_id(1);
-    if (row >= height || col >= width) {
-        return;
-    }
-    const float col_c = col + 0.5f, row_c = row + 0.5f;
-    // transform_matrix's third row (s8,s9,sa) is always {0,0,1} for every matrix
-    // this kernel receives (see get_transform_matrix / fold_crop_into_transform,
-    // which only ever write the first two rows), so the perspective divide is
-    // always by a constant 1.0 -- skip computing and dividing by it per pixel.
-    float2 corrected = (float2)(
-        transform_matrix.s0 * col_c + transform_matrix.s1 * row_c + transform_matrix.s2,
-        transform_matrix.s4 * col_c + transform_matrix.s5 * row_c + transform_matrix.s6
-    );
-)##";
+#include "AxVulkanFrame.hpp"
 
 class CLColorConvert;
 struct cc_properties {
@@ -56,7 +37,6 @@ build_kernel(ax_utils::CLProgram &program, AxVideoFormat in_format,
     AxVideoFormat out_format, int num_planes)
 {
   bool fp16 = program.has_fp16();
-  std::string kernel_code = kernel_sig;
   auto input_details = ax_utils::get_input_details(
       in_format, ax_utils::Interpolation::nearest, num_planes);
   auto output_details = ax_utils::get_output_details(in_format, out_format);
@@ -65,16 +45,45 @@ build_kernel(ax_utils::CLProgram &program, AxVideoFormat in_format,
 
   const auto &sampler_code = input_details.sampler;
 
-  auto n = snprintf(nullptr, 0, kernel_code.c_str(),
+  auto n = snprintf(nullptr, 0, ax_cl_kernels::color_convert,
       input_details.input_params.c_str(), out_type.c_str());
   std::vector<char> buffer(n + 1);
-  snprintf(buffer.data(), buffer.size(), kernel_code.c_str(),
+  snprintf(buffer.data(), buffer.size(), ax_cl_kernels::color_convert,
       input_details.input_params.c_str(), out_type.c_str());
   auto final_kernel = std::string(buffer.data());
   final_kernel += sampler_code;
   final_kernel += output_code;
   final_kernel = ax_utils::get_kernel_utils(0, fp16) + final_kernel;
-  return program.build_kernel_from_source(final_kernel, "informat_to_outformat");
+  return program.build_kernel_from_source(final_kernel, ax_cl_kernels::color_convert_name);
+}
+
+//  The same kernel in GLSL, for the Vulkan compute path. Colour convert only
+//  ever samples nearest -- there is no interpolation to choose -- so it needs
+//  none of the bounds and border machinery resize does, and its by-value list
+//  is correspondingly short.
+std::string
+build_glsl_kernel_source(AxVideoFormat in_format, AxVideoFormat out_format, int num_planes)
+{
+  const auto input = ax_utils::get_glsl_input_details(
+      in_format, ax_utils::Interpolation::nearest, num_planes);
+  const auto output = ax_utils::get_glsl_output_details(in_format, out_format,
+      /*normalized=*/false);
+
+  std::string src = ax_utils::get_glsl_kernel_utils(/*use_fp16=*/false);
+  src += ax_utils::get_glsl_buffer_declarations(in_format, num_planes);
+  src += ax_utils::get_glsl_params_block(
+      in_format, num_planes, ax_cl_kernels::color_convert_glsl_params);
+  //  Nothing here crops or fills, and the nearest samplers read neither, but
+  //  the fragments name them so they have to be defined.
+  src += ax_utils::get_glsl_image_description({ "p.width", "p.height" });
+  src += ax_utils::get_glsl_common_utils();
+  src += input.input_params;
+  src += output.input_params;
+  src += ax_cl_kernels::color_convert_glsl;
+  src += input.sampler;
+  src += output.sampler;
+  src += "}\n";
+  return src;
 }
 
 class CLColorConvert
@@ -83,8 +92,10 @@ class CLColorConvert
   using buffer = CLProgram::ax_buffer;
 
   CLColorConvert(int flip_type, opencl_details *display, Ax::Logger &logger)
-      : program("", display, logger),
-        flip_type(flip_type)
+      : cl_context(display ? std::optional<ax_utils::opencl_details>(*display) : std::nullopt),
+        cl_logger(logger),
+        flip_type(flip_type),
+        vk_frames(logger, "colorconvert_cl")
   {
   }
 
@@ -100,25 +111,80 @@ class CLColorConvert
   {
     bool start_flush = prop && prop->downstream_supports_opencl == 0;
     auto num_planes = ax_utils::get_num_planes(in);
-    auto converter = get_converter(program, in.format, out.format, num_planes);
 
     auto transform = ax_utils::get_transform_matrix(flip_type, out.width, out.height);
     transform = ax_utils::fold_crop_into_transform(transform, in.crop_x, in.crop_y);
-    auto outbuf = program.create_buffer(out, CL_MEM_WRITE_ONLY | CL_MEM_USE_HOST_PTR);
-    auto ri = ax_utils::prepare_run_inputs(program, in, out, num_planes);
-    program.set_kernel_args(converter, 0, out.width, out.height, ri.strides,
-        ri.offsets, ri.color_matrix, transform, ri.in_bufs, *outbuf);
-    return run_kernel(program, converter, in, out, ri.in_bufs[0], outbuf, start_flush);
+
+    if (auto frame = vk_frames.frame(in, out)) {
+      //  Buffers first, then the by-value arguments in the order the GLSL
+      //  block declares them.
+      auto &vk_kernel = vk_converter(*frame->program, in.format, out.format, num_planes);
+      const auto color_matrix
+          = ax_utils::get_color_conversion_matrix(in.format, out.format);
+      frame->program->set_kernel_args(vk_kernel, 0, frame->in, frame->out,
+          (cl_int) out.width, (cl_int) out.height, ax_utils::build_strides(in, out),
+          ax_utils::build_offsets(in, out, num_planes),
+          ax_utils::VkProgram::Mat34Rows{ color_matrix.s },
+          ax_utils::VkProgram::Mat34Rows{ transform.s });
+      ax_utils::dispatch_vulkan(*frame->program, vk_kernel, out.width, out.height, in, out);
+      return 0;
+    }
+
+    //  Everything below this point builds or touches OpenCL, so it all sits
+    //  after the Vulkan decision: on a machine with no OpenCL device, asking
+    //  for one is fatal rather than merely wasteful.
+    auto converter = get_converter(cl(), in.format, out.format, num_planes);
+    auto outbuf = cl().create_buffer(out, CL_MEM_WRITE_ONLY | CL_MEM_USE_HOST_PTR);
+    auto ri = ax_utils::prepare_run_inputs(cl(), in, out, num_planes);
+    cl().set_kernel_args(converter, 0, ri.in_bufs, *outbuf, out.width,
+        out.height, ri.strides, ri.offsets, ri.color_matrix, transform);
+    return run_kernel(cl(), converter, in, out, ri.in_bufs[0], outbuf, start_flush);
   }
 
   bool can_use_dmabuf() const
   {
-    return program.can_use_dmabuf();
+    //  Asked during caps negotiation, before any frame. With Vulkan requested
+    //  it must not build an OpenCL device to answer; the Vulkan device does.
+    return vk_frames.requested() ? ax_utils::vulkan_compute_can_import_dmabuf() :
+                                   cl().can_use_dmabuf();
+  }
+
+  ax_utils::VkProgram::Kernel &vk_converter(ax_utils::VkProgram &vk,
+      AxVideoFormat in_format, AxVideoFormat out_format, int num_planes)
+  {
+    //  VkProgram caches on the source text, so recomposing it per frame costs
+    //  the string build and no compilation.
+    return vk.build_kernel_from_source(
+        build_glsl_kernel_source(in_format, out_format, num_planes), "main");
+  }
+
+  //  The `vulkan` property: how a pipeline asks this operator to run its
+  //  kernel on Vulkan rather than OpenCL.
+  void request_vulkan(bool requested)
+  {
+    vk_frames.request(requested);
+  }
+
+  //  Built on first OpenCL use, never at construction: a run whose every frame
+  //  goes to Vulkan must work on a box that has no OpenCL device at all, and
+  //  CLProgram's constructor needs one.
+  ax_utils::CLProgram &cl() const
+  {
+    if (!cl_program) {
+      cl_program.emplace("", cl_context ? &*cl_context : nullptr, cl_logger);
+    }
+    return *cl_program;
   }
 
   private:
-  CLProgram program;
+  //  A copy, not the caller's pointer: the handle behind it is destroyed when
+  //  initialisation returns, while the device may not be built until the
+  //  first frame that needs one.
+  mutable std::optional<ax_utils::opencl_details> cl_context;
+  Ax::Logger &cl_logger;
+  mutable std::optional<ax_utils::CLProgram> cl_program;
   int flip_type{};
+  ax_utils::VulkanFrames vk_frames;
   int error{};
   ax_utils::KernelCache kernel_cache;
 };
@@ -147,6 +213,7 @@ allowed_properties()
   static const std::unordered_set<std::string> allowed_properties{
     "format",
     "flip_method",
+    "vulkan",
   };
   return allowed_properties;
 }
@@ -167,6 +234,8 @@ init_and_set_static_properties_with_context(
   }
   prop->color_convert = std::make_unique<CLColorConvert>(
       flip_type, static_cast<ax_utils::opencl_details *>(context), logger);
+  prop->color_convert->request_vulkan(
+      Ax::get_property(input, "vulkan", "ColorConvertProperties", false));
   return prop;
 }
 

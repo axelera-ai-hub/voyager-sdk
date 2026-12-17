@@ -3,6 +3,12 @@ title: "YAML Pipeline Operators"
 ---
 # YAML Pipeline Operators
 
+> [!WARNING]
+> **Deprecated:** the YAML pipeline flow (`deploy.py`, `inference.py`, YAML network files and
+> `InferenceStream`). Build new applications with the
+> [Pipeline Builder](../pipeline-builder/README.md), starting from a Model Zoo recipe.
+> [Moving from YAML pipelines](../pipeline-builder/README.md#moving-from-yaml-pipelines) gives the replacement for each step.
+
 Reference for all pre- and post-processing operators that can be used in the `pipeline:` section of a network YAML file.
 
 These operators handle the CPU-side work: loading inputs, transforming images before the model, and decoding outputs after it. They are distinct from the [GStreamer operators](gst-operators.md), which run in the live-video pipeline.
@@ -39,9 +45,22 @@ Loads a region of interest from the input image. Used in cascaded pipelines wher
 
 Crops the input image from the center. Equivalent to `torchvision.transforms.CenterCrop()`.
 
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `width` | integer | — | Crop width. |
+| `height` | integer | — | Crop height. |
+
 #### `letterbox`
 
 Resizes the image while preserving aspect ratio, padding the remainder with a constant value to reach the target dimensions. Used by YOLO models.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `width` | integer | — | Target width. |
+| `height` | integer | — | Target height. |
+| `scaleup` | boolean | `true` | Also enlarge images smaller than the target; `false` only shrinks and pads. |
+| `half_pixel_centers` | boolean | `false` | Use half-pixel centers for the resize. |
+| `pad_val` | integer | `114` | Pixel value of the padding. |
 
 #### `resize`
 
@@ -108,7 +127,7 @@ Converts the color space of the input image. Follows OpenCV `cvtColor` conventio
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `conversion` | string | Conversion code, e.g. `RGB2BGR`. |
+| `conversion` | string | Conversion code, e.g., `RGB2BGR`. |
 
 Supported conversions: `RGB2GRAY`, `GRAY2RGB`, `RGB2BGR`, `BGR2RGB`, `BGR2GRAY`, `GRAY2BGR`.
 
@@ -135,7 +154,7 @@ Set `scale: false` when you have already scaled values via `linear-scaling` or `
 | `decode-ssd-mobilenet` | Decodes SSD MobileNet detection output. |
 | `decodeyolo` | Decodes YOLO detection output. |
 | `topk` | Returns the top-K class indices and scores from a classification output. |
-| Multi-object tracker (SORT / OC-SORT / ByteTrack) | Associates detections across frames and assigns track IDs. |
+| `tracker` | Multi-object tracker (SORT, OC-SORT, ByteTrack or TrackTrack): associates detections across frames and assigns track IDs. |
 
 ---
 
@@ -216,4 +235,4 @@ img = np.transpose(img, (2, 0, 1))
 - `torch-totensor` always permutes to NCHW — place it last in the preprocess chain.
 - `torch-totensor` with `scale: true` divides by 255. If you apply `linear-scaling` or `normalize` first in integer space, set `scale: false`.
 - `normalize` expects values in `[0, 1]` when used after `torch-totensor` with `scale: true`. When used before `torch-totensor`, ensure `scale: false`.
-- Use `convert-color` when the model expects a different channel order than your input source (e.g. camera outputs BGR, model expects RGB).
+- Use `convert-color` when the model expects a different channel order than your input source (e.g., camera outputs BGR, model expects RGB).

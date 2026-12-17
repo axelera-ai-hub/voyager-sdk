@@ -20,6 +20,12 @@
 #include "AxLog.hpp"
 #include "AxPlugin.hpp"
 
+// [tracy] Outside the __linux__ guard on purpose: the AX_ZONE* macros are used
+// unconditionally in the class bodies below, and this header is platform-neutral
+// (pure no-op macros, and it pulls in nothing at all unless AX_ENABLE_TRACY).
+// Inside the guard, any non-Linux build fails with "AX_ZONE undeclared".
+#include "AxTracy.hpp"
+
 #ifdef __linux__
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -354,7 +360,7 @@ class ManagedDataInterface
     if (auto *video = std::get_if<AxVideoInterface>(&data_)) {
       video->data = buffers_.empty() ? nullptr : buffers_[0].get();
     } else if (auto *tensors = std::get_if<AxTensorsInterface>(&data_)) {
-      for (auto i = 0; i != tensors->size(); ++i) {
+      for (size_t i = 0; i != tensors->size(); ++i) {
         auto &t = (*tensors)[i];
         t.data = buffers_.empty() ? nullptr : buffers_[i].get();
       }
@@ -367,7 +373,7 @@ class ManagedDataInterface
       video->data = nullptr;
       video->ocl_buffer = ocl_buffers_.empty() ? nullptr : ocl_buffers_[0].get();
     } else if (auto *tensors = std::get_if<AxTensorsInterface>(&data_)) {
-      for (auto i = 0; i != tensors->size(); ++i) {
+      for (size_t i = 0; i != tensors->size(); ++i) {
         auto &t = (*tensors)[i];
         t.ocl_buffer = ocl_buffers_.empty() ? nullptr : ocl_buffers_[i].get();
         t.data = nullptr;
@@ -796,12 +802,87 @@ AxVideoInterface create_roi(
 void validate_output_format(AxVideoFormat format, std::string_view prop_fmt,
     std::string_view label, std::span<const AxVideoFormat> valid_formats);
 
+// [tracy] The label builders below exist only in a build with AX_ENABLE_TRACY:
+// their callers are all in libaxstreamer, which is built with or without it as
+// a whole, and a build without it keeps neither their code nor their strings.
+#if defined(AX_ENABLE_TRACY)
+
+// [tracy] Operator names are derived from the library file, so they arrive as
+// "libtransform_resize_0". Drop the "lib" to keep trace labels short; the trailing
+// instance counter is kept, because it is what tells two uses of the same operator
+// apart. Returns by value on purpose - name() also returns by value, so a
+// string_view here would dangle.
+//
+// The directory must be stripped FIRST: when AX_SUBPLUGIN_PATH is set, load_plugin
+// prefixes the search directory onto the library path, so the name arrives as
+// "/opt/.../libtransform_resize_0" - which has no leading "lib" and would otherwise
+// make every zone and thread label an absolute path.
+inline std::string
+tracy_short_name(const std::string &n)
+{
+  const auto slash = n.find_last_of('/');
+  const std::string_view base = slash == std::string::npos ?
+                                    std::string_view{ n } :
+                                    std::string_view{ n }.substr(slash + 1);
+  return std::string{ base.starts_with("lib") ? base.substr(3) : base };
+}
+
+// [tracy] The two label builders below append with += and deliberately avoid
+// operator+ on strings.
+//
+// GCC 12 emits a FALSE-POSITIVE -Wrestrict inside
+// operator+(const char*, basic_string&&) ("accessing 9223372036854775810 or
+// more bytes"), and this tree builds -Werror, so a "[" + std::string(x) + "] "
+// chain fails to compile there while building fine on GCC 13. Appending never
+// goes through those overloads, so this is version-independent by construction
+// rather than by suppressing a diagnostic (which would have to be done
+// tree-wide and could hide a real aliasing bug).
+
+// Thread label for a fused operator row: "[pre] transform_resize_0".
+inline std::string
+tracy_thread_label(const char *phase, const std::string &op)
+{
+  std::string s = "[";
+  s += phase;
+  s += "] ";
+  s += tracy_short_name(op);
+  return s;
+}
+
+// Thread order for a fused operator row: the phase band plus the position of
+// the operator in its pipeline half, kept inside the band.
+inline int
+tracy_thread_order(const char *phase, int which)
+{
+  const int band = std::strcmp(phase, "pre") == 0 ? AX_TRACY_THREAD_ORDER_PRE :
+                                                    AX_TRACY_THREAD_ORDER_POST;
+  return AX_TRACY_THREAD_ORDER_IN_BAND(band, which);
+}
+
+// Zone label for a sub-plugin call: "[gst][pre] transform_resize_0", or
+// "[gst][?] ..." where the phase is not knowable at that call site.
+inline std::string
+tracy_zone_label(const std::string &phase, const std::string &op)
+{
+  std::string s = "[gst][";
+  if (phase.empty()) {
+    s += '?';
+  } else {
+    s += phase;
+  }
+  s += "] ";
+  s += tracy_short_name(op);
+  return s;
+}
+
+#endif // AX_ENABLE_TRACY
+
 template <typename PluginType, typename PluginBase>
 class LoadedPlugin : public PluginBase
 {
   public:
   LoadedPlugin(Ax::Logger &logger, Ax::SharedLib &&shared, std::string options,
-      AxAllocationContext *context, std::string mode = "none");
+      AxAllocationContext *context, std::string mode = "none", std::string phase = "");
 
   std::string name() const override
   {
@@ -834,6 +915,17 @@ class LoadedPlugin : public PluginBase
   Ax::SharedLib shared_;
   std::string name_;
   std::string mode_;
+  // [tracy] Zone label, built ONCE at construction as "[gst][<phase>] <name>".
+  //
+  // Deliberately NOT behind #if AX_ENABLE_TRACY: this class is defined inline in a
+  // header instantiated by both axstreamer and gstaxstreamer, so a conditional
+  // member would give the two targets different class LAYOUTS - a far worse ODR
+  // violation than the one the mirrored CMake gate already fixed. One std::string
+  // per loaded operator (a handful, at load time) buys immunity from that.
+  //
+  // Precomputed because name() returns by VALUE: building the label per call would
+  // add a malloc to every operator invocation, i.e. per frame per operator.
+  std::string tracy_label_;
   StringSet allowed_;
 };
 
@@ -850,6 +942,23 @@ class LoadedInPlace : public LoadedPlugin<Ax::V1Plugin::InPlace, InPlace>
   void inplace(const AxDataInterface &interface, unsigned int subframe_index,
       unsigned int number_of_subframes, MetaMap &map) override
   {
+    // [tracy] UNIVERSAL operator funnel. Every operator reaches its subplugin
+    // through one of the three Loaded* wrappers, on BOTH execution paths: the
+    // fused AxInferenceNet chain (TransformOp/InPlaceOp/DecodeOp hold an
+    // Ax::Transform& etc.) and the standalone GStreamer elements
+    // (GstAxTransform/GstAxInPlace/GstAxDecode hold a unique_ptr to the same
+    // interface). So this covers whatever combination hardware detection picks:
+    // fused or not, OpenCL or CPU variant. That is why it is here and not in
+    // the individual ops.
+    //
+    // The zone is NAMED PER CALL from tracy_label_ ("[gst][pre] inplace_normalize"):
+    // unlike OperatorList::operator_thread (one op per thread, so the thread name
+    // identifies it), these run on shared GStreamer streaming threads where several
+    // ops take turns, so the phase and the operator must be on the zone itself.
+    // AX_ZONE_DYNAMIC, not a renamed static zone: only a distinct source location
+    // gives one row PER OPERATOR in Statistics and in tracy-csvexport.
+    AX_ZONE_DYNAMIC(PIPELINE, tracy_label_.c_str());
+    AX_ZONE_VALUE_CURRENT_FRAME();
     fns.inplace(interface, subplugin_data.get(), subframe_index,
         number_of_subframes, map, logger);
   }
@@ -868,6 +977,9 @@ class LoadedTransform : public LoadedPlugin<Ax::V1Plugin::Transform, Transform>
   void transform(const AxDataInterface &input, const AxDataInterface &output,
       unsigned int subframe_index, unsigned int subframe_count, MetaMap &meta_map) override
   {
+    // [tracy] see the note on LoadedInPlace::inplace above.
+    AX_ZONE_DYNAMIC(PIPELINE, tracy_label_.c_str());
+    AX_ZONE_VALUE_CURRENT_FRAME();
     fns.transform(input, output, subplugin_data.get(), subframe_index,
         subframe_count, meta_map, logger);
   }
@@ -917,6 +1029,9 @@ class LoadedDecode : public LoadedPlugin<Ax::V1Plugin::Decode, Decode>
   void decode_to_meta(const AxTensorsInterface &tensors, unsigned int subframe_index,
       unsigned int number_of_subframes, MetaMap &map, const AxDataInterface &video) override
   {
+    // [tracy] see the note on LoadedInPlace::inplace above.
+    AX_ZONE_DYNAMIC(PIPELINE, tracy_label_.c_str());
+    AX_ZONE_VALUE_CURRENT_FRAME();
     return fns.decode_to_meta(tensors, subplugin_data.get(), subframe_index,
         number_of_subframes, map, video, logger);
   }

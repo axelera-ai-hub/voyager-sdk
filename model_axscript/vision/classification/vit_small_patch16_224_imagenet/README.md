@@ -25,7 +25,7 @@ depth:
 | padded sequence (multiple of 64) | 320 | 256 |
 | patch projection K (C*P*P) | 588, padded to 640 | 768 |
 | LayerScale | learned per block | absent, so the reference keeps `ls1`/`ls2` at ones |
-| upstream | HuggingFace `Dinov2Model` | timm `VisionTransformer` |
+| upstream | Hugging Face `Dinov2Model` | timm `VisionTransformer` |
 | output | tokens | ImageNet-1k logits (host head) |
 
 Two pieces are specific to this upstream, and both live behind the `EncoderSource` seam
@@ -41,11 +41,14 @@ needs no upstream checkpoint.
 
 ## How to build and run it
 
+This card uses timm for its checkpoint and its preprocessing, at build and at run time, and the SDK does not install it. Install it first:
+
 ```bash
+pip install "timm>=1.0.16,<2"
 python -m model_axscript.vision build vit_small_patch16_224-imagenet                  # compile
 python -m model_axscript.vision run vit_small_patch16_224-imagenet image.jpg          # top-5 classes
 python -m model_axscript.vision benchmark vit_small_patch16_224-imagenet image.jpg    # + ms / fps
-python -m model_axscript.vision run vit_small_patch16_224-imagenet image.jpg --device metis-0:2d:0
+python -m model_axscript.vision run vit_small_patch16_224-imagenet image.jpg --device metis-0-2d-0
 ```
 
 Calibration uses the GPU automatically (`--cal-device cpu` to force CPU) on real natural images
@@ -65,8 +68,8 @@ model's `make_config` returns, and the refusal prints it.
 
 The upstream is pluggable: `TimmViTSource` is one `EncoderSource`
 (`model_axscript/vision/shared/source.py`). A fine-tune of the same architecture only changes
-`repo_id` in `make_config`. A different upstream (torchvision, a local checkpoint, our export and
-SoT flow) implements `EncoderSource` and maps its weights into `reference.DinoV2Model`; the
+`repo_id` in `make_config`. A different upstream (torchvision, a local checkpoint, a weight you
+exported) implements `EncoderSource` and maps its weights into `reference.DinoV2Model`; the
 mapping helper `load_vit_state_dict` already covers any timm-layout plain ViT, and refuses a
 checkpoint carrying LayerScale, QK-norm or a gated MLP rather than dropping those weights in
 silence.
@@ -76,7 +79,7 @@ activation LUT ranges are fitted from whatever you supply.
 
 ## Accuracy
 
-Top-1 on a labelled ImageNet val sample, measured twice on the same images (device int8 and the fp
+Top-1 on a labeled ImageNet val sample, measured twice on the same images (device int8 and the fp
 reference, through the same host head) and reported with the gap:
 
 ```bash

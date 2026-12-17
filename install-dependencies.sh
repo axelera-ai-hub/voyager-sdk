@@ -28,7 +28,9 @@ sudo apt-get install -y \
     libsimde-dev \
     libswscale-dev \
     libva-dev \
+    libvulkan-dev \
     libvulkan1 \
+    mesa-vulkan-drivers \
     ninja-build \
     nlohmann-json3-dev \
     ocl-icd-opencl-dev \

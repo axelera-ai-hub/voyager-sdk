@@ -121,6 +121,12 @@ gst_opencl_map(GstMemory *mem, gsize maxsize, GstMapFlags flags)
     GST_ERROR_OBJECT(ocl_mem, "Unable to map non OpenCL memory");
     return nullptr;
   }
+  try {
+    ocl_mem->buffer.vk_pending.finish();
+  } catch (const std::exception &e) {
+    GST_ERROR_OBJECT(ocl_mem, "Failed to finish a Vulkan dispatch: %s", e.what());
+    return nullptr;
+  }
   //  If we have a buffer, then we need to map it into CPU space
   //  Once we have done that we can release the buffer and any dependencies
   if (ocl_mem->buffer.buffer) {
@@ -179,6 +185,8 @@ gst_opencl_free(GstAllocator *allocator, GstMemory *mem)
     return;
   }
   GstOpenCLMemory *ocl_mem = GST_OPENCL_MEMORY_CAST(mem);
+  //  Waits for any Vulkan dispatch still using the memory freed below.
+  ocl_mem->buffer.vk_pending.clear();
   if (ocl_mem->buffer.buffer) {
     cl_int error = clReleaseMemObject(ocl_mem->buffer.buffer);
     if (error != CL_SUCCESS) {
@@ -186,6 +194,7 @@ gst_opencl_free(GstAllocator *allocator, GstMemory *mem)
     }
   }
   release_buffer_dependencies(ocl_mem);
+  ocl_mem->buffer.gpu_wraps.reset();
   std::free(ocl_mem->buffer.data.data());
   delete ocl_mem;
 }
@@ -301,6 +310,8 @@ gst_opencl_mem_reset(GstMemory *mem)
     return;
   }
   auto *ocl_mem = GST_OPENCL_MEMORY_CAST(mem);
+  //  Waits for any Vulkan dispatch still reading the dependencies released below.
+  ocl_mem->buffer.vk_pending.clear();
   release_buffer_dependencies(ocl_mem);
 }
 

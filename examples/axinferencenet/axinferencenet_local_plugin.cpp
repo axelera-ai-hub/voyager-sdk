@@ -4,6 +4,7 @@
 // This allows users to implement their own postprocessing logic
 // instead of relying on built-in metadata or postprocessing.
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <filesystem>
@@ -22,9 +23,6 @@
 #include "AxFFMpegVideoDecoder.hpp"
 #include "AxOpenCVRender.hpp"
 #include "AxOpenCVVideoDecoder.hpp"
-
-using namespace std::string_literals;
-constexpr auto DEFAULT_LABELS = "ax_datasets/labels/coco.names";
 
 namespace
 {
@@ -90,8 +88,7 @@ parse_args(int argc, char **argv)
     std::exit(1);
   }
   if (labels.empty()) {
-    const auto root = std::getenv("AXELERA_FRAMEWORK");
-    labels = read_labels(!root || root[0] == '\0' ? DEFAULT_LABELS : root + "/"s + DEFAULT_LABELS);
+    labels = read_labels(DEFAULT_LABELS);
   }
 
   return { model_properties, labels, input };
@@ -313,7 +310,8 @@ main(int argc, char **argv)
   if (out_plugin == std::end(props.postproc)) {
     throw std::runtime_error("Error: Could not find decode plugin in postprocessing pipeline.");
   }
-  *out_plugin = Ax::OperatorProperties{};
+  // Drop the decoder and anything after it; the stages must stay contiguous.
+  std::fill(out_plugin, std::end(props.postproc), Ax::OperatorProperties{});
 
   // Load all the plugins, and push our own decoder onto the end of the postproc
   auto loaded = Ax::load_inferencenet_plugins(props, logger, nullptr);

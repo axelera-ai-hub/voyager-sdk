@@ -191,7 +191,7 @@ class DeltaNetStepRvv(ScriptOp):
         # One transpose per gate word, not the 64 the DPU decode path needed per head.
         def per_head(word):
             rows = axol.atomic.vector_transpose(
-                axol.atomic.repeat(axol.atomic.reshape(word, shape=(1, 1)), (PWORD, 1)), 0, 1
+                axol.core.repeat(axol.atomic.reshape(word, shape=(1, 1)), (PWORD, 1)), 0, 1
             )
             return axol.atomic.copy(rows[0:bh, :])
 

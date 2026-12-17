@@ -110,8 +110,10 @@ def _synth_inputs(spec: dict) -> list[np.ndarray]:
     data-dependent control flow -- so a kernel's cycle count is exact for a given shape
     whatever the data. Small values keep the int8 paths off their saturation limits.
     """
+    # The merged model.json carries IO under graphs.default; older ones at the top level.
+    spec_inputs = spec.get("graphs", {}).get("default", {}).get("inputs", spec.get("inputs"))
     inputs = []
-    for spec_in in spec["inputs"]:
+    for spec_in in spec_inputs:
         dtype = _NP_DTYPE[spec_in["dtype"]]
         shape = tuple(spec_in["shape"])
         if np.issubdtype(dtype, np.unsignedinteger):
@@ -375,7 +377,6 @@ def compile_and_measure(
             target=Target.DEVICE,
             num_cores=cores,
             resources=max(cores, 1) / NUM_AI_CORES[hw],
-            enable_tiling_injection=True,
             enable_buffer_promotion=promote,
             enable_llm_support=True,
             assign_unique_input_pools=True,
@@ -441,7 +442,7 @@ def _ablate_vision(op: str):
         # dtype, so passing v through is shape-legal. Removes QK^T, the softmax LUT
         # chain and P@V.
         def _no_sdpa(q, k, v, *args, **kwargs):
-            return axol.atomic.dpu_cast(v, output=BufferInfo(dtype="int8x64"))
+            return axol.core.dpu_cast(v, output=BufferInfo(dtype="int8x64"))
 
         patches.append((axol.core, "scaled_dot_product_attention", _no_sdpa))
     elif op == "layernorm":
@@ -449,7 +450,7 @@ def _ablate_vision(op: str):
         # stand-in has to be a cast, not a passthrough -- that keeps the dtype contract
         # and prices the reduce, not the quantize.
         def _no_ln(x, lut, eps, *, output_dtype=None, **kwargs):
-            return axol.atomic.dpu_cast(x, output=BufferInfo(dtype=output_dtype or "int8x64"))
+            return axol.core.dpu_cast(x, output=BufferInfo(dtype=output_dtype or "int8x64"))
 
         patches.append((ln_mod, "layer_norm_dpu_reduce_mshard", _no_ln))
     elif op == "mlp":
@@ -460,13 +461,13 @@ def _ablate_vision(op: str):
         # a DDR-to-DDR move of one activation (256x1024 fp16 = 0.5 MB), so this ablation
         # UNDER-states the MLP's cost by that move rather than over-stating it.
         def _no_mlp(f2, *args, out_dtype=None, **kwargs):
-            return axol.atomic.dpu_cast(args[5], output=BufferInfo(dtype=out_dtype))
+            return axol.core.dpu_cast(args[5], output=BufferInfo(dtype=out_dtype))
 
         patches.append((dino_mod, "_mlp_out", _no_mlp))
     elif op == "o_proj":
         # o_proj + its residual add -> a copy of the residual, for the same aliasing reason.
         def _no_o_proj(a, b, dq, residual, *, out_dtype=None, **kwargs):
-            return axol.atomic.dpu_cast(residual, output=BufferInfo(dtype=out_dtype))
+            return axol.core.dpu_cast(residual, output=BufferInfo(dtype=out_dtype))
 
         patches.append((resid_mod, "mshard_matmul_residual", _no_o_proj))
     else:

@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Build a vision card on the IMPORTED DINOv2 implementation, sourced through EncoderSource.
 
-This is the vision family's build. `model_axscript/llm/models/dino/` authors the device graph
+This is the vision family's in-tree builder; `builder.py` picks it or `axten_encoder` per card,
+by `implementation`. `model_axscript/llm/models/dino/` authors the device graph
 and everything after calibration is its code path unchanged; what this module adds is the
 SEAM, plus the artifact files that go beside the compiled graph.
 
@@ -74,6 +75,22 @@ def calibration_pixels(config, source) -> list:
     return [processor(images=image, return_tensors="pt").pixel_values for image in images]
 
 
+def _require_sdpa_weights_zero_point(zero_point: int) -> None:
+    """Refuse a nonzero zero point before calibration, on a compiler whose SDPA cannot take it."""
+    if not zero_point:
+        return
+    import inspect
+
+    from axelera.compiler.alto import axol
+
+    sdpa = axol.core.scaled_dot_product_attention
+    if "weights_zero_point" not in inspect.signature(sdpa).parameters:
+        raise RuntimeError(
+            f"sdpa_weights_zero_point={zero_point} needs a compiler whose "
+            "scaled_dot_product_attention takes weights_zero_point; this one does not"
+        )
+
+
 def load_calibrated(config, *, seg_head_dim: int | None = None):
     """Load the upstream, build the imported reference, and calibrate it to int8.
 
@@ -83,7 +100,19 @@ def load_calibrated(config, *, seg_head_dim: int | None = None):
     `seg_head_dim` is the width a baked segmentation head expects. When it is given, the
     symmetric int8 scale of the final-norm output is calibrated too, because that output
     becomes the head's activation input on device.
+
+    Runs at ``config.cal_threads`` torch threads, whoever calls it (the door's build, or the
+    zoo's eval building through this module): the count changes the calibrated weights, see
+    ``shared.hardware.DEFAULT_CAL_THREADS``.
     """
+    from model_axscript.shared.hardware import DEFAULT_CAL_THREADS, calibration_threads
+
+    with calibration_threads(getattr(config, "cal_threads", DEFAULT_CAL_THREADS)):
+        return _load_calibrated(config, seg_head_dim=seg_head_dim)
+
+
+def _load_calibrated(config, *, seg_head_dim: int | None = None):
+    """`load_calibrated`'s body, at whatever thread count it is called."""
     from model_axscript.llm.models.dino.reference import DinoV2Model, smoothquant_groups
     from model_axscript.llm.quant import (
         enable_w8a8,
@@ -94,6 +123,7 @@ def load_calibrated(config, *, seg_head_dim: int | None = None):
 
     from .build import _source
 
+    _require_sdpa_weights_zero_point(config.sdpa_weights_zero_point)
     source = _source(config)
     reference = source.load_reference()
     pixels = calibration_pixels(config, source)
@@ -108,6 +138,7 @@ def load_calibrated(config, *, seg_head_dim: int | None = None):
     block_config = _imported_block_config(
         source.block_config(reference, _round_up(seq_real, _ALIGN), image_size)
     )
+    block_config.sdpa_weights_zero_point = int(config.sdpa_weights_zero_point)
     if seg_head_dim is not None and seg_head_dim != block_config.hidden_size:
         raise ValueError(
             f"the segmentation head expects a {seg_head_dim}-wide backbone and this one is "
@@ -196,12 +227,12 @@ def check_reference_against_upstream(source, reference, model, pixels, *, floor:
 
 
 def build_artifact(config):
-    """Calibrate and compile one encoder artifact, for every vision card.
+    """Calibrate and compile one encoder artifact, for a card that names this builder.
 
-    The one vision build path. This tree used to carry a second author of the device graph
-    beside the imported one, and consolidating on the import left this the only one; the
-    artifact is the same SHAPE of directory whatever the card (model.json, pipeline.json,
-    host_params.npz, meta.json) and one contract gates it.
+    The in-tree build path; `axten_encoder.build_artifact` is the other. This tree used to carry
+    a second in-tree author of the device graph beside the imported one, and consolidating on the
+    import left this the only one; the artifact is the same SHAPE of directory whatever the card
+    (model.json, pipeline.json, host_params.npz, meta.json) and one contract gates it.
 
     `config.head` bakes a linear segmentation head into the final kernel, so the graph
     emits per-token class logits instead of features, in the same single dispatch. The head is
@@ -243,6 +274,8 @@ def build_artifact(config):
         block_config,
         artifact_dir,
         cores=config.shard,
+        dpu_unroll=config.dpu_unroll,
+        generation=config.generation,
         final_norm=config.final_norm,
         seg_head_w=seg_w,
         seg_head_b=seg_b,

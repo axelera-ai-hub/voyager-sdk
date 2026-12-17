@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import abc
 import collections
+import contextlib
 import dataclasses
 import functools
 import itertools
+import threading
 from typing import TYPE_CHECKING, Any, ClassVar, Iterator, Type, TypeVar, final
 
 from axelera import types
@@ -19,6 +21,9 @@ if TYPE_CHECKING:
 
 LOG = logging_utils.getLogger(__name__)
 _VALID_LABEL_FORMATS = {'label': 'label', 'score': 0.56, 'scorep': 56.7, 'scoreunit': '%'}
+# Held to read or make a meta's objects: the renderer's thread and the application's may
+# both ask for them.
+_OBJECTS_LOCK = threading.Lock()
 
 
 class NoMasterDetectionsError(Exception):
@@ -135,6 +140,10 @@ def draw_bounding_boxes(meta, draw, show_labels=True, show_annotations=True, ove
         draw: The drawing context to use
         show_labels: Whether to draw class labels and scores (may be affected by environment variables)
         show_annotations: Whether to draw the bounding boxes themselves
+
+    Each box claims for its object in ``meta.objects`` where the meta's type has an
+    ``Object``, and for the meta otherwise, as does a box added after ``meta.objects`` was
+    first read.
     """
     from .. import config
 
@@ -148,13 +157,30 @@ def draw_bounding_boxes(meta, draw, show_labels=True, show_annotations=True, ove
     color_map = draw.options.bbox_class_colors
 
     if show_annotations:
-        for box, score, cls in zip(meta.boxes, meta.scores, class_ids):
-            if len(box) == 4:
-                _draw_bounding_box(box, score, cls, labels, draw, fmt, color_map, override_color)
-            else:
-                _draw_oriented_bounding_box(
-                    box, score, cls, labels, draw, fmt, color_map, override_color
-                )
+        objects = meta.objects if getattr(meta, 'Object', None) else None
+        for i, (box, score, cls) in enumerate(zip(meta.boxes, meta.scores, class_ids)):
+            with claiming(draw, claimant(meta, objects, i)):
+                if len(box) == 4:
+                    _draw_bounding_box(
+                        box, score, cls, labels, draw, fmt, color_map, override_color
+                    )
+                else:
+                    _draw_oriented_bounding_box(
+                        box, score, cls, labels, draw, fmt, color_map, override_color
+                    )
+
+
+def claimant(meta, objects, i):
+    """Return what box ``i`` of ``meta`` claims for: ``objects[i]``, or ``meta`` where
+    ``objects`` is None or has no object ``i``."""
+    return meta if objects is None or i >= len(objects) else objects[i]
+
+
+def claiming(draw, obj):
+    """Return ``draw.claiming(obj)``, or a context that claims nothing on a draw without
+    ``claiming``."""
+    method = getattr(draw, 'claiming', None)
+    return contextlib.nullcontext() if method is None else method(obj)
 
 
 class RestrictedDict(dict):
@@ -613,8 +639,9 @@ class AxTaskMeta(AxBaseTaskMeta):
         """
         if not self.Object:
             raise NotImplementedError(f"Specify {self.__class__.__name__}.Object ")
-        if not self._objects:
-            self._objects.extend(self.Object(self, i) for i in range(len(self)))
+        with _OBJECTS_LOCK:
+            if not self._objects:
+                self._objects.extend(self.Object(self, i) for i in range(len(self)))
         return self._objects
 
     def __init_subclass__(cls, **kwargs) -> None:
@@ -629,9 +656,13 @@ AxTaskMeta._subclasses = {}
 
 
 def _try_draw(obj, draw) -> None:
-    """Draw obj onto the given Draw context if it knows how to, otherwise skip it."""
+    """Draw obj onto the given Draw context if it knows how to, otherwise skip it.
+
+    What it draws claims for it, as :meth:`display.Draw.claiming` describes.
+    """
     if callable(draw_method := getattr(obj, 'draw', None)):
-        draw_method(draw)
+        with claiming(draw, obj):
+            draw_method(draw)
 
 
 @dataclasses.dataclass

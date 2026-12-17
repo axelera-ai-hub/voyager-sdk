@@ -199,17 +199,6 @@ VOC2007:
           - VOCdevkit/VOC2007/ImageSets/Main/test.txt
 
 
-Market1501ReIdDataset:
-  description: Market1501 for person re-identification
-  download_hint: Dataset is downloaded automatically into the ./data/reid folder.
-  splits:
-    val:
-      - name: val
-        url: https://media.axelera.ai/artifacts/model_cards/datasets/reid/market1501.zip
-        md5: 1093fbe5439e0c9542d1a58b5cc68203
-        drop_dirs: 0
-
-
 MOT17:
   description: MOT17 multi-object tracking dataset
   download_hint: Dataset is downloaded automatically into the ./data/mot folder. This is an already preprocessed dataset. See more details in the Data section https://github.com/GerardMaggiolino/Deep-OC-SORT/tree/main?tab=readme-ov-file
@@ -230,32 +219,6 @@ MOT20:
         md5: d64feaaad997cfb0bfa277618544450b
         drop_dirs: 0
 
-
-LFWPairs:
-  description: LFW Pair dataset for face recognition
-  download_hint: Dataset is downloaded automatically into the ./data/LFW/lfw-py folder.
-  splits:
-    val:
-      - name: val
-        url: https://media.axelera.ai/artifacts/model_cards/datasets/face/lfw-py.zip
-        md5: 0c57a2adf3e7683ba3e28443b6856059
-        drop_dirs: 0
-        check_files:
-          - lfw-py/lfw-deepfunneled
-          - lfw-py/pairs.txt
-
-LFWPeople:
-  description: LFW People dataset for face recognition
-  download_hint: Dataset is downloaded automatically into the ./data/LFW/lfw-py folder.
-  splits:
-    val:
-      - name: val
-        url: https://media.axelera.ai/artifacts/model_cards/datasets/face/lfw-py.zip
-        md5: 0c57a2adf3e7683ba3e28443b6856059
-        drop_dirs: 0
-        check_files:
-          - lfw-py/lfw-deepfunneled
-          - lfw-py/people.txt
 
 ADE20K:
   description: ADE20K SceneParse150 scene-parsing benchmark.
@@ -302,8 +265,8 @@ tiny-imagenet:
   # rather than in a folder of the data root. The revision is the pin: a set the hub owns end
   # to end has no archive of ours to checksum.
   download_hint: |
-    Read from the HuggingFace hub. Install the eval extra to get the client:
-    pip install "axelera-zoo[eval]".
+    Read from the HuggingFace hub through the `datasets` client, which
+    axelera-zoo installs; without the zoo: pip install datasets.
 
     Provenance: `zh-plus/tiny-imagenet` is a third-party upload of a 200-class
     64px subset of ILSVRC. It is not distributed by Axelera and we make no
@@ -315,3 +278,51 @@ tiny-imagenet:
       - hub:
           repo: zh-plus/tiny-imagenet
           revision: 5a77092c28e51558c5586e9c5eb71a7e17a5e43f
+
+kev-hard-v1:
+  description: Kev's hard-v1 decision suite (github.com/jaredpalmer/kev, Apache-2.0), at a pinned commit; documents with typed questions and the labelled option of each.
+  download_hint: Downloaded automatically from the Kev repository into the data root's kev/hard-v1/ folder.
+  splits:
+    test:
+      - name: test
+        url: https://raw.githubusercontent.com/jaredpalmer/kev/1f04cfa28e6a708485b28a9585010b9e436b776e/evals/hard-v1/test.jsonl
+        md5: c7110650dae7b5a658e95d3e34563f80
+        drop_dirs: 0
+        extract: false
+        check_files:
+          - test.jsonl
+
+typed-decisions:
+  description: Typed Decisions (huggingface.co/datasets/LocalLLaMA/typed-decisions, Apache-2.0), the `all` config's test split at a pinned revision; 400 states with five typed questions each and a soft gold distribution per question.
+  download_hint: Downloaded automatically from the HuggingFace hub into the data root's typed-decisions/ folder.
+  splits:
+    test:
+      - name: test
+        url: https://huggingface.co/datasets/LocalLLaMA/typed-decisions/resolve/94993b820b6d445cec3b2312511904c7eee2af9f/all/test-00000-of-00001.parquet
+        md5: 8e01eb3efdb2a350ec5be98425b579a9
+        drop_dirs: 0
+        extract: false
+        check_files:
+          - test-00000-of-00001.parquet
+
+imajev-bench:
+  description: ImajevBench v2.0-lite (huggingface.co/datasets/mohit67890/imajev-bench, CC BY 4.0, generated images CC0-1.0), its labelled dev and calibration splits; one typed question per record over a written state, an AI-generated picture, or both, with Unknown as an answer.
+  # Served by the HuggingFace hub, which caches it under the data root. The revision is the
+  # pin; the iterator also checks the records file against the card's published sha256.
+  download_hint: |
+    Read from the HuggingFace hub through `huggingface_hub`, which axelera-zoo installs, and
+    cached in the data root's imajev-bench/ folder.
+    The test split's labels are held by the benchmark's maintainers and are not declared here.
+  splits:
+    dev:
+      - hub:
+          repo: mohit67890/imajev-bench
+          revision: 043ab1f7425ef7b60e6206199cff43e1f80bc64f
+        check_files:
+          - datasets--mohit67890--imajev-bench/snapshots/043ab1f7425ef7b60e6206199cff43e1f80bc64f/records/records-public.jsonl
+    calibration:
+      - hub:
+          repo: mohit67890/imajev-bench
+          revision: 043ab1f7425ef7b60e6206199cff43e1f80bc64f
+        check_files:
+          - datasets--mohit67890--imajev-bench/snapshots/043ab1f7425ef7b60e6206199cff43e1f80bc64f/records/records-public.jsonl

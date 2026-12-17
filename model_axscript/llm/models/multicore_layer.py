@@ -132,6 +132,8 @@ class ModelSpec:
 
     has_qk_norm: bool  # qwen3: True (per-head q/k RMSNorm before RoPE); llama: False
     has_lm_head: bool = False  # llama appends a host lm_head kernel; qwen3 does not
+    sandwich_norms: bool = False  # RMSNorm on the o_proj and down_proj outputs
+    axq_mlp: bool = False  # SwiGLU MLP in AxQ8: per-row int8 activations (Europa, unfused)
     dpu_reduce_max_d_blocks: int = DPU_REDUCE_MAX_D_BLOCKS
 
 
@@ -144,6 +146,8 @@ def layer_dims(
     phase: str,
     chunk_len: int | None,
     spec: ModelSpec,
+    batch_size: int = 1,
+    kv_span: int | None = None,
 ) -> SimpleNamespace:
     """Resolve the per-layer sizes the kernel builders need.
 
@@ -151,6 +155,11 @@ def layer_dims(
     (qwen3: ``head_dim//64`` and ``head_dim``; llama: design-P ``head_dim_pw`` and the
     logical 64). The padded head dim is ``head_dim_pw * 64``; the attention ``scale``
     uses the *logical* dim (the padding lanes are zeros).
+
+    ``kv_span`` is used for context length bucketing when one can execute a prefill or decode
+    step on a sequence that is known to be shorter than the full context length that was allocated for.
+    It should be a length shorter than `ctx_len`, which will result in speedups
+    When unspecified, defaults to the full `ctx_len`.
     """
     hidden_dim = config.hidden_size
     hidden_dim_pw = hidden_dim // 64
@@ -158,9 +167,19 @@ def layer_dims(
     num_q_heads = config.num_attention_heads
     num_kv_heads = config.num_key_value_heads
     intermediate_dim = config.intermediate_size
+    kv_span = ctx_len if kv_span is None else kv_span
 
     use_dpu_hidden_norm = hidden_dim_pw <= spec.dpu_reduce_max_d_blocks
-    seq_len = 1 if phase == "decode" else (chunk_len if chunk_len else ctx_len)
+    if phase == "decode":
+        seq_len = 1
+    else:
+        seq_len = chunk_len if chunk_len else ctx_len
+        if seq_len > kv_span:
+            raise ValueError(
+                f"chunk_len {seq_len} exceeds kv_span {kv_span}: the prefill graph is "
+                f"compiled for chunk_len query positions, which cannot exceed the span "
+                f"they are sliced into"
+            )
 
     return SimpleNamespace(
         hidden_dim=hidden_dim,
@@ -177,30 +196,45 @@ def layer_dims(
         intermediate_dim=intermediate_dim,
         intermediate_dim_pw=intermediate_dim // 64,
         context_len=ctx_len,
+        kv_span=kv_span,
         seq_len=seq_len,
+        batch_size=batch_size,
+        rows=batch_size * seq_len,
         use_dpu_hidden_norm=use_dpu_hidden_norm,
     )
 
 
-def quantize_activation(x, qparams, leading, c_pw):
+def quantize_activation(x, qparams, leading, c_pw, *, batch: int = 1):
     """Fuse mul(scale)+add(zp)+cast-int8 into one llm.quantize datapath. ``x`` is
-    (1, *leading, c_pw); ``qparams`` is the host-interleaved (2*c_pw,) [scale, zp, ...]
+    (batch, *leading, c_pw); ``qparams`` is the host-interleaved (2*c_pw,) [scale, zp, ...]
     per-channel buffer (on-device strided interleave does not lower). Reshapes are free
     views (datapath fusion is buggy, so the chain is fused manually). Called from the
-    kernel ``main`` during tracing -- ops register into the active prim_func context."""
+    kernel ``main`` during tracing -- ops register into the active prim_func context.
+
+    The quantize itself is per-channel over the last axis and shape-agnostic above it, so
+    ``batch`` only has to survive the flatten/unflatten round trip (batch>1 folds into the
+    flattened row count like any other leading axis)."""
     from axelera.compiler.alto import axol
 
     from ..ops.quantize import quantize
 
-    n = int(np.prod(leading))
+    n = batch * int(np.prod(leading))
     x2d = axol.atomic.reshape(x, shape=(n, c_pw))
     qp1 = axol.atomic.reshape(qparams, shape=(2 * c_pw,))
     q = quantize(x2d, qp1)
-    return axol.atomic.reshape(q, shape=(1, *leading, c_pw))
+    return axol.atomic.reshape(q, shape=(batch, *leading, c_pw))
 
 
 def hidden_norm_quant(
-    x, consts, qparams, dims, fold: NormFold, *, output=None, force_tiled: bool = False
+    x,
+    consts,
+    qparams,
+    dims,
+    fold: NormFold,
+    *,
+    output=None,
+    force_tiled: bool = False,
+    cores: tuple[int, ...] | None = None,
 ):
     """RMSNorm over the hidden dim, result quantized to int8 for the next matmul (q/k/v
     or gate/up share one SmoothQuant group). Small hidden dims use the single-pass
@@ -213,6 +247,13 @@ def hidden_norm_quant(
     (see interleave_qparams), freeing the D_blocks weight registers the DPU op used to hold.
 
     ``output`` and ``force_tiled`` are forwarded to rms_norm_dpu_reduce.
+
+    ``cores`` (a core-id tuple of two or more) M-shards the dpu_reduce norm over the row
+    axis: rows are independent, so each core normalises its own contiguous band. The rows
+    must divide by the core count; the Kahan arm does not shard.
+
+    ``x`` is in the rows layout (1, dims.rows, hidden_dim_pw) -- the norm reduces over the
+    hidden axis only, so a batched call is just more rows.
     """
     from axelera.compiler.alto import axol
     from axelera.compiler.alto.axol.common import BufferInfo
@@ -226,16 +267,23 @@ def hidden_norm_quant(
             f"{qparams.name!r}; the fold is keyed by buffer name, so the two must agree"
         )
 
+    core_ids = tuple(int(c) for c in cores or ())
     if dims.use_dpu_hidden_norm:
+        norm = dict(normalized_shape=(dims.hidden_dim,), quant_params=qparams)
+        if len(core_ids) > 1:
+            if output is not None or force_tiled:
+                raise ValueError("an M-sharded norm allocates its own output and tiles its bands")
+            return _row_banded_norm(x, consts, core_ids, norm)
         return rms_norm_dpu_reduce(
             x,
             consts,
-            normalized_shape=(dims.hidden_dim,),
-            quant_params=qparams,
             invsqrt_method="additive",
             output=BufferInfo(dtype="int8x64") if output is None else output,
             force_tiled=force_tiled,
+            **norm,
         )
+    if len(core_ids) > 1:
+        raise ValueError("the Kahan norm arm does not M-shard; build it without cores")
     if output is not None or force_tiled:
         raise ValueError(
             "output and force_tiled are the dpu_reduce norm's; the Kahan arm allocates its own"
@@ -250,7 +298,45 @@ def hidden_norm_quant(
         (dims.hidden_dim,),
         invsqrt_method="additive",
     )
-    return quantize_activation(rms, qparams, (dims.seq_len,), dims.hidden_dim_pw)
+    return quantize_activation(rms, qparams, (dims.rows,), dims.hidden_dim_pw)
+
+
+def _row_banded_norm(x, consts, core_ids, norm: dict):
+    """The int8 hidden norm over ``x``'s row axis (1), one contiguous band per core.
+
+    Each band runs in its core's region between a barrier pair; the op takes no core of
+    its own, so the region places it, and ``force_tiled`` keeps a band on the tiled path a
+    row slice needs. Called during tracing.
+    """
+    from axelera.compiler.alto import axol
+    from axelera.compiler.alto import script as A
+    from tvm import tir
+
+    from ..ops.quantized_matmul_activation import slice_n
+    from ..ops.rms_norm_dpu_reduce import rms_norm_dpu_reduce
+
+    rows = int(x.shape[1])
+    if rows % len(core_ids):
+        raise ValueError(f"{rows} rows do not split evenly over cores {core_ids}")
+    band = rows // len(core_ids)
+    out = A.alloc_buffer(tuple(int(s) for s in x.shape), "int8x64", scope=x.scope())
+    # Written only inside the regions: one root-scope PWORD starts its live range first.
+    first = [0] * (len(out.shape) - 1) + [tir.Ramp(0, 1, 1)]
+    axol.atomic.full((1,), 0, output=tir.BufferSlice(tir.BufferLoad(out, first)))
+    for i, core in enumerate(core_ids):
+        lo, hi = i * band, (i + 1) * band
+        with A.AICore(core=core):
+            A.barrier(*core_ids)
+            rms_norm_dpu_reduce(
+                slice_n(x, 1, lo, hi),
+                consts,
+                invsqrt_method="additive",
+                output=slice_n(out, 1, lo, hi),
+                force_tiled=True,
+                **norm,
+            )
+            A.barrier(*core_ids)
+    return out
 
 
 def norm_consts(bundle, rng: dict, normalized_shape: tuple[int, ...], spec_entry):
@@ -334,6 +420,9 @@ class MulticoreDecoderImplementation(UniformDecoderImplementation):
     # Attention-only (KV cache is the sole threaded state): a partial last chunk can be
     # ingested as one padded prefill chunk rather than replayed token-by-token.
     chunked_remainder_via_padded_chunk = True
+    # The layer kernel takes a batch_size and declares its IO with the axis (see
+    # make_*_layer_kernel), so these graphs can be compiled for batch_size > 1.
+    supports_batching = True
 
     #: A decode step costs about as much as 128 prefill tokens on both generations, so a
     #: padded chunk wins from chunk_len // 128 real tokens. Measured on the Qwen3 fused
@@ -344,7 +433,7 @@ class MulticoreDecoderImplementation(UniformDecoderImplementation):
     #: once already.
     #:
     #: The one Metis-side cross-check brackets lower and is not yet reconciled: the shipped
-    #: smolvlm2-2.2b row (reports/llm/smolvlm2_2_2b_instruct.yaml -- this stack's text side,
+    #: smolvlm2-2.2b row (reports/vlm/smolvlm2_2_2b_instruct.yaml, this stack's text side,
     #: metis-0:1:0, ctx 2048, one full-context prefill) gives 4251.7 ms for 2048 positions
     #: against a 139 ms decode step, i.e. ~67 positions per step, and LFM2-VL measured 46
     #: for the same quantity (models/lfm2vl/text_impl.py REPLAY_COST_IN_POSITIONS). A family
@@ -352,61 +441,77 @@ class MulticoreDecoderImplementation(UniformDecoderImplementation):
     padded_chunk_breakeven_ratio = 128
 
     def _trig(self, positions, host_params):
-        from ..implementation import make_rope_cos_sin
+        """The kernel's single sin||cos buffer, from this implementation's `_rope_tables`.
 
-        cos, sin = make_rope_cos_sin(
-            positions, int(host_params["head_dim"]), float(host_params["rope_theta"])
+        Through the base's batched entry point, one row of the batch at a time, so a model
+        with its own frequency schedule or head layout (llama3 rescaling, MRoPE) overrides
+        the hook it already overrides for the non-multicore kernels, and nothing here. Kept
+        per positions and host params like `_rope_inputs`: it reads nothing else, or the
+        model sets `reuse_rope_tables` False.
+        """
+        cos, sin = self._rope_tables_batched(
+            positions,
+            int(host_params["head_dim"]),
+            float(host_params["rope_theta"]),
+            host_params.get("rope_inv_freq"),
         )
         return np.ascontiguousarray(np.concatenate([sin, cos], axis=2))
 
-    def prefill_inputs(self, host_params, token_ids, context_len):
-        from ..implementation import make_causal_mask, make_seq_pos
+    # This implementation's host contract, overriding the base one because it declares a
+    # single combined rope_trig (sin||cos) and a head-broadcast int8 mask. Every per-sequence
+    # input carries the batch axis: the embeddings hold each sequence's left-padded slot
+    # window, rope_trig its own positions (which the left pad decouples from the cache slot),
+    # and attn_mask its own pad slots.
 
-        if len(token_ids) > context_len:
-            raise ValueError(f"prompt length {len(token_ids)} exceeds context_len {context_len}")
-        positions = np.arange(context_len)
-        embeds = self.embed_tokens(np.array([token_ids]), host_params)
-        pad = context_len - len(token_ids)
-        if pad:
-            embeds = np.pad(embeds, ((0, 0), (0, pad), (0, 0), (0, 0)))
+    def _batch_inputs(
+        self,
+        host_params,
+        layout,
+        query_slots,
+        context_len,
+        base_write_slot,
+        ids=None,
+    ):
+        """The common {input: array} build for a batched call over cache slots `query_slots`.
+
+        `ids` overrides the token ids (the decode step feeds freshly sampled tokens rather
+        than prompt tokens at those slots); without it a slot holding no real token gets a
+        ZEROED embedding rather than an id-0 lookup -- the right-padding the pre-batching
+        prefill/chunk inputs applied, so a batch of one reproduces them bit-for-bit. Either way the mask drops those slots.
+
+        """
+        from ..host_inputs import make_batched_causal_mask, make_seq_pos
+
+        if ids is None:
+            embeds = self.embed_tokens(layout.slot_token_ids(query_slots), host_params)
+            embeds = embeds * layout.slot_live(query_slots)[:, :, None, None]
+        else:
+            embeds = self.embed_tokens(np.asarray(ids).reshape(layout.batch_size, -1), host_params)
+        positions = layout.positions(query_slots)
+        rope_key, mask_key = self._host_input_keys(
+            query_slots, positions, layout, context_len, ids
+        )
+        mask, rope = self._reused_host_inputs(
+            host_params,
+            # num_q_heads=1: the kernel declares the mask head-broadcast, so only the batch
+            # axis is materialised.
+            (
+                mask_key,
+                lambda: {
+                    "attn_mask": make_batched_causal_mask(
+                        query_slots, layout.pads, 1, context_len, dtype=np.int8
+                    )
+                },
+            ),
+            (rope_key, lambda: {"rope_trig": self._trig(positions, host_params)}),
+        )
         inputs = {
             "inputs_embeds": np.ascontiguousarray(embeds),
-            "attn_mask": make_causal_mask(positions, 1, context_len, dtype=np.int8),
-            "rope_trig": self._trig(positions, host_params),
-            "seq_pos": make_seq_pos(0),
+            **mask,
+            **rope,
+            "seq_pos": make_seq_pos(base_write_slot, rows=layout.batch_size),
         }
-        assert set(inputs) == {"inputs_embeds"} | set(self.shared_inputs)
-        return inputs
-
-    def _chunk_inputs(self, host_params, chunk_tokens, base_pos, context_len, chunk_len):
-        """Chunked-prefill inputs for one chunk_len-query chunk starting at base_pos
-        (combined rope_trig, 1-head int8 causal mask); last chunk is right-padded."""
-        from ..implementation import make_causal_mask, make_seq_pos
-
-        positions = np.arange(base_pos, base_pos + chunk_len)
-        embeds = self.embed_tokens(np.array([chunk_tokens]), host_params)
-        pad = chunk_len - len(chunk_tokens)
-        if pad:
-            embeds = np.pad(embeds, ((0, 0), (0, pad), (0, 0), (0, 0)))
-        inputs = {
-            "inputs_embeds": np.ascontiguousarray(embeds),
-            "attn_mask": make_causal_mask(positions, 1, context_len, dtype=np.int8),
-            "rope_trig": self._trig(positions, host_params),
-            "seq_pos": make_seq_pos(base_pos),
-        }
-        assert set(inputs) == {"inputs_embeds"} | set(self.shared_inputs)
-        return inputs
-
-    def step_inputs(self, host_params, token_id, position, context_len):
-        from ..implementation import make_causal_mask, make_seq_pos
-
-        inputs = {
-            "inputs_embeds": self.embed_tokens(np.array([[token_id]]), host_params),
-            "attn_mask": make_causal_mask(position, 1, context_len, dtype=np.int8),
-            "rope_trig": self._trig(position, host_params),
-            "seq_pos": make_seq_pos(position),
-        }
-        assert set(inputs) == {"inputs_embeds"} | set(self.shared_inputs)
+        assert set(inputs) == {"inputs_embeds"} | MulticoreDecoderImplementation.shared_inputs
         return inputs
 
     @property
@@ -417,8 +522,8 @@ class MulticoreDecoderImplementation(UniformDecoderImplementation):
     def tail_kernel(self, config):
         """The device lm_head, unless the build opted out (config.device_lm_head=False).
 
-        Decode phase only: the head is on the decode critical path, while prefill scores its
-        logits on the host through compute_logits_seq, off that path.
+        One head per stack width: decode's, and prefill's when its batch differs (a split
+        build's prefill hands the head one row), all reading one shared weight.
         """
         if not self.uses_device_head(config):
             return None
@@ -431,20 +536,23 @@ class MulticoreDecoderImplementation(UniformDecoderImplementation):
             # The head takes this implementation's norm arm, not the module default.
             build=partial(make_lm_head_kernel, spec=self.spec),
             layer_buffers=lm_head_buffers,
-            phases=("decode",),
+            phases=("decode", "prefill") if getattr(config, "split_batch", False) else ("decode",),
             enable_buffer_promotion=True,
         )
 
-    def decode_step(self, runtime, host_params, token_id: int, position: int, context_len: int):
+    def decode_step(self, runtime, host_params, token_ids, slot, layout, context_len):
         """One decode step through the fused stack+head graph when the artifact has one,
         else the two-call path."""
         from .lm_head_kernel import LM_HEAD_KIND
 
         fused = fused_graph_name(self._decode_graph_name(), LM_HEAD_KIND)
         if not self.has_device_head(runtime) or fused not in getattr(runtime, "graph_names", ()):
-            return super().decode_step(runtime, host_params, token_id, position, context_len)
-        logits = runtime.run(fused, self.step_inputs(host_params, token_id, position, context_len))
-        return np.asarray(logits, dtype=np.float32).reshape(-1)
+            return super().decode_step(runtime, host_params, token_ids, slot, layout, context_len)
+        logits = runtime.run(
+            fused, self._batch_step_inputs(host_params, token_ids, slot, layout, context_len)
+        )
+        logits = np.asarray(logits, dtype=np.float32).reshape(layout.batch_size, -1)
+        return logits[:, : self._vocab(host_params)]
 
     def kernels(self):
         ks = [

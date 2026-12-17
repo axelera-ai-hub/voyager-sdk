@@ -37,7 +37,7 @@ from axelera.config import HardwareGeneration
 import numpy as np
 from tvm import tir
 
-from ._rvv import kernel_source, to_scalar
+from ._rvv import kernel_source, shard_bands, to_scalar
 
 _INTRINSIC_NAME = "rvv_imc_mm_quant"
 _F18 = "float18x64"
@@ -87,8 +87,8 @@ def _imc_matmul(
                         acc = A.mvm_accumulator()
                         A.reset_accumulator(acc)
                         for r in A.serial(0, k_blocks):
-                            acc[0] += A.mvm_1x1(ifd.pop(), imc_b[r, n])
-                        matmul_stream.push(acc[0])
+                            acc += A.mvm_1x1(ifd.pop(), imc_b[r, n])
+                        matmul_stream.push(acc)
                 for c in A.serial(n_blocks + 1):
                     with A.IFD(num=1):
                         scale_stream.push(sc[mi, c])
@@ -123,6 +123,14 @@ class ImcMmInt8(ScriptOp):
         description="(G, M, N/64) float32x64, or None to auto-allocate.",
     )
     core = Arg(int | None, default=None, kw=True, description="Optional AI core to run on.")
+    cores = Arg(
+        int | tuple[int, ...] | None,
+        default=None,
+        kw=True,
+        description="AI cores to distribute the BATCH across (int -> 0..n-1, tuple -> ids, "
+        "None/<=1 -> single core). Each core owns a contiguous band of g and drives its "
+        "own IMC array, so the batch is the natural axis: the entries share no operand.",
+    )
     generation = Arg(
         HardwareGeneration | None, default=None, kw=True, description="Hardware generation."
     )
@@ -147,32 +155,44 @@ class ImcMmInt8(ScriptOp):
         return {"output": BufferInfo(shape=(g, m, nb), dtype=_F32, scope=self.a.scope())}
 
     def implementation(self) -> None:
+        # The batch is the axis that shards: its entries share no operand, and each core
+        # drives its own IMC array, so a band of g per core needs no exchange.
+        shard_bands(self.cores, int(self.a.shape[0]), self.core, self._emit_batch)
+
+    def _emit_batch(self, lo: int, hi: int, core) -> None:
+        """Emit batch entries [lo, hi) on ``core``, one matmul per tile."""
         g, m, k, kk, nb = self._dims()
         kb = kk // PWORD
         n = nb * PWORD
+        band = hi - lo
 
         a_s = A.unpack(self.a, (g, m, kk))
         b_s = A.unpack(self.b, (g, k, n))
         out_s = A.unpack(self.output, (g, m, n))
 
-        # num_tiles=g forces one matmul per tile, so the IMC load and the MVM below see
-        # exactly one (K, N) operand. The tile slice is still 3-D, so it is reshaped to
-        # drop the unit batch axis before staging.
-        with A.tiles(g, num_tiles=g) as tile:
-            # Allocated at full extent and tiled, so the tiling pass sizes the actual L1
+        # num_tiles=band forces one matmul per tile, so the IMC load and the MVM below
+        # see exactly one (K, N) operand. The tile slice is still 3-D, so it is reshaped
+        # to drop the unit batch axis before staging.
+        #
+        # A.tiles()'s Ramp is 0-based whatever the band, so the L1 buffers -- already
+        # band-sized -- take it directly and the full-width DDR sources take one shifted
+        # by lo. See deltanet_step_rvv for the same correction.
+        with A.tiles(band, num_tiles=band) as tile:
+            src = tir.Ramp(tile.base + lo, tile.stride, tile.lanes)
+            # Allocated at band extent and tiled, so the tiling pass sizes the actual L1
             # region; a fixed leading 1 mismatches the symbolic partial-tile extent.
-            l1_a = A.alloc_buffer((g, m, kk), "float32", scope=A.L1)
-            l1_b = A.alloc_buffer((g, k, n), "float32", scope=A.L1)
+            l1_a = A.alloc_buffer((band, m, kk), "float32", scope=A.L1)
+            l1_b = A.alloc_buffer((band, k, n), "float32", scope=A.L1)
             # The quantized operands are allocated PACKED, because load_imc and the MVM
             # streams consume lane words; the extern gets scalar views of the same memory.
             qa_p = A.alloc_buffer((m, kb), "int8x64", scope=A.L1)
             qb_p = A.alloc_buffer((k, nb), "int8x64", scope=A.L1)
             sc_p = A.alloc_buffer((m, 1 + nb), _F32, scope=A.L1)
-            out_p = A.alloc_buffer((g, m, nb), _F32, scope=A.L1)
+            out_p = A.alloc_buffer((band, m, nb), _F32, scope=A.L1)
 
-            axol.atomic.copy(a_s.tile(tile, dim=0), output=l1_a.tile(tile, dim=0))
-            axol.atomic.copy(b_s.tile(tile, dim=0), output=l1_b.tile(tile, dim=0))
-            with A.Invoke(core=self.core):
+            axol.atomic.copy(a_s.tile(src, dim=0), output=l1_a.tile(tile, dim=0))
+            axol.atomic.copy(b_s.tile(src, dim=0), output=l1_b.tile(tile, dim=0))
+            with A.Invoke(core=core):
                 A.extern(
                     _INTRINSIC_NAME,
                     l1_a.tile(tile, dim=0),
@@ -187,19 +207,22 @@ class ImcMmInt8(ScriptOp):
             # out_p stays PACKED for the datapath (it writes lane words); the copy back
             # goes through a scalar view so both sides of it agree.
             axol.atomic.copy(
-                A.unpack(out_p, (g, m, n)).tile(tile, dim=0), output=out_s.tile(tile, dim=0)
+                A.unpack(out_p, (band, m, n)).tile(tile, dim=0), output=out_s.tile(src, dim=0)
             )
 
     def emulate(self) -> None:  # type: ignore[override]
         a = to_scalar(self.a).astype(np.float64)
         b = to_scalar(self.b).astype(np.float64)
-        out = to_scalar(self.output)
-        for gi in range(a.shape[0]):
-            sa = np.maximum(np.abs(a[gi]).max(axis=1, keepdims=True), 1e-30) / 127.0
-            sb = np.maximum(np.abs(b[gi]).max(axis=0, keepdims=True), 1e-30) / 127.0
-            qa = np.rint(np.clip(a[gi] / sa, -127, 127))
-            qb = np.rint(np.clip(b[gi] / sb, -127, 127))
-            out[gi] = (qa @ qb) * (sa * sb)
+        to_scalar(self.output)[...] = [reference(ai, bi) for ai, bi in zip(a, b)]
+
+
+def reference(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """``a @ b`` with a per-row int8 ``a`` and a per-column int8 ``b``."""
+    sa = np.maximum(np.abs(a).max(axis=1, keepdims=True), 1e-30) / 127.0
+    sb = np.maximum(np.abs(b).max(axis=0, keepdims=True), 1e-30) / 127.0
+    qa = np.rint(np.clip(a / sa, -127, 127))
+    qb = np.rint(np.clip(b / sb, -127, 127))
+    return (qa @ qb) * (sa * sb)
 
 
 imc_mm_int8 = register_op(

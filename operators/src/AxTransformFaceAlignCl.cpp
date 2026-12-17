@@ -1,6 +1,9 @@
 // Copyright Axelera AI, 2024
 #include <AxOpUtils.hpp>
+#include <filesystem>
+#include <fstream>
 #include <opencv2/core/ocl.hpp>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 #include "AxDataInterface.h"
@@ -12,7 +15,10 @@
 #include "AxMetaTracker.hpp"
 #include "AxOpUtils.hpp"
 #include "AxOpenCl.hpp"
+
+#include <optional>
 #include "AxUtils.hpp"
+#include "AxVulkanFrame.hpp"
 
 class CLWarpAffine;
 struct facealign_properties {
@@ -69,6 +75,59 @@ __kernel void warpaffine(%s__global uchar *out, int4 image_dims,
 
 )##";
 
+//  The same kernel in GLSL, for the Vulkan compute path. Face align samples
+//  bilinear through an affine matrix that maps destination to source, so it
+//  reuses the ported fragments and adds only the two dot products.
+std::string
+build_glsl_kernel_source(AxVideoFormat in_format, AxVideoFormat out_format,
+    int num_planes, bool has_fp16)
+{
+  const auto input = ax_utils::get_glsl_input_details(
+      in_format, ax_utils::Interpolation::bilinear, num_planes);
+  const auto output = ax_utils::get_glsl_output_details(in_format, out_format,
+      /*normalized=*/false);
+
+  std::string src = ax_utils::get_glsl_kernel_utils(has_fp16);
+  src += ax_utils::get_glsl_buffer_declarations(in_format, num_planes);
+  src += ax_utils::get_glsl_params_block(in_format, num_planes, R"##(    ivec4 image_dims;
+    ivec4 strides;
+    ivec4 offsets;
+    int   crop_x;
+    int   crop_y;
+    vec4  affine_matrix_r0;
+    vec4  affine_matrix_r1;
+    vec4  affine_matrix_r2;
+    vec4  affine_matrix_r3;
+    vec4  color_matrix_r0;
+    vec4  color_matrix_r1;
+    vec4  color_matrix_r2;
+    vec4  color_matrix_r3;
+    uint  fill;
+)##");
+  src += ax_utils::get_glsl_image_description(
+      { "p.image_dims.x", "p.image_dims.y", "p.crop_x", "p.crop_y", "p.fill" });
+  src += ax_utils::get_glsl_common_utils();
+  src += input.input_params;
+  src += output.input_params;
+  src += R"##(
+void main() {
+    int col = int(gl_GlobalInvocationID.x);
+    int row = int(gl_GlobalInvocationID.y);
+    if (row >= p.image_dims.w || col >= p.image_dims.z) {
+        return;
+    }
+    //  The matrix maps destination to source, so this is already the inverse
+    //  mapping and there is no divide: the third row is never a plane.
+    vec4 coord = vec4(float(col) + 0.5, float(row) + 0.5, 1.0, 0.0);
+    vec2 corrected = vec2(dot(coord, p.affine_matrix_r0), dot(coord, p.affine_matrix_r1));
+
+)##";
+  src += input.sampler;
+  src += output.sampler;
+  src += "}\n";
+  return src;
+}
+
 using ax_utils::buffer_details;
 using ax_utils::CLProgram;
 using ax_utils::opencl_details;
@@ -91,7 +150,9 @@ class CLWarpAffine
 
   public:
   CLWarpAffine(opencl_details *ocl, Ax::Logger &logger)
-      : program("", ocl, logger)
+      : cl_context(ocl ? std::optional<ax_utils::opencl_details>(*ocl) : std::nullopt),
+        cl_logger(logger),
+        vk_frames(logger, "facealign_cl")
   {
   }
 
@@ -133,30 +194,77 @@ class CLWarpAffine
       const cl_float16 &affine_in, bool downstream_supports_opencl)
   {
     auto num_planes = ax_utils::get_num_planes(in);
-    auto converter = get_converter(program, in.format, out.format, num_planes);
 
     bool start_flush = !downstream_supports_opencl;
-    auto outbuf = program.create_buffer(out, CL_MEM_WRITE_ONLY | CL_MEM_USE_HOST_PTR);
 
     cl_float16 affine
         = ax_utils::fold_crop_into_transform(affine_in, in.crop_x, in.crop_y);
     cl_int4 image_dims = ax_utils::image_dims_for_crop(in, out);
-    auto ri = ax_utils::prepare_run_inputs(program, in, out, num_planes);
     cl_uchar fill = 0;
 
-    program.set_kernel_args(converter, 0, ri.in_bufs, *outbuf, image_dims,
+    if (auto frame = vk_frames.frame(in, out)) {
+      auto &vk_kernel = frame->program->build_kernel_from_source(
+          build_glsl_kernel_source(
+              in.format, out.format, num_planes, frame->program->has_fp16()),
+          "main");
+      const auto color_matrix
+          = ax_utils::get_color_conversion_matrix(in.format, out.format);
+      frame->program->set_kernel_args(vk_kernel, 0, frame->in, frame->out,
+          image_dims, ax_utils::build_strides(in, out),
+          ax_utils::build_offsets(in, out, num_planes), (cl_int) in.crop_x,
+          (cl_int) in.crop_y, ax_utils::VkProgram::Mat34Rows{ affine.s },
+          ax_utils::VkProgram::Mat34Rows{ color_matrix.s }, fill);
+      ax_utils::dispatch_vulkan(*frame->program, vk_kernel, out.width, out.height, in, out);
+      return 0;
+    }
+
+    //  Everything below this point builds or touches OpenCL, so it all sits
+    //  after the Vulkan decision: on a machine with no OpenCL device, asking
+    //  for one is fatal rather than merely wasteful.
+    auto converter = get_converter(cl(), in.format, out.format, num_planes);
+    auto outbuf = cl().create_buffer(out, CL_MEM_WRITE_ONLY | CL_MEM_USE_HOST_PTR);
+    auto ri = ax_utils::prepare_run_inputs(cl(), in, out, num_planes);
+
+    cl().set_kernel_args(converter, 0, ri.in_bufs, *outbuf, image_dims,
         ri.strides, ri.offsets, (cl_int) in.crop_x, (cl_int) in.crop_y, affine,
         ri.color_matrix, fill);
-    return run_kernel(program, converter, in, out, ri.in_bufs[0], outbuf, start_flush);
+    return run_kernel(cl(), converter, in, out, ri.in_bufs[0], outbuf, start_flush);
   }
 
   bool can_use_dmabuf() const
   {
-    return program.can_use_dmabuf();
+    //  Asked during caps negotiation, before any frame. With Vulkan requested
+    //  it must not build an OpenCL device to answer; the Vulkan device does.
+    return vk_frames.requested() ? ax_utils::vulkan_compute_can_import_dmabuf() :
+                                   cl().can_use_dmabuf();
+  }
+
+  //  The `vulkan` property: how a pipeline asks this operator to run its
+  //  kernel on Vulkan rather than OpenCL.
+  void request_vulkan(bool requested)
+  {
+    vk_frames.request(requested);
+  }
+
+  //  Built on first OpenCL use, never at construction: a run whose every frame
+  //  goes to Vulkan must work on a box that has no OpenCL device at all, and
+  //  CLProgram's constructor needs one.
+  ax_utils::CLProgram &cl() const
+  {
+    if (!cl_program) {
+      cl_program.emplace("", cl_context ? &*cl_context : nullptr, cl_logger);
+    }
+    return *cl_program;
   }
 
   private:
-  CLProgram program;
+  //  A copy, not the caller's pointer: the handle behind it is destroyed when
+  //  initialisation returns, while the device may not be built until the
+  //  first frame that needs one.
+  mutable std::optional<ax_utils::opencl_details> cl_context;
+  Ax::Logger &cl_logger;
+  mutable std::optional<ax_utils::CLProgram> cl_program;
+  ax_utils::VulkanFrames vk_frames;
   int error{};
   ax_utils::KernelCache kernel_cache;
 };
@@ -202,6 +310,7 @@ allowed_properties()
     "use_self_normalizing",
     "save_aligned_images",
     "format",
+    "vulkan",
   };
   return allowed_properties;
 }
@@ -257,6 +366,8 @@ init_and_set_static_properties_with_context(
   // Initialize OpenCL warpaffine
   prop->warpaffine
       = std::make_unique<CLWarpAffine>(static_cast<opencl_details *>(context), logger);
+  prop->warpaffine->request_vulkan(
+      Ax::get_property(input, "vulkan", "facealign_static_properties", false));
 
   return prop;
 }

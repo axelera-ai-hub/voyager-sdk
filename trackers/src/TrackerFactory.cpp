@@ -1,5 +1,7 @@
 // Copyright Axelera AI, 2024
+#include <algorithm>
 #include <stdexcept>
+#include <vector>
 
 #include "MultiObjTracker.hpp"
 #include "TrackerFactory.h"
@@ -26,11 +28,16 @@ to_string(TrackState &state)
 }
 } // namespace ax
 
-
-std::unique_ptr<ax::MultiObjTracker>
-CreateMultiObjTracker(const std::string &tracker_type_str, const TrackerParams &params)
+namespace
 {
-  static const std::unordered_map<std::string, std::function<std::unique_ptr<ax::MultiObjTracker>(const TrackerParams &)>> tracker_factory = {
+using TrackerMaker
+    = std::function<std::unique_ptr<ax::MultiObjTracker>(const TrackerParams &)>;
+
+// The one list of tracker names: CreateMultiObjTracker and AvailableTrackerTypes both read it.
+const std::unordered_map<std::string, TrackerMaker> &
+tracker_registry()
+{
+  static const std::unordered_map<std::string, TrackerMaker> tracker_factory = {
     { "scalarmot",
         [](const TrackerParams &p) {
           return std::make_unique<ScalarMOTWrapper>(p);
@@ -56,15 +63,38 @@ CreateMultiObjTracker(const std::string &tracker_type_str, const TrackerParams &
         } },
 #endif
   };
+  return tracker_factory;
+}
+} // namespace
 
+std::vector<std::string>
+AvailableTrackerTypes()
+{
+  std::vector<std::string> names;
+  for (const auto &entry : tracker_registry()) {
+    names.push_back(entry.first);
+  }
+  std::sort(names.begin(), names.end());
+  return names;
+}
+
+std::unique_ptr<ax::MultiObjTracker>
+CreateMultiObjTracker(const std::string &tracker_type_str, const TrackerParams &params)
+{
   std::string type_lower = tracker_type_str;
   std::transform(type_lower.begin(), type_lower.end(), type_lower.begin(), ::tolower);
-  auto it = tracker_factory.find(type_lower);
-  if (it != tracker_factory.end()) {
+  const auto &registry = tracker_registry();
+  auto it = registry.find(type_lower);
+  if (it != registry.end()) {
     return it->second(params);
   }
 
-  throw std::runtime_error("Unknown tracker type: " + tracker_type_str);
+  std::string available;
+  for (const auto &name : AvailableTrackerTypes()) {
+    available += (available.empty() ? "" : ", ") + name;
+  }
+  throw std::runtime_error(
+      "Unknown tracker type: " + tracker_type_str + ". Available: " + available);
 }
 
 //************** Wrappers of Axelera Multiple Object Trackers ***********
@@ -287,31 +317,38 @@ VectorOfVectors2Matrix(const std::vector<std::vector<float>> &data)
 }
 
 OCSortWrapper::OCSortWrapper(const TrackerParams &params)
-    : tracker_(GetParamOrDefault<float>(params, "det_thresh", 0),
-          GetParamOrDefault<int>(params, "max_age", 30),
-          GetParamOrDefault<int>(params, "min_hits", 3),
-          GetParamOrDefault<float>(params, "iou_threshold", 0.3),
-          GetParamOrDefault<int>(params, "delta", 3),
-          GetParamOrDefault<float>(params, "inertia", 0.2),
-          GetParamOrDefault<float>(params, "w_assoc_emb", 0.75),
-          GetParamOrDefault<float>(params, "alpha_fixed_emb", 0.95),
+    : tracker_(GetCheckedParamOrDefault<float>(params, "det_thresh", 0),
+          GetCheckedParamOrDefault<int>(params, "max_age", 30),
+          GetCheckedParamOrDefault<int>(params, "min_hits", 3),
+          GetCheckedParamOrDefault<float>(params, "iou_threshold", 0.3),
+          GetCheckedParamOrDefault<int>(params, "delta", 3),
+          GetCheckedParamOrDefault<float>(params, "inertia", 0.2),
+          GetCheckedParamOrDefault<float>(params, "w_assoc_emb", 0.75),
+          GetCheckedParamOrDefault<float>(params, "alpha_fixed_emb", 0.95),
           // default as 0 for measurement which never reset id; 999 for demo
-          GetParamOrDefault<int>(params, "max_id", 999),
+          GetCheckedParamOrDefault<int>(params, "max_id", 999),
           // Deep-OC-SORT parameters
-          !GetParamOrDefault<bool>(params, "aw_enabled", false),
-          GetParamOrDefault<float>(params, "aw_param", 0.5),
-          !GetParamOrDefault<bool>(params, "cmc_enabled", false),
-          GetParamOrDefault<bool>(params, "enable_id_recovery", false),
-          GetParamOrDefault<int>(params, "img_width", 0),
-          GetParamOrDefault<int>(params, "img_height", 0),
-          GetParamOrDefault<int>(params, "rec_image_rect_margin", 20),
-          GetParamOrDefault<int>(params, "rec_track_min_time_since_update_at_boundary", 6),
-          GetParamOrDefault<int>(params, "rec_track_min_time_since_update_inside", 300),
-          GetParamOrDefault<int>(params, "rec_track_min_age", 30),
-          GetParamOrDefault<float>(params, "rec_track_merge_lap_thresh", 0.09f),
-          GetParamOrDefault<int>(params, "rec_track_memory_capacity", 1000),
-          GetParamOrDefault<int>(params, "rec_track_memory_max_age", 54000)), // 30min at 30fps
-      return_all_states_(GetParamOrDefault<bool>(params, "return_all_states", false))
+          !GetCheckedParamOrDefault<bool>(params, "aw_enabled", false),
+          GetCheckedParamOrDefault<float>(params, "aw_param", 0.5),
+          !GetCheckedParamOrDefault<bool>(params, "cmc_enabled", false),
+          GetCheckedParamOrDefault<bool>(params, "enable_id_recovery", false),
+          GetCheckedParamOrDefault<int>(params, "img_width", 0),
+          GetCheckedParamOrDefault<int>(params, "img_height", 0),
+          GetCheckedParamOrDefault<int>(params, "rec_image_rect_margin", 20),
+          GetCheckedParamOrDefault<int>(
+              params, "rec_track_min_time_since_update_at_boundary", 6),
+          GetCheckedParamOrDefault<int>(params, "rec_track_min_time_since_update_inside", 300),
+          GetCheckedParamOrDefault<int>(params, "rec_track_min_age", 30),
+          GetCheckedParamOrDefault<float>(params, "rec_track_merge_lap_thresh", 0.09f),
+          GetCheckedParamOrDefault<int>(params, "rec_track_memory_capacity", 1000),
+          GetCheckedParamOrDefault<int>(params, "rec_track_memory_max_age", 54000), // 30min at 30fps
+          GetCheckedParamOrDefault<int>(params, "rec_track_min_hits", 0),
+          GetCheckedParamOrDefault<bool>(params, "rec_merge_keep_most_hits_id", false),
+          GetCheckedParamOrDefault<bool>(params, "class_aware", false),
+          GetCheckedParamOrDefault<std::string>(params, "class_groups", ""),
+          GetCheckedParamOrDefault<float>(params, "alpha_young_emb", 0.7f),
+          GetCheckedParamOrDefault<int>(params, "emb_maturity_hits", 0)),
+      return_all_states_(GetCheckedParamOrDefault<bool>(params, "return_all_states", false))
 {
 }
 
@@ -340,7 +377,12 @@ OCSortWrapper::Update(const std::vector<ax::ObservedObject> &detections,
   if (!return_all_states_) {
     // Default mode: return only active tracks from update() output (backward compatible)
     outputs.reserve(res.size());
-    for (const auto &det : res) {
+    if (tracker_.last_embs.size() != res.size()
+        || tracker_.last_merged_from.size() != res.size()) {
+      throw std::runtime_error("OC-SORT returned rows and embeddings that do not pair up");
+    }
+    for (size_t k = 0; k < res.size(); ++k) {
+      const auto &det = res[k];
       if (det.size() != 8) {
         throw std::runtime_error("Invalid output from OC-SORT");
       }
@@ -349,6 +391,11 @@ OCSortWrapper::Update(const std::vector<ax::ObservedObject> &detections,
       outputs.emplace_back(det[0], det[1], det[2], det[3], det[4], class_id,
           det[6], ax::kTracked);
       outputs.back().latest_detection_id = latest_detection_id;
+      const Eigen::VectorXf &emb = tracker_.last_embs[k];
+      outputs.back().embedding.assign(emb.data(), emb.data() + emb.size());
+      for (int id : tracker_.last_merged_from[k]) {
+        outputs.back().merged_from.push_back(id + 1); // as the rows report ids
+      }
     }
   } else {
     // Enhanced mode: return all track states by inspecting internal tracker state
@@ -396,6 +443,9 @@ OCSortWrapper::Update(const std::vector<ax::ObservedObject> &detections,
       ax::TrackedObject obj(state[0], state[1], state[2], state[3], trk.id,
           trk.cls, trk.conf, infer_state(trk));
       obj.latest_detection_id = trk.latest_detection_id;
+      const Eigen::VectorXf emb = trk.get_emb();
+      obj.embedding.assign(emb.data(), emb.data() + emb.size());
+      obj.merged_from = trk.merged_from; // internal ids, as this mode reports track ids
       return obj;
     };
 

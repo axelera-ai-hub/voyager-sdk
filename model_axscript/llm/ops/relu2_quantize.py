@@ -30,7 +30,7 @@ from axelera.compiler.alto.axol import atomic
 from axelera.compiler.alto.axol.common import ramp
 from axelera.compiler.alto.compiler.config import HardwareGeneration
 from axelera.compiler.alto.compiler.device import PWORD
-from axelera.compiler.alto.compiler.dtypes import MetisFloats
+from axelera.compiler.alto.compiler.dtypes import Int8x64, MetisFloats
 from axelera.compiler.alto.compiler.interpreter import emulation as emu
 from axelera.compiler.alto.compiler.op_registry import Arg, BufferInfo, ScriptOp, register_op
 import axelera.compiler.alto.script as A
@@ -53,7 +53,7 @@ class Relu2Quantize(ScriptOp):
             "(2*C_blocks,) interleaved per-channel [scale[0], zp[0], scale[1], zp[1], ...]."
         ),
     )
-    out = Arg(MetisFloats[tir.Buffer, "..."] | BufferInfo, default=None, is_output=True, kw=True)
+    out = Arg(Int8x64[tir.Buffer, "..."] | BufferInfo, default=None, is_output=True, kw=True)
     generation = Arg(HardwareGeneration | None, default=None, kw=True)
 
     def _n(self) -> int:

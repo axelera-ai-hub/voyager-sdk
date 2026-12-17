@@ -23,6 +23,9 @@ from pathlib import Path
 
 MODEL_TAG = "domyn-small-v1.0"
 
+# The licence the checkpoint's publisher states (the card's `license`).
+LICENSE = "MIT"
+
 
 def make_config(artifact_dir, cal_device: str = ""):
     """Per-model build+run config (implementation, checkpoint, context length).

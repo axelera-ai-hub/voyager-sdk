@@ -137,7 +137,7 @@ def _mshard_mlp_residual(
                 core=core,
                 stage_weight_l2=False,
             )
-            axol.atomic.add(slice_n(res1, 1, lo, hi), d6_band, output=slice_n(out_bs, 1, lo, hi))
+            axol.core.add(slice_n(res1, 1, lo, hi), d6_band, output=slice_n(out_bs, 1, lo, hi))
             A.barrier(*core_ids)
     return out
 
@@ -224,6 +224,12 @@ def _fc1_shard_cores(inter_pw: int, cores: int) -> int:
         if rem == 0 and band & (band - 1) == 0:
             return candidate
     return 1
+
+
+def sdpa_zero_point_kwargs(zero_point: int) -> dict:
+    """The SDPA's `weights_zero_point` argument, passed only when set, so a symmetric build
+    compiles against an SDPA without the parameter."""
+    return {"weights_zero_point": int(zero_point)} if zero_point else {}
 
 
 def make_optimized_block_kernel(
@@ -322,6 +328,12 @@ def make_optimized_block_kernel(
     # passes over them (-444us/block @518 c4, measured). res1/output/hidden stay fp32 so the residual
     # ACCUMULATOR (incl. the inter-block hidden) keeps full precision -- block cosine 1.0000, exact.
     _resid_dtype = "float16x64"
+    _w_zp = int(config.sdpa_weights_zero_point)
+
+    def _sdpa(*args, **kwargs):
+        return axol.core.scaled_dot_product_attention(
+            *args, **kwargs, **sdpa_zero_point_kwargs(_w_zp)
+        )
 
     @A.ir_module
     class DinoBlockFused:
@@ -372,7 +384,7 @@ def make_optimized_block_kernel(
         ):  # noqa: F821
             eps_const = A.alloc_constant([eps] * 64, dtype="float32x64", scope=A.DDR)
             sdpa_w_zp = A.alloc_constant(
-                np.array([0] * 64).reshape((1, 1, 1, 1, 64)), "float32x64", scope=A.DDR
+                np.array([_w_zp] * 64).reshape((1, 1, 1, 1, 64)), "float32x64", scope=A.DDR
             )
             sdpa_w_qmin = A.alloc_constant(
                 np.array([-128] * 64).reshape((1, 1, 1, 1, 64)), "float32x64", scope=A.DDR
@@ -426,7 +438,7 @@ def make_optimized_block_kernel(
                 transpose_dims=(0, 2, 1, 3),
             )
 
-            attn = axol.core.scaled_dot_product_attention(
+            attn = _sdpa(
                 q8,
                 k8,
                 v8,
@@ -524,8 +536,9 @@ def compile_block(
     enable_buffer_promotion: bool = False,
     cores: int = 1,
     dpu_unroll: bool = False,
+    generation: str = "OMEGA",
 ):
-    """Compile a block kernel for *target*. Returns (mod, model_json).
+    """Compile a block kernel for *target* on the *generation* part. Returns (mod, model_json).
 
     make_kernel defaults to the fused make_optimized_block_kernel. target defaults to
     AICORE_SIM (the functional simulator); pass Target.DEVICE for the Metis silicon.
@@ -536,7 +549,12 @@ def compile_block(
     """
     from pathlib import Path
 
-    from axelera.compiler.alto.compiler.config import AltoConfig, HardwareGeneration, Target
+    from axelera.compiler.alto.compiler.config import (
+        AltoConfig,
+        HardwareGeneration,
+        Target,
+        alto_config_context,
+    )
     from axelera.compiler.alto.compiler.driver import compile as alto_compile
 
     if target is None:
@@ -544,13 +562,15 @@ def compile_block(
     if make_kernel is None:
         make_kernel = make_optimized_block_kernel
     out_dir = Path(out_dir)
-    mod = make_kernel(config, seq_len, cores)
+    # An op left without a `generation` takes the ambient one while the kernel is authored,
+    # which is Omega outside this context, so a Europa build would lower with Omega's sizes.
+    with alto_config_context(generation=HardwareGeneration[generation]):
+        mod = make_kernel(config, seq_len, cores)
     alto_config = AltoConfig(
         output_dir=out_dir,
-        generation=HardwareGeneration.OMEGA,
+        generation=HardwareGeneration[generation],
         target=target,
         num_cores=cores,  # AI cores the system is configured for (sim is single-core)
-        enable_tiling_injection=True,
         enable_buffer_promotion=enable_buffer_promotion,
         enable_llm_support=True,
         assign_unique_input_pools=True,
@@ -631,6 +651,7 @@ _PROJ_BIAS = {
     "fc1": "fc1_bias",
     "fc2": "fc2_bias",
 }
+_INT8_QMAX = 127
 _SDPA_SCALARS = {
     "sdpa_scores_dq_scale": "scores_dq_scale",
     "sdpa_weights_q_scale": "qs_w",
@@ -819,6 +840,15 @@ def optimized_block_buffers(block: "DinoBlock", spec: dict) -> dict:
                 qs, qz = (_pad_channels(v, qkv_dim, head_index) for v in (qs, qz))
             buffers[buf] = interleave(qs, qz, qs.numel() // 64)
 
+    w_zp = int(block.config.sdpa_weights_zero_point)
+    if w_zp:
+        # The weights' calibrated range spans 127 - zp int8 levels instead of 127.
+        widen = (_INT8_QMAX - w_zp) / _INT8_QMAX
+        sdpa = {
+            **sdpa,
+            "qs_w": sdpa["qs_w"] * widen,
+            "output_dq_scale": sdpa["output_dq_scale"] / widen,
+        }
     for buf, field in _SDPA_SCALARS.items():
         put(buf, sdpa[field])
     # LayerNorm weight is D-major for layer_norm_dpu_reduce: pack reshapes the flat (hidden,)
@@ -908,7 +938,7 @@ def make_embed_kernel(config: "DinoBlockConfig", seq_len: int | None = None, cor
             zpad = A.alloc_constant(np.zeros((1, n_pad, hidden_pw, 64)), "float32x64", scope=A.DDR)
             tok = axol.core.concat(cls_const, p2, zpad, dim=1)  # (1, seq, hidden_pw)
             # + positional embedding -> feeds block 0 (output dtype matches the block hidden stream)
-            A.output(axol.atomic.add(tok, pos_const, output=BufferInfo(dtype=_HIDDEN_DTYPE)))
+            A.output(axol.core.add(tok, pos_const, output=BufferInfo(dtype=_HIDDEN_DTYPE)))
 
     return DinoEmbed
 

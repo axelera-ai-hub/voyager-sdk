@@ -12,8 +12,8 @@ Implementation via the per-kind LayerKernel infra.
 make_deltanet_layer_kernel assembles the device-validated token mixer: normed
 hidden -> quantized in_proj_qkv IMC -> causal_conv1d -> silu -> split q/k/v ->
 head-major layout -> {L2-norm q/k, quantized z/b/a gates via lane_select,
-beta = sigmoid(b), g = softplus(a + dt_bias) * -exp(A_log), fp18 sequential
-recurrence (gated_deltanet_recurrent_fp), gated RMSNorm tail with eps = D*rms_eps}
+beta = sigmoid(b), g = softplus(a + dt_bias) * -exp(A_log), fp18 chunked delta
+rule (gated_deltanet_chunk_fp), gated RMSNorm tail with eps = D*rms_eps}
 -> out_proj IMC. All five GEMMs are W8A8 (gate quant adds ~1.3% to the output).
 
 make_deltanet_layer_kernel is a full conforming decoder layer (threaded
@@ -21,7 +21,7 @@ hidden_states/residual_in -> output: input_layernorm -> deltanet mixer ->
 +residual -> post_attn_norm -> SwiGLU MLP -> +residual) for BOTH phases: PREFILL
 (chunked fp18 scan) and DECODE (single-token fp readout + rank-1 state update).
 recurrent_state + conv_state are in-place persistent cache IO (the KV-cache
-pattern; prefill via state_inplace=, conv via causal_conv1d).
+pattern; prefill chains state_out and writes it back, conv via causal_conv1d).
 deltanet_layer_buffers binds every constant for both phases (decode adds the
 fixed calibrated requant scales sq/sk/sS + posA = exp(A_log)).
 
@@ -29,6 +29,7 @@ The companion full_attention kind (gated dense attention layer + query/gate spli
 partial RoPE + sigmoid output gate) is make_full_attention_layer_kernel. The impl
 is registered as qwen3.5-metis.
 """
+
 # flake8: noqa: F821  -- A.Buffer dtype-string annotations look like F821 names
 from typing import TYPE_CHECKING
 
@@ -36,11 +37,26 @@ from ...implementation import (
     DecoderLayerImplementation,
     HostKernel,
     LayerKernel,
+    _prefill_graph_for,
     register_implementation,
 )
 
 if TYPE_CHECKING:
     from .qwen3_5 import Qwen3_5Config
+
+
+#: The prefill splits run on at most one Metis part's cores. Above 4 the deltanet kernels'
+#: cross-core syncs are numerically wrong under the default HARDWARE sync mode, and an 8-core
+#: Europa prefill of this kernel has never run; Europa has its own multicore implementation.
+MAX_PREFILL_CORES = 4
+
+
+def _refuse_prefill_cores_above_max(kernel: str, cores: int) -> None:
+    if cores > MAX_PREFILL_CORES:
+        raise ValueError(
+            f"{kernel}: the prefill splits over at most {MAX_PREFILL_CORES} cores, got "
+            f"cores={cores}; build with --num-cores {MAX_PREFILL_CORES} or fewer"
+        )
 
 
 # linear_attention (gated DeltaNet) layer kernel
@@ -50,12 +66,13 @@ def make_deltanet_layer_kernel(
     phase: str,
     debug: bool = False,
     chunk_len: int | None = None,
+    cores: int = 1,
 ):
     """Build the gated-DeltaNet linear-attention token-mixer IRModule.
 
     Assembles the device-validated pipeline: normed hidden -> quantized in_proj_qkv
     IMC -> causal_conv1d -> silu -> split q/k/v -> head-major layout -> {L2-norm q/k,
-    quantized z/b/a gates via lane_select, beta/g, fp18 sequential recurrence,
+    quantized z/b/a gates via lane_select, beta/g, fp18 chunked delta rule,
     gated RMSNorm} -> out_proj IMC.
 
     Boundary is the torch GatedDeltaNet.forward (in: pre-mixer hidden, out:
@@ -65,6 +82,16 @@ def make_deltanet_layer_kernel(
     Built as a single un-wrapped prim_func (no A.block("root") wrapper) because
     rms_norm_kahan owns the root block. All five projections are W8A8
     (gate quant adds ~1.3% to the output).
+
+    ``cores > 1`` splits the prefill delta rule's heads into ``cores`` contiguous groups, one
+    per AI core (the heads are independent), N-shards the prefill in_proj_qkv and the short
+    conv's channel bands, and N-shards the prefill SwiGLU MLP over the same cores; everything
+    else, and decode, stays on one core.
+
+    A prefill call may be right-padded (a prompt's remainder): ``pad_mask`` gives each pad row
+    beta = 0 and alpha = 1, so the delta rule leaves the state as it is there, and ``valid_len``
+    with ``pad_mask`` makes the conv carry its window from the last real rows (behind the
+    previous window's rows when fewer than K-1 are real).
     """
     from axelera.compiler.alto import axol
     from axelera.compiler.alto import script as A
@@ -73,26 +100,46 @@ def make_deltanet_layer_kernel(
     from ...ops.causal_conv1d import causal_conv1d
     from ...ops.elementwise_mul import elementwise_mul
     from ...ops.fused_gate_up_swiglu import fused_gate_up_swiglu
-    from ...ops.gated_deltanet_recurrent_fp import gated_deltanet_recurrent_fp
+    from ...ops.gated_deltanet_chunk_fp import gated_deltanet_chunk_fp
     from ...ops.lane_select import lane_select
     from ...ops.pointwise_lut import pointwise_lut
-    from ...ops.quantized_matmul_activation import quantized_matmul_activation
+    from ...ops.quantized_matmul_activation import (
+        bs,
+        quantized_matmul_activation,
+        quantized_matmul_activation_multicore,
+        slice_n,
+    )
     from ..lfm2.optimized_impl import _swiglu_mlp_tail
 
     PWORD = 64
+    # BH (value heads) is the count the recurrence, gates and gated norm run at. BHK (key heads)
+    # is the possibly narrower count in_proj_qkv emits for q/k (Qwen3.5-4B: 16 for 32). Each key
+    # head serves REP consecutive value heads (HF repeat_interleave), so q/k are L2-normed at BHK
+    # and repeated to BH before the recurrence. REP == 1 (0.8B, 2B) adds no repeat op.
     BH = config.linear_num_value_heads
-    if config.linear_num_key_heads != BH:
-        raise NotImplementedError(
-            "make_deltanet_layer_kernel: GQA (num_key_heads != num_value_heads) "
-            "needs query/key head repeat_interleave; not yet wired."
+    BHK = config.linear_num_key_heads
+    if BH % BHK != 0:
+        raise ValueError(
+            f"make_deltanet_layer_kernel: linear_num_value_heads ({BH}) must be a multiple of "
+            f"linear_num_key_heads ({BHK}) to repeat_interleave q/k over it."
         )
-    D = config.linear_key_head_dim  # = value_head_dim; also the chunk length C
+    REP = BH // BHK
+    D = config.linear_key_head_dim  # = value_head_dim; also the to_heads layout tile C
     C = D
     if C % PWORD != 0:
         raise ValueError(f"linear_key_head_dim must be a multiple of {PWORD}; got {C}")
     NB = D // PWORD
+    # Qwen3.5 Metis fix 2 of 4. Both phases declare `recurrent_state` as (1, BH, C, NB), led by the
+    # batch-row axis, because the graph descriptor re-declares axis 0 of every persistent state
+    # tensor at the cache row count (`graph_descriptor._DescriptorBuilder.add_graph`, since #2675).
+    # Before #2993 the old head-led (BH, C, NB) form was therefore allocated at 1/BH of what this
+    # kernel addresses (64 KiB of 1 MiB per layer for Qwen3.5-0.8B), and every DeltaNet step ran
+    # past its state on chip (device ppl 1.1e7, garbage decode). The descriptor now keeps a state's
+    # shape at one row; leading with the row axis also lets this state be batched. RSTATE_SHAPE is the head-led VIEW the
+    # gated_deltanet_chunk_fp op takes; it is a reshape of the same buffer, see the call.
+    RSTATE_SHAPE = (BH, C, NB)
     HID = config.hidden_size
-    KEY = BH * D
+    KEY = BHK * D  # q/k width (narrow under GQA)
     VAL = BH * D
     CONV = 2 * KEY + VAL
     Kc = config.linear_conv_kernel_dim
@@ -102,12 +149,12 @@ def make_deltanet_layer_kernel(
     NL, NRMS = 4, 2
 
     def quant(x, qs, qz):
-        return axol.atomic.dpu_cast(
-            axol.atomic.add(axol.atomic.mul(x, qs), qz), output=BufferInfo(dtype="int8x64")
+        return axol.core.dpu_cast(
+            axol.core.add(axol.core.mul(x, qs), qz), output=BufferInfo(dtype="int8x64")
         )
 
     def quant_sym(x, inv):  # symmetric (qz=0) int8 quant: round(x / s) via mul by 1/s
-        return axol.atomic.dpu_cast(axol.atomic.mul(x, inv), output=BufferInfo(dtype="int8x64"))
+        return axol.core.dpu_cast(axol.core.mul(x, inv), output=BufferInfo(dtype="int8x64"))
 
     def l2norm(
         x_2d, lut, w, eps_buf
@@ -131,8 +178,16 @@ def make_deltanet_layer_kernel(
         # The carried recurrent_state holds S as (Dk, Dv_blk); the readout transposes
         # the two non-lane axes per Dv-block via a pword-grid transpose, generalising
         # to head_dim==128 (Dv_blk>1).
-        def to_heads_dec(x):  # (1, 1, BH*NB) -> (BH, NB) head-major rows (one token)
-            return axol.atomic.reshape(x, shape=(BH, NB))
+        def to_heads_dec(x, heads=BH):  # (1, 1, heads*NB) -> (heads, NB) rows (one token)
+            return axol.atomic.reshape(x, shape=(heads, NB))
+
+        def repeat_kv_dec(x):  # (BHK, NB) -> (BH, NB): repeat_interleave over heads
+            if REP == 1:
+                return x
+            tiled = axol.core.repeat(
+                axol.atomic.reshape(x, shape=(BHK, 1, NB)), nb_repetitions=(1, REP, 1)
+            )
+            return axol.atomic.reshape(tiled, shape=(BH, NB))
 
         def from_heads_dec(core):  # (BH, NB) -> (1, 1, BH*NB)
             return axol.atomic.reshape(core, shape=(1, 1, VB))
@@ -143,7 +198,7 @@ def make_deltanet_layer_kernel(
             for blk in range(NB):
                 vb = axol.atomic.reshape(axol.atomic.copy(vec_bh[:, blk : blk + 1]), shape=(1, 1))
                 axol.atomic.copy(
-                    axol.atomic.vector_transpose(axol.atomic.repeat(vb, (PWORD, 1)), 0, 1),
+                    axol.atomic.vector_transpose(axol.core.repeat(vb, (PWORD, 1)), 0, 1),
                     output=dst[blk * PWORD : (blk + 1) * PWORD, :],
                 )
 
@@ -151,7 +206,7 @@ def make_deltanet_layer_kernel(
             rows = int(x.shape[0])
             while rows > 1:
                 h = rows // 2
-                x = axol.atomic.add(axol.atomic.copy(x[0:h, :]), axol.atomic.copy(x[h:rows, :]))
+                x = axol.core.add(axol.atomic.copy(x[0:h, :]), axol.atomic.copy(x[h:rows, :]))
                 rows = h
             return x
 
@@ -188,7 +243,8 @@ def make_deltanet_layer_kernel(
                 gnw: A.Buffer((D,), "float32x64", scope=A.DDR),
                 eps: A.Buffer((1,), "float32x64", scope=A.DDR),
                 epsg: A.Buffer((1,), "float32x64", scope=A.DDR),
-                recurrent_state: A.Buffer((BH, C, NB), "float32x64", scope=A.DDR),
+                # Led by the batch-row axis, see RSTATE_SHAPE above (Qwen3.5 Metis fix 2).
+                recurrent_state: A.Buffer((1, BH, C, NB), "float32x64", scope=A.DDR),
                 sqi: A.Buffer((1,), "float32x64", scope=A.DDR),
                 ski: A.Buffer((1,), "float32x64", scope=A.DDR),
                 sSi: A.Buffer((1,), "float32x64", scope=A.DDR),
@@ -228,12 +284,18 @@ def make_deltanet_layer_kernel(
                 mqkv = quantized_matmul_activation(
                     hq, w_qkv, dq_qkv, output=BufferInfo(dtype="float32x64")
                 )
-                conv = causal_conv1d(mqkv, conv_w, conv_state, zero_initial_state=False)
+                conv = causal_conv1d(
+                    mqkv,
+                    conv_w,
+                    conv_state,
+                    zero_initial_state=False,
+                    order_state_after_outputs=True,  # Qwen3.5 Metis fix 3 of 4
+                )
                 cs = pointwise_lut(axol.atomic.reshape(conv, shape=(1, CB)), zerocv, silu_l, one)
                 cs3 = axol.atomic.reshape(cs, shape=(1, 1, CB))
-                q_h = to_heads_dec(axol.atomic.copy(cs3[:, :, 0:KB]))  # (BH, NB)
-                k_h = to_heads_dec(axol.atomic.copy(cs3[:, :, KB : 2 * KB]))
-                v_h = to_heads_dec(axol.atomic.copy(cs3[:, :, 2 * KB : 3 * KB]))
+                q_h = to_heads_dec(axol.atomic.copy(cs3[:, :, 0:KB]), BHK)  # (BHK, NB)
+                k_h = to_heads_dec(axol.atomic.copy(cs3[:, :, KB : 2 * KB]), BHK)
+                v_h = to_heads_dec(axol.atomic.copy(cs3[:, :, 2 * KB : 2 * KB + VB]))  # (BH, NB)
 
                 z_all = to_heads_dec(
                     quantized_matmul_activation(
@@ -276,8 +338,9 @@ def make_deltanet_layer_kernel(
 
                 # L2-norm q/k BATCHED over all heads (one rms_norm_kahan each): calling
                 # it per head corrupts via device scratch aliasing.
-                ql_all = l2norm(q_h, l2_l, l2w, eps)  # (BH, NB)
-                kl_all = l2norm(k_h, l2_l, l2w, eps)
+                # (An L2-norm is per row, so norming at BHK then repeating equals the reverse.)
+                ql_all = repeat_kv_dec(l2norm(q_h, l2_l, l2w, eps))  # (BH, NB)
+                kl_all = repeat_kv_dec(l2norm(k_h, l2_l, l2w, eps))
 
                 # FP readout + rank-1 state update per head. The decode matvecs are tiny
                 # (Dk=Dv=128, a single token), so the readout is done in fp on the DPU.
@@ -291,7 +354,11 @@ def make_deltanet_layer_kernel(
                 qbc = A.alloc_buffer((D, 1), "float32x64", scope=A.DDR)
                 o_all = A.alloc_buffer((BH, NB), "float32x64", scope=A.DDR)
                 for bh in range(BH):
-                    s_bh = axol.atomic.copy(recurrent_state[bh, :, :])  # (Dk, NB) entry state
+                    # (Dk, NB) entry state. Explicit 4-D range slices of the row-led state, then a
+                    # reshape of the fresh copy, so the shape never depends on index collapsing.
+                    s_bh = axol.atomic.reshape(
+                        axol.atomic.copy(recurrent_state[0:1, bh : bh + 1, :, :]), shape=(C, NB)
+                    )
                     kl = axol.atomic.reshape(
                         axol.atomic.copy(kl_all[bh : bh + 1, :]), shape=(1, NB)
                     )
@@ -313,19 +380,21 @@ def make_deltanet_layer_kernel(
                         axol.atomic.copy(v_h[bh : bh + 1, :]), shape=(1, NB)
                     )
                     # v_new = beta*(v - alpha*kS);  o = alpha*qS + qk*v_new
-                    v_new = axol.atomic.mul(
-                        axol.atomic.sub(v_bh, axol.atomic.mul(kS, alpha_bh)), beta_bh
+                    v_new = axol.core.mul(
+                        axol.core.sub(v_bh, axol.core.mul(kS, alpha_bh)), beta_bh
                     )
-                    o_bh = axol.atomic.add(
-                        axol.atomic.mul(qS, alpha_bh), axol.atomic.mul(v_new, qk)
-                    )
+                    o_bh = axol.core.add(axol.core.mul(qS, alpha_bh), axol.core.mul(v_new, qk))
                     axol.atomic.copy(
                         axol.atomic.reshape(o_bh, shape=(NB,)), output=o_all[bh : bh + 1, :]
                     )
                     # rank-1 fp state update: S_new = alpha*S + k (x) v_new.
-                    outer = elementwise_mul(axol.atomic.repeat(v_new, (D, 1)), kbc)  # (Dk, NB)
-                    aS = axol.atomic.mul(s_bh, alpha_bh)
-                    axol.atomic.copy(axol.atomic.add(aS, outer), output=recurrent_state[bh, :, :])
+                    outer = elementwise_mul(axol.core.repeat(v_new, (D, 1)), kbc)  # (Dk, NB)
+                    aS = axol.core.mul(s_bh, alpha_bh)
+                    axol.atomic.copy(
+                        # The 4-D range slice below authors as (1, Dk, NB): match it exactly.
+                        axol.atomic.reshape(axol.core.add(aS, outer), shape=(1, C, NB)),
+                        output=recurrent_state[0:1, bh : bh + 1, :, :],
+                    )
 
                 rr = axol.atomic.reshape(
                     axol.core.rms_norm_kahan(
@@ -345,7 +414,7 @@ def make_deltanet_layer_kernel(
                     dq_oproj,
                     output=BufferInfo(dtype="float32x64"),
                 )
-                residual = axol.atomic.add(residual_in, out)
+                residual = axol.core.add(residual_in, out)
                 _tail = _swiglu_mlp_tail(
                     axol,
                     BufferInfo,
@@ -382,14 +451,131 @@ def make_deltanet_layer_kernel(
     seq_len = chunk_len if chunk_len else ctx_len
     if seq_len % C != 0:
         raise ValueError(f"prefill seq_len ({seq_len}) must be a multiple of chunk len C={C}.")
-    NC = seq_len // C  # chunks; the recurrent state is carried across them inside chunk_imc
+    NC = seq_len // C  # layout tiles; the delta rule carries the state across its TOK-token calls
     BHS = BH * seq_len
+    BHKS = BHK * seq_len
 
     def to_heads(x):  # (1, seq, heads*nblk) -> (BH, NC, C, NB) head-major
         r = axol.atomic.reshape(x, shape=(1, NC, C, BH, NB))
         return axol.atomic.reshape(
             axol.core.transpose(r, dims=(0, 3, 1, 2, 4)), shape=(BH, NC, C, NB)
         )
+
+    def qkv_conv(hq, w_qkv, dq_qkv, conv_w, conv_state, valid_len, pad_mask):
+        """in_proj_qkv then the short conv, both N-sharded over the cores. The projection
+        writes one unified output, not a slab per core (split_output): the conv places its
+        carried window at the runtime valid_len only on an unsplit input."""
+        mqkv = quantized_matmul_activation_multicore(
+            hq,
+            w_qkv,
+            dq_qkv,
+            cores=cores,
+            output=BufferInfo(dtype="float32x64"),
+        )
+        # Chunked prefill carries the conv window across chunks (conv_state persists, zeroed at
+        # load so chunk 0 is fresh); a single full-prefill call uses zero_initial_state=True.
+        return causal_conv1d(
+            mqkv,
+            conv_w,
+            conv_state,
+            zero_initial_state=(chunk_len is None),
+            cores=cores,
+            valid_len=valid_len,
+            row_mask=pad_mask,
+        )
+
+    # Plain-Python helpers (like to_heads), so the GQA branch is taken at authoring time: the
+    # prim_func body is parsed as TVM script, where a branch cannot bind a value used after it.
+    def split_qkv(cs3):  # (1, seq, CB) -> q, k (BHK, NC, C, NB) and v (BH, NC, C, NB)
+        if REP == 1:
+            # q|k|v are three contiguous BH*NB-wide slices of the conv output (CB == 3*BH*NB)
+            # sharing the (BH, NB) head layout. Head-majorise all three in ONE transpose (3x
+            # fewer ops / DMA descriptor setups, no per-slice copy).
+            qkv_hm = axol.core.transpose(
+                axol.atomic.reshape(cs3, shape=(1, NC, C, 3, BH, NB)), dims=(0, 4, 3, 1, 2, 5)
+            )  # (1, BH, 3, NC, C, NB)
+            return tuple(
+                axol.atomic.reshape(
+                    axol.atomic.copy(qkv_hm[:, :, i : i + 1, :, :, :]), shape=(BH, NC, C, NB)
+                )
+                for i in range(3)
+            )
+        # GQA: q|k are 2*KB blocks of BHK heads, v is VB blocks of BH heads. q/k share one
+        # transpose (their widths match); v takes its own.
+        qk_hm = axol.core.transpose(
+            axol.atomic.reshape(
+                axol.atomic.copy(cs3[:, :, 0 : 2 * KB]), shape=(1, NC, C, 2, BHK, NB)
+            ),
+            dims=(0, 4, 3, 1, 2, 5),
+        )  # (1, BHK, 2, NC, C, NB)
+        q_km, k_km = (
+            axol.atomic.reshape(
+                axol.atomic.copy(qk_hm[:, :, i : i + 1, :, :, :]), shape=(BHK, NC, C, NB)
+            )
+            for i in range(2)
+        )
+        return q_km, k_km, to_heads(axol.atomic.copy(cs3[:, :, 2 * KB : 2 * KB + VB]))
+
+    def repeat_kv_rows(x):  # (BHK*seq, NB) -> (BH*seq, NB): repeat_interleave over heads
+        if REP == 1:
+            return x
+        tiled = axol.core.repeat(
+            axol.atomic.reshape(x, shape=(BHK, 1, seq_len, NB)), nb_repetitions=(1, REP, 1, 1)
+        )
+        return axol.atomic.reshape(tiled, shape=(BHS, NB))
+
+    TOK = 16  # tokens per chunk_fp call, see chunked_delta_rule
+    _refuse_prefill_cores_above_max("make_deltanet_layer_kernel", cores)
+    if cores < 1 or BH % cores != 0:
+        raise ValueError(
+            f"make_deltanet_layer_kernel: linear_num_value_heads ({BH}) must divide over "
+            f"cores={cores}."
+        )
+
+    def delta_rule_chain(views, state, o, lo, hi):
+        """Heads [lo, hi): the chain of chunk calls, state handed on, one write-back."""
+        # A head-row slice of the state reads correctly on the device; token slices do not.
+        carry = state if hi - lo == BH else slice_n(state, 0, lo, hi)
+        for t0 in range(0, seq_len, TOK):
+            # Fresh copies: a token-axis slice passed straight to the op reads the wrong tokens
+            # on the device after the first call (a sliced output= is not tested there either).
+            q, k, v, ab = (axol.atomic.copy(x[lo:hi, t0 : t0 + TOK, :, :]) for x in views)
+            o_chunk, carry = gated_deltanet_chunk_fp(q, k, v, ab, carry, chunk=TOK)
+            axol.atomic.copy(o_chunk, output=o[lo:hi, t0 : t0 + TOK, :, :])
+        axol.atomic.copy(carry, output=state[lo:hi, :, :])
+
+    def chunked_delta_rule(ql_all, kl_all, v_all, ab_all, state):
+        """(BHS, NB) q/k/v + (BHS, 2) gates -> readout (BH, seq, 1, NB); updates state.
+
+        The op's device path takes at most 64 tokens per call, so the prefill is a chain of
+        TOK-token calls handing state_out on, with one write-back into the persistent state.
+        16-token calls track fp32 more closely than 64-token ones (a shorter fp18 triangular
+        solve) for about 6% more time. The chain is unrolled: seq_len / TOK calls per core, so
+        it assumes a chunked prefill (chunk_len), not a whole long context in one graph. With
+        cores > 1 each core runs the chain for its own contiguous head group; every core passes
+        the same two barriers, so the default HARDWARE sync sees uniform participant sets (the
+        Europa kernel moved to SOFTWARE sync only for mixed sets)."""
+        views = [
+            axol.atomic.reshape(x, shape=(BH, seq_len, 1, w))
+            for x, w in ((ql_all, NB), (kl_all, NB), (v_all, NB), (ab_all, 2))
+        ]
+        o = A.alloc_buffer((BH, seq_len, 1, NB), "float32x64", scope=A.DDR)
+        if cores == 1:
+            delta_rule_chain(views, state, o, 0, BH)
+            return o
+        from tvm import tir
+
+        # Written only inside core regions: one PWORD written at root scope starts its live range
+        # for the memory planner (cf. qwen3 multicore_impl _region_output).
+        first = bs(o, 0, 0, 0, tir.Ramp(0, 1, 1))
+        axol.atomic.full((1,), 0, output=first)
+        group, core_ids = BH // cores, tuple(range(cores))
+        for c in core_ids:
+            with A.AICore(core=c):
+                A.barrier(*core_ids)
+                delta_rule_chain(views, state, o, c * group, (c + 1) * group)
+                A.barrier(*core_ids)
+        return o
 
     def from_heads(core):  # (BH, NC, C, NB) -> (1, seq, heads*nblk)
         r = axol.atomic.reshape(core, shape=(1, BH, NC, C, NB))
@@ -418,8 +604,18 @@ def make_deltanet_layer_kernel(
             conv_w: A.Buffer((Kc, CB), "float32x64", scope=A.DDR),
             conv_state: A.Buffer((1, Kc - 1, CB), "float32x64", scope=A.DDR),
             onehots: A.Buffer((BH, 1), "float32x64", scope=A.DDR),
-            dtb_all: A.Buffer((BHS, 1), "float32x64", scope=A.DDR),
-            posA_all: A.Buffer((BHS, 1), "float32x64", scope=A.DDR),
+            # 1.0 on a real token's row, 0.0 on a pad row; and how many rows are real.
+            pad_mask: A.Buffer((1, seq_len, 1), "float32x64", scope=A.DDR),
+            valid_len: A.Buffer((1,), "uint64x64", scope=A.DDR),
+            # Qwen3.5 Metis fix 4 of 4. The per-(head, token) gate tables are BH*seq rows here but
+            # BH rows in the decode kernel, so they must NOT share the decode names
+            # (`dtb_all` / `posA_all` / `zerob` / `zerog`): the graph keeps ONE tensor per
+            # per-layer constant for both phases, and under one name the decode shape won, so
+            # this kernel read its gates 128x past a decode-sized tensor and prefill was wrong at
+            # every position. The `_seq` names give each phase its own tensor;
+            # `graph_descriptor` now refuses a constant two phases declare at different shapes.
+            dtb_seq: A.Buffer((BHS, 1), "float32x64", scope=A.DDR),
+            posA_seq: A.Buffer((BHS, 1), "float32x64", scope=A.DDR),
             l2_l: A.Buffer((NRMS,), "float32x64", scope=A.DDR),
             gn_l: A.Buffer((NRMS,), "float32x64", scope=A.DDR),
             sig_l: A.Buffer((NL,), "float32x64", scope=A.DDR),
@@ -430,10 +626,12 @@ def make_deltanet_layer_kernel(
             gnw: A.Buffer((D,), "float32x64", scope=A.DDR),
             eps: A.Buffer((1,), "float32x64", scope=A.DDR),
             epsg: A.Buffer((1,), "float32x64", scope=A.DDR),
-            recurrent_state: A.Buffer((BH, C, NB), "float32x64", scope=A.DDR),
+            # Led by the batch-row axis, see RSTATE_SHAPE above (Qwen3.5 Metis fix 2).
+            recurrent_state: A.Buffer((1, BH, C, NB), "float32x64", scope=A.DDR),
             zero_conv: A.Buffer((seq_len, CB), "float32x64", scope=A.DDR),
-            zerob: A.Buffer((BHS, 1), "float32x64", scope=A.DDR),
-            zerog: A.Buffer((BHS, NB), "float32x64", scope=A.DDR),
+            # Phase-specific names, see dtb_seq above (Qwen3.5 Metis fix 4).
+            zerob_seq: A.Buffer((BHS, 1), "float32x64", scope=A.DDR),
+            zerog_seq: A.Buffer((BHS, NB), "float32x64", scope=A.DDR),
             one: A.Buffer((1,), "float32x64", scope=A.DDR),
             qs_core: A.Buffer((1, 1, VB), "float32x64", scope=A.DDR),
             qz_core: A.Buffer((1, 1, VB), "float32x64", scope=A.DDR),
@@ -465,31 +663,12 @@ def make_deltanet_layer_kernel(
 
             # in_proj_qkv (quantize once, shared) -> conv -> silu -> split q/k/v
             hq = quant(rms1, qs_h, qz_h)
-            mqkv = quantized_matmul_activation(
-                hq, w_qkv, dq_qkv, output=BufferInfo(dtype="float32x64")
-            )
-            # Chunked prefill carries the conv window across chunks (conv_state persists, zeroed at
-            # load so chunk 0 is fresh); a single full-prefill call uses zero_initial_state=True.
-            conv = causal_conv1d(mqkv, conv_w, conv_state, zero_initial_state=(chunk_len is None))
+            conv = qkv_conv(hq, w_qkv, dq_qkv, conv_w, conv_state, valid_len, pad_mask)
             cs = pointwise_lut(
                 axol.atomic.reshape(conv, shape=(seq_len, CB)), zero_conv, silu_l, one
             )
             cs3 = axol.atomic.reshape(cs, shape=(1, seq_len, CB))
-            # q|k|v are three contiguous BH*NB-wide slices of the conv output
-            # (CB == 3*BH*NB) sharing the (BH, NB) head layout. Head-majorise all three
-            # in ONE transpose (3x fewer ops / DMA descriptor setups, no per-slice copy).
-            qkv_hm = axol.core.transpose(
-                axol.atomic.reshape(cs3, shape=(1, NC, C, 3, BH, NB)), dims=(0, 4, 3, 1, 2, 5)
-            )  # (1, BH, 3, NC, C, NB)
-            q_km = axol.atomic.reshape(
-                axol.atomic.copy(qkv_hm[:, :, 0:1, :, :, :]), shape=(BH, NC, C, NB)
-            )
-            k_km = axol.atomic.reshape(
-                axol.atomic.copy(qkv_hm[:, :, 1:2, :, :, :]), shape=(BH, NC, C, NB)
-            )
-            v_km = axol.atomic.reshape(
-                axol.atomic.copy(qkv_hm[:, :, 2:3, :, :, :]), shape=(BH, NC, C, NB)
-            )
+            q_km, k_km, v_km = split_qkv(cs3)
 
             # gates: z (head-major), b/a (heads-in-lanes -> lane_select per head)
             z5 = quantized_matmul_activation(hq, w_z, dq_z, output=BufferInfo(dtype="float32x64"))
@@ -514,51 +693,61 @@ def make_deltanet_layer_kernel(
                 )
 
             # mixer: batched front-end (rms_norm MUST be batched, not per-head)
-            ql_all = axol.atomic.reshape(
-                axol.core.rms_norm_kahan(
-                    axol.atomic.reshape(q_km, shape=(1, BHS, NB)),
-                    l2_l,
-                    eps[0:1],
-                    (D,),
-                    weight_buffer=l2w,
-                    invsqrt_method="additive",
-                ),
-                shape=(BHS, NB),
+            ql_all = repeat_kv_rows(
+                axol.atomic.reshape(
+                    axol.core.rms_norm_kahan(
+                        axol.atomic.reshape(q_km, shape=(1, BHKS, NB)),
+                        l2_l,
+                        eps[0:1],
+                        (D,),
+                        weight_buffer=l2w,
+                        invsqrt_method="additive",
+                    ),
+                    shape=(BHKS, NB),
+                )
             )
-            kl_all = axol.atomic.reshape(
-                axol.core.rms_norm_kahan(
-                    axol.atomic.reshape(k_km, shape=(1, BHS, NB)),
-                    l2_l,
-                    eps[0:1],
-                    (D,),
-                    weight_buffer=l2w,
-                    invsqrt_method="additive",
-                ),
-                shape=(BHS, NB),
+            kl_all = repeat_kv_rows(
+                axol.atomic.reshape(
+                    axol.core.rms_norm_kahan(
+                        axol.atomic.reshape(k_km, shape=(1, BHKS, NB)),
+                        l2_l,
+                        eps[0:1],
+                        (D,),
+                        weight_buffer=l2w,
+                        invsqrt_method="additive",
+                    ),
+                    shape=(BHKS, NB),
+                )
             )
             # Per-token gates: beta = sigmoid(b); g = -exp(A_log)·softplus(a+dt_bias).
             # neg_g = posA·softplus >= 0, so alpha = exp(-neg_g) reuses the exp(-x) LUT (e_l).
-            beta_all = pointwise_lut(b_all, zerob, sig_l, one)  # (BHS, 1)
-            neg_g_all = elementwise_mul(pointwise_lut(a_all, dtb_all, sp_l, one), posA_all)
-            alpha_all = pointwise_lut(neg_g_all, zerob, e_l, one)  # (BHS, 1)
+            # A pad row gets beta = 0 and alpha = 1 exactly (m * x + (1 - m), m broadcast over
+            # the heads), so the delta rule leaves the state as it is there; a real row keeps
+            # its gates bit for bit.
+            beta_all = _mask_gate(axol, pointwise_lut(b_all, zerob_seq, sig_l, one), pad_mask)
+            neg_g_all = elementwise_mul(pointwise_lut(a_all, dtb_seq, sp_l, one), posA_seq)
+            alpha_all = _mask_gate(
+                axol,
+                pointwise_lut(neg_g_all, zerob_seq, e_l, one),
+                pad_mask,
+                axol.core.sub(one, pad_mask),
+            )
 
-            # Sequential fp18 gated-delta recurrence: q/k/v lane-packed per (head, token)
-            # (BH, seq, 1, NB), gates packed as ab = [alpha | beta] (BH, seq, 1, 2).
-            # The op carries the recurrent state in L1 across the seq HW-loop and writes
-            # it back into recurrent_state in place (state_inplace=True; zero-initialised
+            # Chunked fp18 gated-delta rule: q/k/v lane-packed per (head, token), gates packed as
+            # ab = [alpha | beta]. The final state goes back into recurrent_state (zero-initialised
             # on a fresh instance).
             v_all = axol.atomic.reshape(v_km, shape=(BHS, NB))
-            ln = (BH, seq_len, 1, NB)  # (BHS, NB) -> lane-packed per (head, token)
             ab_all = A.alloc_buffer((BHS, 2), "float32x64", scope=A.DDR)
             axol.atomic.copy(alpha_all, output=ab_all[:, 0:1])
             axol.atomic.copy(beta_all, output=ab_all[:, 1:2])
-            o, _carry = gated_deltanet_recurrent_fp(
-                axol.atomic.reshape(ql_all, shape=ln),
-                axol.atomic.reshape(kl_all, shape=ln),
-                axol.atomic.reshape(v_all, shape=ln),
-                axol.atomic.reshape(ab_all, shape=(BH, seq_len, 1, 2)),
-                recurrent_state,
-                state_inplace=True,
+            o = chunked_delta_rule(
+                ql_all,
+                kl_all,
+                v_all,
+                ab_all,
+                # The op takes the head-led (BH, Dk, NB) state: a reshape VIEW of the row-led
+                # buffer, so the write-back reaches the real buffer.
+                axol.atomic.reshape(recurrent_state, shape=RSTATE_SHAPE),
             )
 
             # gated RMSNorm tail (eps = D * rms_eps) and out_proj
@@ -573,7 +762,7 @@ def make_deltanet_layer_kernel(
                 ),
                 shape=(BHS, NB),
             )
-            core = elementwise_mul(rr, pointwise_lut(z_all, zerog, silu_l, one))
+            core = elementwise_mul(rr, pointwise_lut(z_all, zerog_seq, silu_l, one))
             core_3 = from_heads(axol.atomic.reshape(core, shape=(BH, NC, C, NB)))
             out = quantized_matmul_activation(
                 quant(core_3, qs_core, qz_core),
@@ -582,11 +771,11 @@ def make_deltanet_layer_kernel(
                 output=BufferInfo(dtype="float32x64"),
             )
 
-            # recurrent_state was updated in place by gated_deltanet_recurrent_fp;
+            # recurrent_state was written back by chunked_delta_rule;
             # conv_state likewise by causal_conv1d -- both persistent cache IO.
 
             # residual add + the shared SwiGLU MLP tail.
-            residual = axol.atomic.add(residual_in, out)
+            residual = axol.core.add(residual_in, out)
             _tail = _swiglu_mlp_tail(
                 axol,
                 BufferInfo,
@@ -604,10 +793,19 @@ def make_deltanet_layer_kernel(
                 silu_lut,
                 down_proj_w,
                 down_dq_params,
+                cores=cores,
             )
             A.output(_tail)
 
     return DeltaNetLayer
+
+
+def _mask_gate(axol, gate, mask, fill=None):
+    """A (heads * seq, 1) head-major gate times the (1, seq, 1) row mask, plus ``fill``."""
+    heads, seq = int(gate.shape[0]) // int(mask.shape[1]), int(mask.shape[1])
+    g = axol.core.mul(axol.atomic.reshape(gate, shape=(heads, seq, 1)), mask)
+    shape = tuple(int(d) for d in gate.shape)
+    return axol.atomic.reshape(g if fill is None else axol.core.add(g, fill), shape=shape)
 
 
 # Fixed LUT domains for the elementwise nonlinearities (the gate activations are
@@ -738,6 +936,7 @@ def deltanet_layer_buffers(bundle, spec, layer):
     import numpy as np
     import torch
 
+    from ...export import conv_taps
     from ...layout import (
         broadcast_to_pword,
         layer_conv,
@@ -830,17 +1029,24 @@ def deltanet_layer_buffers(bundle, spec, layer):
     if "dq_oproj" in spec:
         buffers["dq_oproj"] = pack(dq_table(o), spec["dq_oproj"])
 
-    # Depthwise causal conv (channel-major), zero conv state (prefill).
+    # Depthwise causal conv (channel-major), zero conv state (prefill). The taps the calibrated
+    # model ran, so a bundle quantized for Europa (QuantConv1d) binds here as well.
     if "conv_w" in spec:
-        buffers["conv_w"] = pack_channel_major_conv(conv["conv1d"]["weight"], spec["conv_w"])
+        buffers["conv_w"] = pack_channel_major_conv(conv_taps(conv["conv1d"]), spec["conv_w"])
 
     # Per-head gates expanded over the sequence (one value per (head, timestep),
     # broadcast across the 64 lanes). posA = exp(A_log) per head: both phases use
     # neg_g = posA·softplus >= 0 and alpha = exp(-neg_g).
     dt_bias = dn["dt_bias"].detach().to(torch.float32).cpu().numpy()  # [BH]
     posA = dn["A_log"].detach().float().exp().cpu().numpy()  # [BH]
-    put("dtb_all", broadcast_to_pword(torch.from_numpy(np.repeat(dt_bias, seq_len))))
-    put("posA_all", broadcast_to_pword(torch.from_numpy(np.repeat(posA, seq_len))))
+    # Decode binds the per-head (BH) tables, prefill the per-(head, token) (BH*seq) ones. They
+    # carry DIFFERENT names because the graph shares one tensor per constant across phases
+    # (Qwen3.5 Metis fix 4; see `dtb_seq` in the prefill kernel). `put` packs only the names the
+    # given phase's spec declares, so each phase gets exactly its own table.
+    put("dtb_all", broadcast_to_pword(torch.from_numpy(dt_bias)))
+    put("posA_all", broadcast_to_pword(torch.from_numpy(posA)))
+    put("dtb_seq", broadcast_to_pword(torch.from_numpy(np.repeat(dt_bias, seq_len))))
+    put("posA_seq", broadcast_to_pword(torch.from_numpy(np.repeat(posA, seq_len))))
 
     # Per-head lane one-hots (identity in the low BH lanes).
     put("onehots", torch.from_numpy(np.eye(BH, PWORD, dtype=np.float32)))
@@ -882,7 +1088,7 @@ def deltanet_layer_buffers(bundle, spec, layer):
     # Zero pads (the pointwise_lut bias slots). recurrent_state + conv_state are
     # NOT here -- they are codegen-allocated persistent cache IO (zero-initialised on
     # a fresh instance, carried across calls), not per-layer constants.
-    for name in ("zero_conv", "zerocv", "zerob", "zerog"):
+    for name in ("zero_conv", "zerocv", "zerob", "zerog", "zerob_seq", "zerog_seq"):
         if name in spec:
             buffers[name] = torch.zeros(tuple(spec[name][0]), dtype=torch.float32)
     put("one", torch.tensor(1.0))
@@ -966,8 +1172,27 @@ def _partial_rope_weights(head_dim_pw: int, rotary_pw: int):
     return w_fwd, w_bwd
 
 
+#: Blocks the core SDPA maps onto the MVM at once (2 x 8 x 8).
+_MVM_SDPA_BLOCKS = 128
+
+
+def _attention_needs_flash(head_dim: int, ctx_len: int) -> bool:
+    """Whether the core SDPA cannot map this attention, so the layer takes llm.sdpa_flash.
+
+    The core op holds head_dim/64 reduction blocks by ctx/64 parallel blocks at once. At
+    Qwen3.5's head_dim 256 that is 4 x 32 = 128 at ctx 2048, exactly the unit's capacity, and
+    256 at 4096, where the compile stops ("4 reduction blocks, 64 parallel blocks cannot be
+    mapped to the MVM unit"). The kernel and the host both decide from this one predicate.
+    """
+    return (head_dim // 64) * (ctx_len // 64) > _MVM_SDPA_BLOCKS
+
+
 def make_full_attention_layer_kernel(
-    config: "Qwen3_5Config", ctx_len: int, phase: str, chunk_len: int | None = None
+    config: "Qwen3_5Config",
+    ctx_len: int,
+    phase: str,
+    chunk_len: int | None = None,
+    cores: int = 1,
 ):
     """Build the gated full-attention decoder layer kernel.
 
@@ -977,6 +1202,9 @@ def make_full_attention_layer_kernel(
     (3) sigmoid(gate) output gate before o_proj.
     KV cache, int8 SDPA, and the SwiGLU MLP tail are the standard qwen3/LFM2
     attention layer (head_dim=256 >= 128, no design-P padding needed).
+
+    ``cores > 1`` N-shards the prefill SwiGLU MLP over the cores and, where the context-tiled
+    flash SDPA runs (ctx 4096), splits its query heads over them; decode stays on one core.
     """
     from axelera.compiler.alto import axol
     from axelera.compiler.alto import script as A
@@ -984,10 +1212,12 @@ def make_full_attention_layer_kernel(
     from axelera.compiler.alto.axol.utils.lut_chain import ChainedLUTMethod
     import numpy as np
 
+    from ...ops.call_liveness import update_kv_cache as update_kv_cache_live
     from ...ops.elementwise_mul import elementwise_mul
     from ...ops.fused_gate_up_swiglu import fused_gate_up_swiglu
     from ...ops.pointwise_lut import pointwise_lut
     from ...ops.quantized_matmul_activation import quantized_matmul_activation
+    from ...ops.sdpa_flash import sdpa_flash
     from ..lfm2.optimized_impl import _swiglu_mlp_tail
 
     PWORD = 64
@@ -1013,8 +1243,43 @@ def make_full_attention_layer_kernel(
     # the KV write), attending to all earlier chunks via the (num_q, seq, ctx) mask.
     ctx = ctx_len
     seq = 1 if phase == "decode" else (chunk_len if chunk_len else ctx_len)
+    prefill_cores = 1 if phase == "decode" else cores
+    _refuse_prefill_cores_above_max("make_full_attention_layer_kernel", prefill_cores)
     w_fwd, w_bwd = _partial_rope_weights(head_pw, rotary_pw)
     sdpa = axol.core.scaled_dot_product_attention
+    # Above the core op's MVM capacity (ctx 4096 at head_dim 256) the context-tiled flash op
+    # takes over, fed the queries' absolute positions at RUNTIME (attn_mask_positions): this
+    # kernel prefills in chunks at a runtime seq_pos and decodes one token anywhere, so the
+    # op's compile-time "last seq_len positions" would mask the wrong keys. The dense mask is
+    # then unread, and shrinks to a one-element placeholder, since a declared input is still
+    # transferred (16 MiB per prefill chunk at ctx 4096). At 2048 and below: unchanged.
+    flash = _attention_needs_flash(head_dim, ctx)
+    mask_shape = (1, 1, 1, 1) if flash else (1, num_q, seq, ctx // 64)
+
+    def attention(*operands):
+        # The core SDPA's 14 operands, then the runtime query positions. A plain-Python helper
+        # (like partial_rope) because the prim_func body is parsed as TVM script, where a
+        # branch cannot bind a value used after it.
+        *core_operands, positions = operands
+        if flash:
+            return sdpa_flash(
+                *core_operands,
+                mask_query_positions=positions,
+                enable_gqa=True,
+                use_newton_raphson=False,
+                scale=1.0 / (head_dim**0.5),
+                exp_method=ChainedLUTMethod.ADDITIVE,
+                inv_method=ChainedLUTMethod.ADDITIVE,
+                cores=prefill_cores,
+            )
+        return sdpa(
+            *core_operands,
+            enable_gqa=True,
+            use_newton_raphson=False,
+            scale=1.0 / (head_dim**0.5),
+            neg_exp_method=ChainedLUTMethod.ADDITIVE,
+            inv_method=ChainedLUTMethod.ADDITIVE,
+        )
 
     def partial_rope(x_heads, n_heads, sin, cos):
         # x_heads (1, n_heads, seq, head_pw): rope the first rotary_pw block(s), pass the rest.
@@ -1062,7 +1327,8 @@ def make_full_attention_layer_kernel(
             sdpa_scores_dq_scale: A.Buffer((1, 1, 1, 1), "float32x64", scope=A.DDR),
             sdpa_weights_q_scale: A.Buffer((1, 1, 1, 1), "float32x64", scope=A.DDR),
             sdpa_output_dq_scale: A.Buffer((1, 1, 1, 1), "float32x64", scope=A.DDR),
-            attn_mask: A.Buffer((1, num_q, seq, ctx // 64), "float32x64", scope=A.DDR),
+            attn_mask: A.Buffer(mask_shape, "float32x64", scope=A.DDR),
+            attn_mask_positions: A.Buffer((1, seq, 2), "float32x64", scope=A.DDR),
             gate_sig_lut: A.Buffer((2,), "float32x64", scope=A.DDR),
             o_proj_qs: A.Buffer((1, 1, q_out_pw), "float16x64", scope=A.DDR),
             o_proj_qz: A.Buffer((1, 1, q_out_pw), "float16x64", scope=A.DDR),
@@ -1102,9 +1368,9 @@ def make_full_attention_layer_kernel(
                 weight_buffer=rms1_w,
                 invsqrt_method="additive",
             )
-            qkv0 = axol.atomic.mul(rms1, q_proj_qs)
-            qkv_q = axol.atomic.dpu_cast(
-                axol.atomic.add(qkv0, q_proj_qz), output=BufferInfo(dtype="int8x64")
+            qkv0 = axol.core.mul(rms1, q_proj_qs)
+            qkv_q = axol.core.dpu_cast(
+                axol.core.add(qkv0, q_proj_qz), output=BufferInfo(dtype="int8x64")
             )
             # q_proj emits query/gate per head: (1, seq, num_q, 2*head_pw) -> split.
             qg = axol.atomic.reshape(
@@ -1114,7 +1380,7 @@ def make_full_attention_layer_kernel(
                 shape=(1, seq, num_q, 2 * head_pw),
             )
             q5 = axol.atomic.copy(qg[:, :, :, 0:head_pw])
-            gate = axol.atomic.dpu_cast(
+            gate = axol.core.dpu_cast(
                 axol.atomic.reshape(
                     axol.atomic.copy(qg[:, :, :, head_pw : 2 * head_pw]),
                     shape=(1, seq, q_out_pw),
@@ -1163,20 +1429,20 @@ def make_full_attention_layer_kernel(
             q_rope = partial_rope(q_norm, num_q, q_rope_sin, q_rope_cos)
             k_rope = partial_rope(k_norm, num_kv, k_rope_sin, k_rope_cos)
 
-            k_update = axol.atomic.dpu_cast(
-                axol.atomic.add(axol.atomic.mul(k_rope, k_cache_qs), k_cache_qz),
+            k_update = axol.core.dpu_cast(
+                axol.core.add(axol.core.mul(k_rope, k_cache_qs), k_cache_qz),
                 output=BufferInfo(dtype="int8x64"),
             )
-            v_update = axol.atomic.dpu_cast(
-                axol.atomic.add(axol.atomic.mul(v_heads, v_cache_qs), v_cache_qz),
+            v_update = axol.core.dpu_cast(
+                axol.core.add(axol.core.mul(v_heads, v_cache_qs), v_cache_qz),
                 output=BufferInfo(dtype="int8x64"),
             )
-            k_out, v_out = axol.core.update_kv_cache(k_update, v_update, k_cache, v_cache, seq_pos)
-            q_attn = axol.atomic.dpu_cast(
-                axol.atomic.add(axol.atomic.mul(q_rope, q_attn_qs), q_attn_qz),
+            k_out, v_out = update_kv_cache_live(k_update, v_update, k_cache, v_cache, seq_pos)
+            q_attn = axol.core.dpu_cast(
+                axol.core.add(axol.core.mul(q_rope, q_attn_qs), q_attn_qz),
                 output=BufferInfo(dtype="int8x64"),
             )
-            attn_out = sdpa(
+            attn_out = attention(
                 q_attn,
                 k_out,
                 v_out,
@@ -1191,15 +1457,11 @@ def make_full_attention_layer_kernel(
                 z_zp,
                 z_zp,
                 attn_mask,
-                enable_gqa=True,
-                use_newton_raphson=False,
-                scale=1.0 / (head_dim**0.5),
-                neg_exp_method=ChainedLUTMethod.ADDITIVE,
-                inv_method=ChainedLUTMethod.ADDITIVE,
+                attn_mask_positions,
             )
             attn_t = axol.core.transpose(attn_out, dims=(0, 2, 1, 3))
             attn_flat = axol.atomic.reshape(
-                axol.atomic.dpu_cast(attn_t, output=BufferInfo(dtype="float32x64")),
+                axol.core.dpu_cast(attn_t, output=BufferInfo(dtype="float32x64")),
                 shape=(1, seq, q_out_pw),
             )
             # sigmoid output gate (delta 3): attn_flat * sigmoid(gate), before o_proj.
@@ -1211,15 +1473,15 @@ def make_full_attention_layer_kernel(
                 shape=(1, seq, q_out_pw),
             )
             o6 = quantized_matmul_activation(
-                axol.atomic.dpu_cast(
-                    axol.atomic.add(axol.atomic.mul(gated, o_proj_qs), o_proj_qz),
+                axol.core.dpu_cast(
+                    axol.core.add(axol.core.mul(gated, o_proj_qs), o_proj_qz),
                     output=BufferInfo(dtype="int8x64"),
                 ),
                 o_proj_w,
                 o_proj_dq,
                 output=BufferInfo(dtype="float32x64"),
             )
-            residual = axol.atomic.add(residual_in, o6)
+            residual = axol.core.add(residual_in, o6)
             A.output(
                 _swiglu_mlp_tail(
                     axol,
@@ -1238,6 +1500,7 @@ def make_full_attention_layer_kernel(
                     silu_lut,
                     down_proj_w,
                     down_dq_params,
+                    cores=prefill_cores,
                 )
             )
 
@@ -1329,6 +1592,104 @@ class Qwen3_5Implementation(DecoderLayerImplementation):
 
     name = "qwen3.5-metis"
     architecture = "qwen3.5"
+    # No load_overrides: the conv binds either export (`export.conv_taps`), so this kernel and
+    # qwen3.5-europa-multicore share one calibrated bundle.
+    # recurrent_state + conv_state ACCUMULATE across calls (they are not position-indexed like a
+    # KV cache), so a second pass over the same tokens on one instance must reset them first:
+    # `generate.decode_prefill_consistency` does, keyed on this flag. Without it the regression
+    # gate compared decode against a prefill started from decode's leftover state and reported
+    # a healthy model's decode<->prefill top-1 as 0.425 (0.900 with the reset).
+    sequential_state = True
+    # The full-attention layer also takes the queries' absolute positions, which the flash SDPA
+    # reads above the core op's capacity (ctx 4096); see make_full_attention_layer_kernel. The
+    # DeltaNet prefill takes which rows are real (pad_mask, valid_len).
+    shared_inputs = DecoderLayerImplementation.shared_inputs | {
+        "attn_mask_positions",
+        "pad_mask",
+        "valid_len",
+    }
+
+    #: The prompt's remainder goes in as one padded prefill chunk: the DeltaNet prefill masks
+    #: its pad rows out of the recurrent state and the conv window (make_deltanet_layer_kernel).
+    chunked_remainder_via_padded_chunk = True
+    #: Without a loaded artifact's core count: a remainder over chunk_len // 16 (8 rows at
+    #: 128) is padded, the 1-core break-even rounded up.
+    padded_chunk_breakeven_ratio = 16
+    #: Measured on Metis, Qwen3.5-0.8B, 128-row chunks: one prefill call per core count and
+    #: one decode step, in ms. Decode replays a remainder while its steps cost no more than
+    #: one padded call: up to 3 rows at 4 cores (3 rows tie), 6 at 1 core.
+    _measured_chunk_len = 128
+    _prefill_call_ms = {1: 1147, 4: 504}
+    _decode_step_ms = 168
+
+    def padded_chunk_breakeven(self, runtime) -> int:
+        call_ms = self._prefill_call_ms.get(getattr(runtime, "cores", None))
+        if call_ms is None:
+            return super().padded_chunk_breakeven(runtime)
+        # _pads_remainder pads past chunk_len // ratio; at the measured chunk that is the
+        # number of decode steps one padded call pays for.
+        return self._measured_chunk_len // (call_ms // self._decode_step_ms)
+
+    def _pads_remainder(self, remainder, slot, chunk_len, context_len, runtime=None, padded=False):
+        # An artifact built before the pad mask declares no pad_mask input on the prefill graph
+        # that takes the remainder, and padding it would corrupt the state, so it keeps
+        # replaying through decode. A runtime whose input names cannot be read keeps replaying.
+        names = getattr(runtime, "input_names", None)
+        if runtime is not None and (
+            names is None or "pad_mask" not in names(_prefill_graph_for(self, chunk_len, runtime))
+        ):
+            return False
+        return super()._pads_remainder(remainder, slot, chunk_len, context_len, runtime, padded)
+
+    #: linear_conv_kernel_dim - 1 (3 for every Qwen3.5 size; layer_kernels checks the model's):
+    #: the conv window. copy_conv_window refuses a valid_len under it, so valid_len is floored
+    #: here and the conv takes a shorter tail's window from pad_mask instead.
+    conv_window = 3
+
+    def recorded_min_padded_remainder(self, generation) -> int:
+        # The framework's drivers floor valid_len at the window and mask a shorter tail, so
+        # they pad from one real row. A runtime planning its own chunks sends valid_len as the
+        # real-row count, which copy_conv_window refuses under the window.
+        del generation
+        return self.conv_window
+
+    def _mixer_state_inputs(self, base_write_slot: int, n_real: int) -> dict:
+        from ...host_inputs import make_valid_len
+
+        return {"valid_len": make_valid_len(max(n_real, self.conv_window))}
+
+    def _pad_inputs(self, live) -> dict:
+        from ...host_inputs import make_pad_mask
+
+        return {"pad_mask": make_pad_mask(live)}
+
+    def check_build(self, config) -> None:
+        super().check_build(config)
+        # shortcut: every Qwen3.5 size has 16 or 32 linear value heads, so 1, 2 and 4 split
+        # them evenly; the kernel builders still check the exact head count.
+        cores = int(getattr(config, "num_cores", 1) or 1)
+        if cores not in (1, 2, MAX_PREFILL_CORES):
+            raise ValueError(
+                f"{self.name} splits its prefill heads over 1, 2 or {MAX_PREFILL_CORES} cores, "
+                f"got num_cores={cores}; build with --num-cores 1, 2 or {MAX_PREFILL_CORES}"
+            )
+
+    def _mask_inputs(self, query_slots, layout, host_params, context_len: int) -> dict:
+        """The query positions always, with the dense mask only where the core SDPA reads it.
+
+        Decided by the same predicate the kernel compiles from (`_attention_needs_flash`), so
+        a mask input always matches the shape the artifact declares.
+        """
+        import numpy as np
+
+        from ...host_inputs import make_mask_query_positions
+
+        inputs = {"attn_mask_positions": make_mask_query_positions(query_slots)}
+        if _attention_needs_flash(int(host_params["head_dim"]), context_len):
+            inputs["attn_mask"] = np.zeros((1, 1, 1, 1, 64), np.float32)  # unread placeholder
+        else:
+            inputs.update(super()._mask_inputs(query_slots, layout, host_params, context_len))
+        return inputs
 
     def host_kernels(self) -> list[HostKernel]:
         return [
@@ -1337,13 +1698,20 @@ class Qwen3_5Implementation(DecoderLayerImplementation):
         ]
 
     def layer_kernels(self, model_config) -> dict[str, LayerKernel]:
+        if model_config.linear_conv_kernel_dim - 1 != self.conv_window:
+            raise ValueError(
+                f"the conv window is linear_conv_kernel_dim - 1 = "
+                f"{model_config.linear_conv_kernel_dim - 1}, the host floors valid_len at "
+                f"{self.conv_window}"
+            )
         return {
             "linear_attention": LayerKernel(
                 "linear_attention",
                 build=make_deltanet_layer_kernel,
                 layer_buffers=deltanet_layer_buffers,
                 phases=("prefill", "decode"),
-                shared_inputs=frozenset(),  # no rope / mask / seq_pos for linear attention
+                # No rope / mask / seq_pos; the prefill takes which of its rows are real.
+                shared_inputs=frozenset({"pad_mask", "valid_len"}),
                 # Persistent per-layer cache (zero-initialised, carried across calls):
                 # the gated-delta recurrent state and the depthwise-conv window.
                 state=frozenset({"recurrent_state", "conv_state"}),
@@ -1357,7 +1725,7 @@ class Qwen3_5Implementation(DecoderLayerImplementation):
                 build=make_full_attention_layer_kernel,
                 layer_buffers=full_attention_layer_buffers,
                 phases=("prefill", "decode"),
-                shared_inputs=self.shared_inputs,
+                shared_inputs=self.shared_inputs - {"pad_mask", "valid_len"},
                 state=frozenset({"k_out", "v_out"}),
                 # PromoteBuffers asserts on the query/gate / partial-rope / output-gate
                 # datapaths (annotate_promotion dma_group assertion). Promotion is a
@@ -1369,7 +1737,7 @@ class Qwen3_5Implementation(DecoderLayerImplementation):
     def layer_kinds(self, model_config) -> list[str]:
         return [model_config.layer_type(i) for i in range(model_config.num_hidden_layers)]
 
-    def _rope_tables(self, position, head_dim, rope_theta):
+    def _rope_tables(self, positions, head_dim, rope_theta, inv_freq=None):
         """Partial-RoPE cos/sin for the full_attention layers, packed for the design-P swizzle.
 
         Only rotary_dim channels of each head are rotated, pairing channel i with
@@ -1380,21 +1748,28 @@ class Qwen3_5Implementation(DecoderLayerImplementation):
         duplicate (as in the reference's cat(freqs, freqs) -- the swizzle discards lanes >= half).
         inv_freq uses the rotary_dim base, NOT head_dim. rotary_dim == 64 for Qwen3.5
         (partial_rotary_factor 0.25 * head_dim 256), which is the kernel's rotary_pw == 1
-        invariant (_partial_rope_weights)."""
+        invariant (_partial_rope_weights).
+
+        ``positions`` is one sequence's positions, a scalar or 1-D: the batched hook calls this
+        once per row (see DecoderLayerImplementation._rope_tables_batched). This model is
+        pinned to batch_size 1 by its recurrent mixer (see Implementation.supports_batching),
+        so that is one call."""
         import numpy as np
 
         PWORD = 64
         rotary_dim = PWORD  # == 64; the kernel's swizzle requires rotary_pw == 1.
         half = rotary_dim // 2
-        pos = np.atleast_1d(np.asarray(position, dtype=np.float64))
+        pos = np.asarray(positions, dtype=np.float64)
+        pos = pos.reshape(1, -1) if pos.ndim < 2 else pos
+        batch, n_pos = pos.shape
         inv_freq = 1.0 / (
             rope_theta ** (np.arange(0, rotary_dim, 2, dtype=np.float64) / rotary_dim)
         )
-        angles = pos[:, None] * inv_freq[None, :]  # (n, half)
-        cos = np.zeros((1, pos.size, 1, PWORD), np.float32)
-        sin = np.zeros((1, pos.size, 1, PWORD), np.float32)
-        cos[0, :, 0, :half] = cos[0, :, 0, half : 2 * half] = np.cos(angles)
-        sin[0, :, 0, :half] = sin[0, :, 0, half : 2 * half] = np.sin(angles)
+        angles = pos[:, :, None] * inv_freq[None, None, :]  # (batch, n, half)
+        cos = np.zeros((batch, n_pos, 1, PWORD), np.float32)
+        sin = np.zeros((batch, n_pos, 1, PWORD), np.float32)
+        cos[:, :, 0, :half] = cos[:, :, 0, half : 2 * half] = np.cos(angles)
+        sin[:, :, 0, :half] = sin[:, :, 0, half : 2 * half] = np.sin(angles)
         return cos, sin
 
 

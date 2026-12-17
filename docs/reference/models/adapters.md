@@ -114,4 +114,4 @@ For custom datasets organized as `root/class_name/image.jpg`.
 
 - [Deploy Custom Weights](../../tutorials/custom-weights.md) — how to configure adapters in a YAML file
 - [Measure Accuracy](../../tutorials/measure-accuracy.md) — running validation with a dataset source
-- [Model Zoo](model-zoo.md) — pre-built models and their dataset types
+- [Model Zoo](https://docs.axelera.ai/sdk/reference/models/model-zoo/) — pre-built models and their dataset types

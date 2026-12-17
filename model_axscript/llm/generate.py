@@ -5,31 +5,27 @@ through prefill + autoregressive decode on the Axelera runtime executor."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
+import copy
 from dataclasses import replace
-
 import json
 import logging
 import math
 from pathlib import Path
 from time import perf_counter
+from typing import TYPE_CHECKING, Generator, Sequence
 
 import numpy as np
-import torch
 
-from .export import (
-    export_conv_quant_params,
-    export_conv_weights,
-    export_deltanet_params,
-    export_linear_quant_params,
-    export_lut_ranges,
-    export_norm_weights,
-    export_sdpa_quant_params,
-)
-from .implementation import get_implementation
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase
+
+    from .quantized_model import QuantizedModel
+
+# torch, the exporters and the quantized bundle are build code: they are imported inside the
+# functions that build, so running a compiled artifact through this module needs none of them.
+from .host_inputs import BatchLayout, load_host_params
+from .implementation import DecoderLayerImplementation, get_implementation, stop_token_ids
 from .models.architecture import get_architecture
-from .quantized_model import QuantizedModel, architecture_conflict
 
 # Re-exported: the config every model package returns is plain data and lives in a
 # stdlib-only module, so reading what a model declares does not import this orchestrator.
@@ -43,6 +39,7 @@ from .shared.run_stats import RunStats
 # `shared/hardware.py`, which imports nothing, so the front door can refuse an unknown
 # generation without importing this module; this is the runtime's name for it.
 from ..shared.hardware import CORES_PER_GENERATION as NUM_SUB_DEVICES
+from ..shared.hardware import calibration_record, calibration_threads
 
 if TYPE_CHECKING:
     from ..shared.runtime import RuntimeModel
@@ -56,6 +53,19 @@ def build_quantized_model(architecture: str, model) -> QuantizedModel:
     Splits the architecture's host params into tensors (embedding / final norm) vs
     scalars (rms_eps / RoPE dims).
     """
+    import torch
+
+    from .export import (
+        export_conv_quant_params,
+        export_conv_weights,
+        export_deltanet_params,
+        export_linear_quant_params,
+        export_lut_ranges,
+        export_norm_weights,
+        export_sdpa_quant_params,
+    )
+    from .quantized_model import QuantizedModel
+
     arch = get_architecture(architecture)
     host_tensors: dict = {}
     host_scalars: dict = {}
@@ -72,7 +82,13 @@ def build_quantized_model(architecture: str, model) -> QuantizedModel:
     # (one place) rather than per-consumer.
     def _cpu_tree(obj):
         if hasattr(obj, "detach"):  # torch tensor
-            return obj.detach().cpu()
+            t = obj.detach().cpu()
+            # And widened to fp32 for the same reason, in the same one place: numpy has no
+            # bfloat16, so a packer's `np.asarray(x, np.float32)` raises "Got unsupported
+            # ScalarType BFloat16". --calib-dtype bfloat16 leaves every UNQUANTIZED export
+            # (conv1d, norms) in that dtype -- it is a calibration-memory knob, not a
+            # statement about the bundle's format.
+            return t.float() if t.is_floating_point() and t.dtype != torch.float32 else t
         if isinstance(obj, dict):
             return {k: _cpu_tree(v) for k, v in obj.items()}
         if isinstance(obj, (list, tuple)):
@@ -112,47 +128,107 @@ def export_quantized_model(config: GenerationConfig) -> QuantizedModel:
     working; `test_every_device_head_architecture_accepts_the_override` is what keeps the
     second from arriving unnoticed.
     """
+    # At a fixed thread count, because the count changes the calibrated weights: see
+    # shared.hardware.DEFAULT_CAL_THREADS.
+    with calibration_threads(config.cal_threads):
+        return _export_quantized_model(config)
+
+
+def _export_quantized_model(config: GenerationConfig) -> QuantizedModel:
+    import torch
+
     implementation = get_implementation(config.implementation)
+    # Before the implementation's own exporter or any load: a refused option costs nothing.
+    implementation.check_build(config)
+    bundle = implementation.export_quantized_model(config)
+    if bundle is not None:
+        return bundle
     architecture = implementation.architecture
     arch = get_architecture(architecture)
-    overrides = {"quantize_attention": True}
+    # The implementation's own load flags (`Implementation.load_overrides`) come first: one
+    # architecture can back kernels that bind different exports.
+    overrides = {**implementation.load_overrides, "quantize_attention": True}
     if implementation.uses_device_head(config):
         overrides["quantize_lm_head"] = True
     model = arch.load_pretrained(
-        config.repo_id, dtype=torch.float32, device=config.cal_device, **overrides
+        config.repo_id,
+        dtype=getattr(torch, config.calib_dtype),
+        device=config.cal_device,
+        **overrides,
     )
+    from .shared.config import (
+        clip_down_proj_setting,
+        per_token_down_proj_enabled,
+        two_plane_softmax_enabled,
+    )
+
+    if two_plane_softmax_enabled(config):
+        from .modules import enable_two_plane_softmax
+
+        enable_two_plane_softmax(model)
+    if per_token_down_proj_enabled(config):
+        from .quant import enable_per_token_input
+
+        enable_per_token_input(model)
+    from .quant import apply_down_proj_clip
+
+    apply_down_proj_clip(model, architecture, clip_down_proj_setting(config))
     calib = _tokenize_calibration(config)
-    arch.quantize(model, calib, smooth_alpha=config.smooth_alpha, qk_alpha=config.qk_alpha)
+    arch.quantize(model, calib, **quantize_options(arch, config))
     arch.record_lut_ranges(model, calib)
     return build_quantized_model(architecture, model)
 
 
-def _log_context_memory(context_len: int, model_config: dict) -> None:
+def quantize_options(arch, config) -> dict:
+    """``arch.quantize``'s keyword arguments from ``config``: the GPTQ ones only where it
+    declares them (domyn, lfm2vl and smolvlm2 take none, and an unconditional one raises)."""
+    import inspect
+
+    takes = inspect.signature(arch.quantize).parameters
+    gptq = {
+        "hessian_device": config.hessian_device,
+        "hessian_dtype": config.hessian_dtype,
+        "hessian_dir": config.hessian_dir,
+        "gptq": config.gptq,
+    }
+    return {
+        "smooth_alpha": config.smooth_alpha,
+        "qk_alpha": config.qk_alpha,
+        **{k: v for k, v in gptq.items() if k in takes},
+    }
+
+
+def _log_context_memory(
+    context_len: int, model_config: dict, decode_batch_size: int = 1, prefill_batch_size: int = 1
+) -> None:
     """Log what this context_len costs in DDR, so a later DEVICE_LOST is not a surprise.
 
     Dims come from the exported bundle's own config dict, which is the same thing the kernel
     is built from. Best-effort: a config missing a dim gets no line rather than a failed
     build, since this is reporting, not a gate.
     """
-    from .shared.memory import context_memory
+    from .shared import memory
 
     try:
-        num_layers = int(model_config["num_hidden_layers"])
+        # The layers that hold K/V: a hybrid decoder's other layers carry recurrent state.
+        num_layers = memory.kv_cache_layers(model_config)
         head_dim = int(
             model_config.get("head_dim")
             or model_config["hidden_size"] // model_config["num_attention_heads"]
         )
-        memory = context_memory(
+        estimate = memory.context_memory(
             context_len,
             num_layers=num_layers,
             num_kv_heads=int(model_config["num_key_value_heads"]),
             num_q_heads=int(model_config["num_attention_heads"]),
             head_dim=head_dim,
+            decode_batch_size=decode_batch_size,
+            prefill_batch_size=prefill_batch_size,
         )
     except (KeyError, TypeError, ValueError, ZeroDivisionError) as e:
         logger.debug("skipped the context-memory estimate (%s)", e)
         return
-    logger.info("[axscript] %s", memory.summary())
+    logger.info("[axscript] %s", estimate.summary())
 
 
 def build_artifact(
@@ -181,10 +257,14 @@ def build_artifact(
         validate_run_size,
         write_artifact_metadata,
     )
+    from ..shared import build_timing
+    from ..shared.artifact_contract import artifact_build_timing
     from ..shared.runtime import probe_runtime_load
+    from .quantized_model import QuantizedModel, architecture_conflict
 
     # Before the multi-minute export + compile, not after.
     validate_run_size(config.context_len, config.supported_context_lens, "context_len")
+    get_implementation(config.implementation).check_build(config)
     if quantized_model is not None:
         conflict = checkpoint_conflict(
             Path(quantized_model).parent, config.repo_id
@@ -193,26 +273,65 @@ def build_artifact(
         )
         if conflict:
             raise AxScriptArtifactError(conflict)
+        from .artifact_key import quant_key, read_cache_key, reuse_refusal
+
         logger.info("[axscript] reusing calibrated quantized_model from %s", quantized_model)
         bundle = QuantizedModel.load(quantized_model)
+        refusal = reuse_refusal(
+            read_cache_key(quantized_model), quant_key(config), whole_key=False
+        )
+        if refusal:
+            raise AxScriptArtifactError(
+                f"{quantized_model}: {refusal}: recalibrate, or match the recipe flags to the "
+                "bundle"
+            )
+        # No calibration ran here: what is recorded is the one the reused bundle cost when the
+        # build that made it ran (its artifact's own record), else nothing is known about it.
+        timing = {
+            key: value
+            for key, value in artifact_build_timing(Path(quantized_model).parent).items()
+            if key == build_timing.CALIBRATION_S
+        }
+        timing[build_timing.CALIBRATION_REUSED] = True
     else:
-        bundle = export_quantized_model(config)
-    _log_context_memory(config.context_len, bundle.config)
+        with build_timing.recording() as timing, build_timing.calibrating():
+            bundle = export_quantized_model(config)
+    _log_context_memory(
+        config.context_len,
+        bundle.config,
+        decode_batch_size=config.decode_batch_size,
+        prefill_batch_size=config.prefill_batch_size,
+    )
+    from .artifact_key import artifact_key, write_cache_key
+
+    key = artifact_key(config)
+    if quantized_model is not None:  # a reused bundle keeps its own key, else an unknown one
+        from .artifact_key import read_cache_key
+
+        key["quant"] = read_cache_key(quantized_model) or {}
     if save_quantized_model:
         bundle_dir = Path(config.artifact_dir) / "quantized_model"
         bundle.save(bundle_dir)
-
-        # writes a serialized version of the quant params
-        # to store next to the bundle, such that it can be identified
-        from .evaluation.metrics import EvalContext
-
-        ctx = EvalContext(config=config)
-        EvalContext._write_cache_key(bundle_dir, ctx._quant_key())
-    artifact_dir = get_implementation(config.implementation).compile(bundle, config)
+        write_cache_key(bundle_dir, key["quant"])
+    with build_timing.recording() as compiled, build_timing.compiling():
+        artifact_dir = get_implementation(config.implementation).compile(bundle, config)
+    timing.update(compiled)
+    write_cache_key(artifact_dir, key)
     # What this directory was actually compiled at. The eval driver reads it back
     # rather than a build config's declared default, which may not describe THIS artifact.
     write_artifact_metadata(
-        artifact_dir, compiled_seq_lens=[config.context_len], model_name=config.repo_id
+        artifact_dir,
+        compiled_seq_lens=[config.context_len],
+        model_name=config.repo_id,
+        # What the calibration ran on, as the vision-language build records it. A reused
+        # `quantized_model` was calibrated elsewhere, so this build cannot say.
+        calibration=(
+            None
+            if quantized_model is not None
+            else calibration_record(config.cal_device, config.cal_threads)
+        ),
+        target_control_ir=getattr(config, "target_control_ir", False),
+        build_timing=timing,
     )
     validate_artifact(artifact_dir, known_dtypes=_NP_DTYPE.keys())
     probe_runtime_load(artifact_dir)
@@ -245,29 +364,16 @@ def artifact_repo_id(artifact_dir) -> str | None:
 def artifact_generation(artifact_dir) -> str:
     """The hardware generation ("OMEGA"/"EUROPA") a built artifact targets.
 
-    Reads pipeline.json's `generation` (written at compile time); defaults to "OMEGA" for
-    artifacts built before it was recorded there (OMEGA was always the CLI default).
+    The read is `artifact_contract.built_generation`, shared with the vision builder; this name
+    stays because the eval, chat and benchmark tools already call it.
     """
-    pipeline = json.loads((Path(artifact_dir) / "pipeline.json").read_text())
-    return pipeline.get("generation") or "OMEGA"
+    from ..shared.artifact_contract import built_generation
+
+    return built_generation(artifact_dir)
 
 
-_HOST_PARAMS_CACHE: dict[str, dict] = {}
-
-
-def _load_host_params(artifact_dir: Path, pipeline: dict) -> dict:
-    """Load (and memoize) an artifact's host_params.npz, keyed by path.
-
-    Reused across warmup + timed generation + perplexity calls so the (311 MB) npz is
-    read once and downstream caches keyed by array identity (e.g. the fp32 lm_head
-    weight) stay warm across calls. A fresh process / recompiled artifact reloads.
-    """
-    path = Path(artifact_dir) / pipeline["host_params"]
-    cached = _HOST_PARAMS_CACHE.get(str(path))
-    if cached is None:
-        cached = dict(np.load(path))
-        _HOST_PARAMS_CACHE[str(path)] = cached
-    return cached
+# Kept under this name: callers and tests reach the loader through this module.
+_load_host_params = load_host_params
 
 
 #: Run-shape fields the COMPILED artifact decides, which a build-intent config only states
@@ -285,8 +391,8 @@ def _compiled_run_config(config, pipeline: dict):
     same shape either way, so nothing downstream can tell them apart.
 
     It matters because the host derives buffer shapes from this number:
-    `make_causal_mask` reshapes to `(..., context_len // 64, 64)`. Reading the intent for
-    llama-3.1-8b -- shipped `context_len` 4096, artifact compiled at 1024 -- built a 4 MiB
+    `make_batched_causal_mask` reshapes to `(..., context_len // 64, 64)`. Reading the intent
+    for llama-3.1-8b -- shipped `context_len` 4096, artifact compiled at 1024 -- built a 4 MiB
     mask for a graph whose input is 1 MiB, and the device rejected the call by name:
 
         failed to find input handler for arg 3 with size 4194304 offset 0
@@ -295,12 +401,24 @@ def _compiled_run_config(config, pipeline: dict):
     This is the same rule the rest of the run path already follows (the implementation and
     the host params are resolved from `pipeline.json` two lines below); `context_len` was
     the one compiled parameter still being re-specified from the config.
+
+    `batch_size` is deliberately NOT in the set: the batch axis is baked into the graphs the
+    same way, but _check_batch_match below REFUSES a mismatch rather than following the
+    artifact, because silently widening a caller's batch of one to the compiled batch would
+    hand it back more sequences than it asked for.
     """
     compiled = {
         f: pipeline[f]
         for f in _COMPILED_RUN_FIELDS
         if pipeline.get(f) is not None and getattr(config, f, None) != pipeline[f]
     }
+    # The context buckets go with `context_len`: a card's ladder is stated for its default
+    # context, so an artifact built at another length carries the ladder it was built with.
+    buckets = pipeline.get("context_buckets")
+    if buckets is not None and tuple(buckets) != config.resolved_context_buckets:
+        compiled["context_buckets"] = tuple(buckets)
+        prefill = pipeline.get("prefill_context_buckets", buckets)
+        compiled["bucket_prefill"] = list(prefill) == list(buckets)
     if not compiled:
         return config
     stated = {f: getattr(config, f, None) for f in compiled}
@@ -315,21 +433,178 @@ def _compiled_run_config(config, pipeline: dict):
     return replace(config, **compiled)
 
 
-def _resolve_generation(runtime, tokenizer, artifact_dir, prompt, config, timing=None):
-    """Resolve the implementation + host params from the artifact, returning its
-    token generator (the implementation owns the decode loop).
+def _split_batches(pipeline: dict) -> tuple[int, int] | None:
+    """(prefill, decode) batch of a split artifact (the two differ); None for a uniform one."""
+    built = int(pipeline.get("batch_size", 1) or 1)
+    prefill_batch = int(pipeline.get("prefill_batch_size", built) or built)
+    decode_batch = int(pipeline.get("decode_batch_size", built) or built)
+    return (prefill_batch, decode_batch) if prefill_batch != decode_batch else None
+
+
+def _check_batch_match(pipeline: dict, config, *, split_ok: bool = False) -> None:
+    """Requires the driver's batch_size to equal the one the artifact was compiled with.
+
+    A split (prefill_batch_size != decode_batch_size) artifact is refused unless `split_ok`:
+    the lockstep callers (perplexity, consistency, the lockstep generation loop) share one
+    seq_pos per step, which a split artifact's per-row decode cache and host-slotted prefill
+    were never built to answer. Generation passes `split_ok` and drives it row by row
+    (`SplitBatchDriver.generate_token_ids`); its config must then state the same two batches.
+    """
+    built = int(pipeline.get("batch_size", 1) or 1)
+    split = _split_batches(pipeline)
+    if split is not None:
+        prefill_batch, decode_batch = split
+        if not split_ok:
+            raise NotImplementedError(
+                f"split prefill/decode artifact (prefill_batch_size={prefill_batch}, "
+                f"decode_batch_size={decode_batch}); only generation (run, benchmark) and the "
+                f"vLLM plugin drive one, row by row"
+            )
+        asked = (config.prefill_batch_size, config.decode_batch_size)
+        if asked != split:
+            raise ValueError(
+                f"artifact was compiled split, prefill_batch_size {prefill_batch} and "
+                f"decode_batch_size {decode_batch}, but the config asks for {asked[0]} and "
+                f"{asked[1]}; the batch axis is baked into the graphs, so they must match"
+            )
+        return
+    requested = config.decode_batch_size
+    if built != requested:
+        raise ValueError(
+            f"artifact was compiled for batch_size {built} but config.decode_batch_size is "
+            f"{requested}; the batch axis is baked into the graphs, so they must match"
+        )
+
+
+def run_batch_generation(
+    runtime: "RuntimeModel",
+    tokenizer: "PreTrainedTokenizerBase",
+    artifact_dir: str | Path,
+    prompts: Sequence[str | Sequence[int]],
+    config: GenerationConfig,
+    *,
+    timing=None,
+) -> Generator[list[str], None, None]:
+    """Drive generation from the compiled artifact
+
+    Each prompt is tokenized if it is a str, or is assumed to already be tokenized if it's an int.
+    For each decode step, yields a list of cumulative decoded texts, with one per prompt.
 
     `timing` is the optional `RunStats` prefill sink; it is filled when the returned
     generator is first advanced, not here, because that is when the prefill runs.
     """
+    impl, config, host_params, split = _prepare_batch_generation(artifact_dir, config)
+    if split:
+        return _texts(
+            tokenizer,
+            len(prompts),
+            _split_token_ids(impl, runtime, tokenizer, prompts, config, host_params),
+        )
+    return impl.generate_batch(
+        runtime, tokenizer, prompts, config, host_params=host_params, timing=timing
+    )
+
+
+def run_batch_generation_token_ids(
+    runtime: "RuntimeModel",
+    tokenizer: "PreTrainedTokenizerBase",
+    artifact_dir: str | Path,
+    prompts: Sequence[str | Sequence[int]],
+    config: GenerationConfig,
+    *,
+    timing=None,
+) -> Generator[list[int | None], None, None]:
+    """`run_batch_generation`, yielding each step's token id per prompt instead of text.
+
+    An entry is None once that prompt's sequence has stopped, so a caller counting what the
+    batch emits (benchmark_generation) sees each lane's own length rather than one text
+    growing per step.
+
+    `timing` is the optional `RunStats` prefill sink; it is filled when the returned
+    generator is first advanced, not here, because that is when the prefill runs. A split
+    artifact prefills one row at a time, so it fills `row_prefill_s` (each row's own prefill)
+    instead; the first step's time-to-first-token covers them all.
+    """
+    impl, config, host_params, split = _prepare_batch_generation(artifact_dir, config)
+    if split:
+        return _split_token_ids(
+            impl, runtime, tokenizer, prompts, config, host_params, timing=timing
+        )
+    return impl.generate_batch_token_ids(
+        runtime, tokenizer, prompts, config, host_params=host_params, timing=timing
+    )
+
+
+def _prepare_batch_generation(artifact_dir: str | Path, config: GenerationConfig):
+    """Resolve the artifact's implementation, its compiled run shape, the host params, and
+    whether it is split. The ARTIFACT says so, not the config: a uniform batch-N artifact
+    driven by a config that states only its decode batch is still a lockstep batch."""
     artifact_dir = Path(artifact_dir)
     pipeline = json.loads((artifact_dir / "pipeline.json").read_text())
     host_params = _load_host_params(artifact_dir, pipeline)
     impl = get_implementation(pipeline["implementation"])
     config = _compiled_run_config(config, pipeline)
-    return impl.generate(
-        runtime, tokenizer, prompt, config, host_params=host_params, timing=timing
+    _check_batch_match(pipeline, config, split_ok=True)
+    return impl, config, host_params, _split_batches(pipeline) is not None
+
+
+def _split_token_ids(impl, runtime, tokenizer, prompts, config, host_params, timing=None):
+    """Each prompt in its own row of a split artifact (see SplitBatchDriver.generate_token_ids):
+    the stream `generate_batch_token_ids` yields, with every row generating what its prompt
+    generates alone on a batch-1 artifact.
+
+    With a `timing` sink, each row's prefill is timed alone into `timing.row_prefill_s`: from
+    when the generator is first advanced (or the previous row's prefill returned) to when this
+    row's returns."""
+    from .split_batch_driver import SplitBatchDriver
+
+    driver = SplitBatchDriver(
+        impl,
+        runtime,
+        host_params,
+        rows=config.decode_batch_size,
+        context_len=config.context_len,
+        chunk_len=config.chunk_len,
     )
+    ids = [
+        tokenizer(p, return_tensors="np").input_ids[0] if isinstance(p, str) else p
+        for p in prompts
+    ]
+    prompt_ids = [[int(t) for t in np.asarray(i).reshape(-1)] for i in ids]
+    sampling = dict(
+        eos_ids=stop_token_ids(tokenizer, config),
+        max_new_tokens=config.max_new_tokens,
+        temperature=config.temperature,
+        top_p=config.top_p,
+        top_k=config.top_k,
+    )
+    if timing is None:
+        return driver.generate_token_ids(prompt_ids, **sampling)
+    return _timed_rows(driver, prompt_ids, sampling, timing)
+
+
+def _timed_rows(driver, prompt_ids, sampling, timing):
+    """The driver's stream, each row's prefill timed alone into `timing.row_prefill_s`. A
+    generator, so the clock starts when the caller first advances it, as the prefill does."""
+    mark = perf_counter()
+
+    def admitted(row):
+        nonlocal mark
+        now = perf_counter()
+        timing.row_prefill_s.append(now - mark)
+        mark = now
+
+    yield from driver.generate_token_ids(prompt_ids, on_prefill=admitted, **sampling)
+
+
+def _texts(tokenizer, n: int, steps) -> Generator[list[str], None, None]:
+    """Per step, each prompt's cumulative decoded text, from a token-id stream."""
+    generated: list[list[int]] = [[] for _ in range(n)]
+    for step in steps:
+        for b, token_id in enumerate(step):
+            if token_id is not None:
+                generated[b].append(token_id)
+        yield [tokenizer.decode(g, skip_special_tokens=True) for g in generated]
 
 
 def __getattr__(name):
@@ -349,23 +624,29 @@ def __getattr__(name):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def run_generation(runtime: RuntimeModel, tokenizer, artifact_dir, prompt: str, config):
-    """Drive generation from the compiled artifact; yields decoded text per token."""
-    return _resolve_generation(runtime, tokenizer, artifact_dir, prompt, config)
+def _quantile(ascending: list[float], q: float) -> float:
+    """Linear-interpolated `q`-quantile of an ascending list, as the zoo's LLM recipe takes it."""
+    k = (len(ascending) - 1) * q
+    lo = int(k)
+    hi = min(lo + 1, len(ascending) - 1)
+    return ascending[lo] + (ascending[hi] - ascending[lo]) * (k - lo)
 
 
 def benchmark_generation(
-    runtime, tokenizer, artifact_dir, prompt: str, config, *, warmup: bool = True
+    runtime, tokenizer, artifact_dir, prompt: str | Sequence[int], config, *, warmup: bool = True
 ) -> dict:
     """Time a generation run: time-to-first-token (s), tokens generated, and
     steady-state decode throughput (tok/s, measured after the first token so it
-    excludes prefill). _run_graph is synchronous, so wall-clock here is the real
-    end-to-end latency (device step + host embedding / lm_head / sampling).
+    excludes prefill), and the 95th percentile of the gaps between decode steps
+    (`itl_p95_ms`, None with fewer than two tokens). run_graph is synchronous, so
+    wall-clock here is the real end-to-end latency (device step + host embedding /
+    lm_head / sampling).
 
     When warmup is set (default), a throwaway generation primes the device first so
     TTFT reflects steady prefill latency rather than one-time first-launch overhead
     (kernel setup / buffer allocation). The warmup re-runs prefill from position 0,
-    which the timed run then overwrites, so it does not affect the measured output.
+    which the timed run then overwrites (a KV cache) or resets (a sequential-state model,
+    in `ingest_prompt`), so it does not affect the measured output.
 
     `prefill_s` and its three parts come from the `RunStats` sink the implementation
     fills, so they are the prefill ALONE -- not the `ttft_s` bracket, which additionally
@@ -373,38 +654,108 @@ def benchmark_generation(
     consumes a lazy generator and all of that lands on the first `next()`. The sink is
     fresh per call and never handed the warmup run, whose cold dispatch is the cost the
     warmup exists to exclude.
+
+    `prompt` is text, or token ids sent as they are (a prompt of an exact length). With
+    `config.ignore_eos` the run generates exactly `config.max_new_tokens` and raises if the
+    context ends it sooner, because a shorter run is not the size that was asked for.
+
+    On a batched artifact every lane is filled with `prompt` (config.decode_batch_size copies), so
+    the batch's output is MEASURED rather than derived from one real lane plus fillers:
+    `tokens` / `decode_tok_per_s` are ONE lane's (lane 0, the per-slot figure a user of a
+    single request sees) and `aggregate_tokens` / `aggregate_decode_tok_per_s` sum what
+    every lane emitted per step. A lane that stops early stops counting, so on prompts with
+    different completions the aggregate is less than per-lane x batch_size.
     """
+    if config.ignore_eos and config.max_new_tokens is None:
+        raise ValueError("ignore_eos needs max_new_tokens: the exact answer length to generate")
+    prompts = [prompt] * int(config.decode_batch_size)
     if warmup:
-        warm = _resolve_generation(runtime, tokenizer, artifact_dir, prompt, config)
+        warm = run_batch_generation_token_ids(runtime, tokenizer, artifact_dir, prompts, config)
         for i, _ in enumerate(warm):
             if i >= 1:  # prefill + one decode step is enough to prime both graphs
                 break
         warm.close()
     stats = RunStats()
-    gen = _resolve_generation(runtime, tokenizer, artifact_dir, prompt, config, timing=stats)
+    gen = run_batch_generation_token_ids(
+        runtime, tokenizer, artifact_dir, prompts, config, timing=stats
+    )
     start = perf_counter()
-    ttft = first_done = None
-    tokens = 0
-    # The implementation yields CUMULATIVE decoded text, so the last value is the whole
-    # answer; it was being discarded. Kept rather than re-generated: a second run to read
-    # the text back would cost another prefill+decode and could not be guaranteed to be
-    # the run that was timed. Empty string when nothing was yielded at all.
-    text = ""
-    for tokens, text in enumerate(gen, start=1):
+    ttft = first_done = previous = None
+    lane_tokens = [0] * len(prompts)
+    first_step_tokens = 0
+    # Lane 0's own token ids, kept to decode the response text at the end -- a second run
+    # to read the text back would cost another prefill+decode and could not be guaranteed
+    # to be the run that was timed.
+    lane0_ids: list[int] = []
+    gaps_ms: list[float] = []
+    for step in gen:
+        emitted = [token is not None for token in step]
+        now = perf_counter()
         if ttft is None:
-            ttft = perf_counter() - start
-            first_done = perf_counter()
+            ttft = now - start
+            first_done = now
+            first_step_tokens = sum(emitted)
+        else:
+            gaps_ms.append((now - previous) * 1000.0)
+        previous = now
+        for lane, did_emit in enumerate(emitted):
+            lane_tokens[lane] += did_emit
+        if step[0] is not None:
+            lane0_ids.append(step[0])
     decode_s = perf_counter() - first_done if first_done is not None else 0.0
+    tokens = lane_tokens[0]
+    if config.ignore_eos and tokens != config.max_new_tokens:
+        raise RuntimeError(
+            f"ignore_eos asked for {config.max_new_tokens} new tokens and the run generated "
+            f"{tokens}: the context ran out first, so this is not the size that was asked for"
+        )
+    aggregate = sum(lane_tokens)
+    # Both rates exclude the first step (prefill + first token), the same way as before.
     return {
         "ttft_s": ttft or 0.0,
         "tokens": tokens,
         "decode_tok_per_s": (tokens - 1) / decode_s if tokens > 1 and decode_s > 0 else 0.0,
-        "response": text,
+        "itl_p95_ms": _quantile(sorted(gaps_ms), 0.95) if gaps_ms else None,
+        "response": tokenizer.decode(lane0_ids, skip_special_tokens=True),
         "prefill_s": stats.prefill_s,
         "prefill_device_s": stats.prefill_device_s,
         "prefill_prep_s": stats.prefill_prep_s,
         "prefill_host_s": stats.prefill_host_s,
+        # Device calls the prefill made: one per chunk, or one per token replayed through decode.
+        "prefill_dispatches": stats.prefill_dispatches,
+        "prefill_rows": stats.prefill_query_rows,
+        # One request's own prefill: a split batch's rows each ran alone (their mean), else
+        # the run's one prefill. A split row's `ttft_s` holds every row's prefill.
+        "request_prefill_s": stats.request_prefill_s,
+        "batch_size": len(prompts),
+        "aggregate_tokens": aggregate,
+        "aggregate_decode_tok_per_s": (
+            (aggregate - first_step_tokens) / decode_s
+            if aggregate > first_step_tokens and decode_s > 0
+            else 0.0
+        ),
     }
+
+
+def time_to_first_token(
+    runtime, tokenizer, artifact_dir, prompt_ids: Sequence[int], config
+) -> float:
+    """Seconds from asking for a generation to its first token, every lane fed `prompt_ids`.
+
+    `prompt_ids` are sent as they are, so the prompt is exactly that many tokens. Timed from
+    the same point as `benchmark_generation`'s `ttft_s` (the generator is lazy, so the prefill
+    runs inside `next`). One run and no warm-up: the caller decides how many it takes.
+    """
+    one_token = copy.copy(config)  # `replace` would re-run __post_init__ and re-derive the chunk
+    one_token.max_new_tokens = 1
+    prompts = [list(prompt_ids)] * int(config.decode_batch_size)
+    gen = run_batch_generation_token_ids(runtime, tokenizer, artifact_dir, prompts, one_token)
+    start = perf_counter()
+    try:
+        next(gen)
+        return perf_counter() - start
+    finally:
+        gen.close()
 
 
 _PERPLEXITY_BLOCK = 512  # positions per host lm_head matmul (bounds the [block, vocab] memory)
@@ -425,15 +776,21 @@ def device_perplexity(runtime, artifact_dir, input_ids, config) -> float:
     top-1 agreement of 1.000 - so this is a DIAGNOSTIC, not a second way to report a
     number: it exists because a build whose PREFILL kernel is broken still has a sound
     decode kernel, and scoring through it says what the quantized weights are worth while
-    the prefill bug is outstanding (qwen3.5-2b: prefill cosine ~0 against fp, decode
-    0.984). Label any number taken this way as decode-scored - it is NOT the path the
-    shipped prefill artifact uses, and it costs one device call per token.
+    a prefill bug is outstanding (as on qwen3.5-2b before its Metis kernel fixes: prefill
+    cosine ~0 against fp, decode 0.984). Label any number taken this way as decode-scored -
+    it is NOT the path the shipped prefill artifact uses, and it costs one device call per
+    token.
     """
     artifact_dir = Path(artifact_dir)
     pipeline = json.loads((artifact_dir / "pipeline.json").read_text())
     host_params = _load_host_params(artifact_dir, pipeline)
     impl = get_implementation(pipeline["implementation"])
+    assert isinstance(
+        impl, DecoderLayerImplementation
+    ), f"{impl.name} does not support on-device perplexity (needs prefill/decode graph names)"
+    _check_batch_match(pipeline, config)
     ctx_len = config.context_len
+    batch_size = config.decode_batch_size
 
     if hasattr(input_ids, "detach"):  # torch tensor (possibly on cuda) -> host numpy
         input_ids = input_ids.detach().cpu().numpy()
@@ -450,9 +807,10 @@ def device_perplexity(runtime, artifact_dir, input_ids, config) -> float:
     elif forced == "prefill" and not use_prefill:
         raise ValueError("AXSCRIPT_SCORE_GRAPH=prefill but this build has no prefill graph")
     logger.info(
-        "on-device perplexity: scoring %d tokens via the %s graph%s",
+        "on-device perplexity: scoring %d tokens via the %s graph, %d window(s) per call%s",
         scorable,
         "prefill" if use_prefill else "decode",
+        batch_size,
         (
             " (FORCED by $AXSCRIPT_SCORE_GRAPH; a decode-scored number is not the "
             "shipped prefill path)"
@@ -460,17 +818,24 @@ def device_perplexity(runtime, artifact_dir, input_ids, config) -> float:
             else ""
         ),
     )
+    windows = [
+        w for w in (ids[s : s + ctx_len] for s in range(0, len(ids), ctx_len)) if len(w) > 1
+    ]
     total_nll, n_tokens = 0.0, 0
-    for start in range(0, len(ids), ctx_len):
-        window = ids[start : start + ctx_len]
-        if len(window) < 2:
-            continue
+    for group in _window_groups(windows, batch_size):
+        # Each window is an independent sequence starting at position 0. A KV cache is simply
+        # overwritten, but a sequential accumulator (Qwen3.5's DeltaNet recurrent + conv state)
+        # would CONTINUE the previous window's state: on Metis that inflated qwen3.5-0.8b's
+        # report perplexity by orders of magnitude. Start every window from a zeroed state.
+        if impl.sequential_state and hasattr(runtime, "reset_state"):
+            runtime.reset_state()
+        layout = BatchLayout.from_prompts(group, batch_size)
         if use_prefill:
-            n_window = _score_window_prefill(
-                impl, runtime, host_params, window, ctx_len, getattr(config, "chunk_len", None)
+            n_window = _score_windows_prefill(
+                impl, runtime, host_params, layout, ctx_len, config.chunk_len
             )
         else:
-            n_window = _score_window_decode(impl, runtime, host_params, window, ctx_len)
+            n_window = _score_windows_decode(impl, runtime, host_params, layout, ctx_len)
         total_nll += n_window[0]
         n_tokens += n_window[1]
         logger.info("  scored %d / %d tokens", n_tokens, scorable)
@@ -488,38 +853,76 @@ def _block_nll(logits: np.ndarray, targets: np.ndarray) -> float:
     return float((log_z - tgt).sum())
 
 
-def _score_window_prefill(
-    impl, runtime, host_params, window, ctx_len, chunk_len=None
+def _window_groups(
+    windows: Sequence[np.ndarray], batch_size: int
+) -> Generator[list[np.ndarray], None, None]:
+    """Group scoring windows into lockstep batches of at most batch_size.
+
+    Only EQUAL-LENGTH windows share a group. Every window is ctx_len long except possibly the
+    last, so this is one short group at the end at worst -- and it buys a lot: with no length
+    spread there is no left padding, so no pad slots to exclude from the score, and the
+    decode-replay path stays valid for recurrent models (padding would corrupt their state).
+    """
+    group: list = []
+    for window in windows:
+        if group and len(window) != len(group[0]):
+            yield group
+            group = []
+        group.append(window)
+        if len(group) == batch_size:
+            yield group
+            group = []
+    if group:
+        yield group
+
+
+def _score_windows_prefill(
+    impl, runtime, host_params, layout, ctx_len, chunk_len=None
 ) -> tuple[float, int]:
-    """Score one window with a (possibly chunked) prefill + chunked lm_head."""
-    hidden = impl.prefill_hidden(
-        runtime, host_params, [int(t) for t in window], ctx_len, chunk_len
-    )
-    n_pred = len(window) - 1  # positions 0..n_pred-1 predict tokens 1..n_pred
+    """Score a batch of windows with one (possibly chunked) prefill + a chunked lm_head."""
+    hidden = impl.prefill_hidden(runtime, host_params, layout, ctx_len, chunk_len)
+    windows = [np.asarray(w) for w in layout.prompts[: layout.active]]
+    n_pred = len(windows[0]) - 1  # positions 0..n_pred-1 predict tokens 1..n_pred
+    block = max(1, _PERPLEXITY_BLOCK // layout.batch_size)
     total = 0.0
-    for lo in range(0, n_pred, _PERPLEXITY_BLOCK):
-        hi = min(lo + _PERPLEXITY_BLOCK, n_pred)
+    for lo in range(0, n_pred, block):
+        hi = min(lo + block, n_pred)
         logits = impl.compute_logits_seq(
             hidden[:, lo:hi], host_params, runtime=runtime
-        )  # [hi-lo, vocab]
-        total += _block_nll(logits, window[lo + 1 : hi + 1])
-    return total, n_pred
+        )  # [batch, hi-lo, vocab]
+        for b, window in enumerate(windows):
+            total += _block_nll(logits[b], window[lo + 1 : hi + 1])
+    return total, n_pred * layout.active
 
 
-def _score_window_decode(impl, runtime, host_params, window, ctx_len) -> tuple[float, int]:
-    """Score one window with the decode graph, one device call per token."""
+def _score_windows_decode(impl, runtime, host_params, layout, ctx_len) -> tuple[float, int]:
+    """Score a batch of windows with the decode graph, one device call per position."""
     # Each window is an INDEPENDENT sequence starting at position 0; the deltanet recurrent/conv
     # state are accumulators (not position-indexed like the KV cache), so reset them or state leaks
-    # from the previous window and corrupts the score. (DECODE_RESET=0 disables, for A/B testing.)
+    # from the previous group and corrupts the score. (DECODE_RESET=0 disables, for A/B testing.)
     import os as _os
 
     if _os.environ.get("DECODE_RESET", "1") == "1" and hasattr(runtime, "reset_state"):
         runtime.reset_state()
+    windows = [np.asarray(w) for w in layout.prompts[: layout.active]]
+    n_pred = len(windows[0]) - 1
     total = 0.0
-    for pos in range(len(window) - 1):
-        logits = impl.decode_step(runtime, host_params, int(window[pos]), pos, ctx_len)
-        total += _block_nll(np.asarray(logits).reshape(1, -1), window[pos + 1 : pos + 2])
-    return total, len(window) - 1
+    for pos in range(n_pred):
+        # The group is unpadded (see _window_groups), so slot == position for every lane.
+        logits = impl.decode_step(
+            runtime, host_params, layout.slot_token_ids(np.array([pos])), pos, layout, ctx_len
+        )
+        for b, window in enumerate(windows):
+            total += _block_nll(logits[b : b + 1], window[pos + 1 : pos + 2])
+    return total, n_pred * layout.active
+
+
+# A position counts toward the CONFIDENT decode<->prefill top-1 agreement only where the prefill
+# reference's top-1 leads its runner-up by at least this many logits. It is the same margin main's
+# divergence suite gates releases on (`--conf-margin`). At a near-tie, two device paths with
+# independent rounding may each pick either token and neither is wrong; a decode fault flips
+# confident positions too.
+CONF_MARGIN = 1.0
 
 
 def _logit_consistency(pre: np.ndarray, dec: np.ndarray) -> tuple[float, float, bool]:
@@ -566,6 +969,10 @@ def decode_prefill_consistency(
     pipeline = json.loads((artifact_dir / "pipeline.json").read_text())
     host_params = _load_host_params(artifact_dir, pipeline)
     impl = get_implementation(pipeline["implementation"])
+    assert isinstance(
+        impl, DecoderLayerImplementation
+    ), f"{impl.name} does not support decode/prefill consistency checking"
+    _check_batch_match(pipeline, config)
     ctx_len = config.context_len
     if impl._prefill_graph_name() not in getattr(runtime, "graph_names", ()):
         raise ValueError("decode_prefill_consistency needs both prefill and decode graphs")
@@ -578,15 +985,28 @@ def decode_prefill_consistency(
         raise ValueError("need at least 2 tokens for the consistency check")
     window = ids[: k + 1]
     targets = window[1 : k + 1]  # actual next token at each position
+    # One window, driven as a batch of one so this works against a batched artifact too (the
+    # spare lanes are fillers, discarded). Deliberately NOT scoring batch_size windows in
+    # parallel: this is a numerical check, not a throughput path, and it has to hold every
+    # decoded position's logits to compare against prefill's -- k*vocab floats already, which
+    # batching would multiply by batch_size for no extra signal. Raise max_positions instead.
+    layout = BatchLayout.from_prompts([window[:k]], config.decode_batch_size)
 
     # --- DECODE on the fresh cache (the instance is zero-init at load; matches generation). ---
-    if reset_recurrent_state and hasattr(runtime, "reset_state"):
+    # A sequential accumulator is only fresh on the first metric after a load: `evaluate` runs
+    # device metrics on one runtime, so this check can follow another metric's last sequence.
+    # A kernel that zeroes its state only on a prefill at position 0 (prefill_starts_sequences,
+    # the AxQ state_scale) needs it too: this leg decodes from position 0 with no prefill.
+    fresh_decode = impl.sequential_state or impl.prefill_starts_sequences
+    if (reset_recurrent_state or fresh_decode) and hasattr(runtime, "reset_state"):
         runtime.reset_state()
     dec_logits = None
     dec_top1_actual = np.empty(k, dtype=bool)
     for pos in range(k):
         d = np.asarray(
-            impl.decode_step(runtime, host_params, int(window[pos]), pos, ctx_len)
+            impl.decode_step(
+                runtime, host_params, layout.slot_token_ids(np.array([pos])), pos, layout, ctx_len
+            )[0]
         ).reshape(-1)
         if dec_logits is None:
             dec_logits = np.empty((k, d.shape[0]), dtype=np.float32)
@@ -601,13 +1021,16 @@ def decode_prefill_consistency(
             )
 
     # --- PREFILL reference (one call; overwrites the cache, but decode is already captured). ---
-    chunk_len = getattr(config, "chunk_len", None)
-    hidden = impl.prefill_hidden(
-        runtime, host_params, [int(t) for t in window[:k]], ctx_len, chunk_len
-    )
-    # Through the SAME head decode used, so what follows is the decode path alone.
+    # A sequential accumulator is CONTINUED, not overwritten, so without a reset the reference
+    # would start from decode's leftover state (qwen3.5: top-1 0.425 unreset, 0.900 reset).
+    if impl.sequential_state and hasattr(runtime, "reset_state"):
+        runtime.reset_state()
+    chunk_len = config.chunk_len
+    hidden = impl.prefill_hidden(runtime, host_params, layout, ctx_len, chunk_len)
+    # Through the SAME head decode used, so what follows is the decode path alone. Lane 0:
+    # the window was driven as a batch of one.
     pre = np.asarray(
-        impl.compute_logits_seq(hidden[:, :k], host_params, runtime=runtime)
+        impl.compute_logits_seq(hidden[:, :k], host_params, runtime=runtime)[0]
     )  # [k, vocab]
     head = _head_consistency(impl, pre, hidden[:, :k], host_params, runtime)
 
@@ -618,6 +1041,8 @@ def decode_prefill_consistency(
     for pos in range(k):
         rel[pos], kls[pos], top1[pos] = _logit_consistency(pre[pos], dec_logits[pos])
         pre_top1_actual[pos] = int(np.argmax(pre[pos])) == int(targets[pos])
+    top2 = np.sort(np.asarray(pre, dtype=np.float64), axis=-1)[:, -2:]
+    confident = (top2[:, 1] - top2[:, 0]) >= CONF_MARGIN
 
     edges = np.linspace(0, k, bins + 1, dtype=int)
     first_bin = rel[edges[0] : edges[1]].mean() if edges[1] > edges[0] else rel.mean()
@@ -652,6 +1077,12 @@ def decode_prefill_consistency(
         "decode_kl_mean": float(kls.mean()),
         "decode_kl_p95": float(np.percentile(kls, 95)),
         "cross_top1_agreement": float(top1.mean()),
+        # Restricted to positions where prefill's top-1 leads by >= CONF_MARGIN logits (nan
+        # when there are none); the gate floors this one, see regression.self_consistency.
+        "cross_top1_agreement_confident": (
+            float(top1[confident].mean()) if confident.any() else float("nan")
+        ),
+        "cross_top1_confident_positions": float(confident.sum()),
         "prefill_top1_vs_actual": float(pre_top1_actual.mean()),
         "decode_top1_vs_actual": float(dec_top1_actual.mean()),
         "cross_top1_last_bin": float(top1[last_lo:].mean()),
@@ -669,7 +1100,7 @@ def _head_consistency(impl, dev, hidden, host_params, runtime) -> dict[str, floa
     """
     if not impl.has_device_head(runtime):
         return {}
-    host = np.asarray(impl.compute_logits_seq(hidden, host_params))
+    host = np.asarray(impl.compute_logits_seq(hidden, host_params))[0]  # lane 0: a batch of one
     k = dev.shape[0]
     rel = np.empty(k)
     top1 = np.empty(k, dtype=bool)
@@ -682,6 +1113,52 @@ def _head_consistency(impl, dev, hidden, host_params, runtime) -> dict[str, floa
     }
 
 
+def _bare_config(source: str, revision: str | None = None):
+    """A bare `PreTrainedConfig` that keeps the `tokenizer_class` named in `source`'s config.json.
+
+    It is what AutoTokenizer's own fallback reads for a config AutoConfig refuses, less the
+    misleading warning that the checkpoint instantiates a model of type ``. A class this
+    transformers cannot import (a remote-code one) is left out: AutoTokenizer would call
+    `.from_pretrained` on the `None` its lookup returns, so the class then comes from
+    `tokenizer_config.json` as it does for a config that names none.
+    """
+    from transformers import PreTrainedConfig
+
+    # Not public API: the lookup AutoTokenizer itself runs on a config's class. Re-check it on
+    # a transformers bump.
+    from transformers.models.auto.tokenization_auto import tokenizer_class_from_name
+
+    config_dict, _ = PreTrainedConfig.get_config_dict(source, revision=revision)
+    name = config_dict.get("tokenizer_class")
+    if name:
+        # AutoTokenizer looks a config's class up without its `Fast` suffix.
+        lookup = name if "PreTrainedTokenizerFast" in name else name.removesuffix("Fast")
+        if tokenizer_class_from_name(lookup) is None:
+            name = None
+    return PreTrainedConfig(tokenizer_class=name)
+
+
+def _custom_code_config(repo_id: str) -> dict:
+    """`{'config': _bare_config(...)}` when the checkpoint's config needs its own code, else `{}`.
+
+    AutoTokenizer reads the config to pick a tokenizer class. For a checkpoint whose config
+    is served only by its own modeling code (Domyn Edge's `domynedge`), transformers refuses
+    it and falls back to a bare `PreTrainedConfig` read from that same file, warning that a
+    `domynedge` checkpoint instantiates a model of type ``. Passing the bare config up front is
+    the same choice without the misleading warning.
+    """
+    from transformers import AutoConfig
+
+    try:
+        AutoConfig.from_pretrained(repo_id, trust_remote_code=False)
+    except ValueError as e:
+        if "contains custom code" in str(e):
+            return {"config": _bare_config(repo_id)}
+    except OSError:
+        pass
+    return {}
+
+
 def load_tokenizer(repo_id: str):
     """AutoTokenizer.from_pretrained with a fallback for checkpoints whose
     tokenizer_config names a tokenizer_class this transformers version doesn't have
@@ -689,10 +1166,28 @@ def load_tokenizer(repo_id: str):
     tokenizer, so load it directly and re-attach the special tokens from the config so
     eos/bos detection still works for generation.
     """
-    from transformers import AutoTokenizer
+    from transformers import AutoConfig, AutoTokenizer
 
+    from .checkpoint import config_source, tokenizer_source
+
+    source, revision = config_source(repo_id)
+    tokenizer_repo, tokenizer_revision = tokenizer_source(repo_id)
     try:
-        return AutoTokenizer.from_pretrained(repo_id)
+        # An adapter repo has no config.json to name its tokenizer class, so the base's names
+        # it; without this, an offline load fails on the config the hub would answer 404 for.
+        if source != repo_id:
+            try:
+                base = AutoConfig.from_pretrained(
+                    source, revision=revision, trust_remote_code=False
+                )
+            except ValueError:  # any base AutoConfig cannot read, as AutoTokenizer falls back
+                base = _bare_config(source, revision)
+            config = {"config": base}
+        else:
+            config = _custom_code_config(repo_id)
+        return AutoTokenizer.from_pretrained(
+            tokenizer_repo, revision=tokenizer_revision, trust_remote_code=False, **config
+        )
     except ValueError as e:
         if "does not exist or is not currently imported" not in str(e):
             raise
@@ -716,8 +1211,9 @@ def load_tokenizer(repo_id: str):
             # text))` raises "model_kwargs are not used by the model: ['token_type_ids']"
             # -- the exact call --run and the chat path make. LFM2.5-350M declares
             # ["input_ids", "attention_mask"]; honour whatever the checkpoint says.
-            if cfg.get("model_input_names"):
-                special["model_input_names"] = cfg["model_input_names"]
+            input_names = cfg["model_input_names"] if "model_input_names" in cfg else None
+            if input_names is not None and len(input_names) > 0:
+                special["model_input_names"] = input_names
             chat_template = cfg.get("chat_template")  # may be inlined here
         except Exception:  # noqa: BLE001 - special tokens are best-effort
             pass
@@ -773,7 +1269,8 @@ def _tokenize_calibration(config: GenerationConfig, tokenizer=None) -> list:
         ds = datasets.load_dataset("wikitext", "wikitext-2-raw-v1", split="train")
         ids = tokenizer("\n\n".join(t for t in ds["text"] if t.strip()), return_tensors="pt")
         samples = [ids.input_ids[0][:window].unsqueeze(0)]
-    return [b.to(config.cal_device) for b in _stack(samples, config.calib_batch)]
+    stacked = _stack(samples, config.calib_batch)
+    return stacked.replace([b.to(config.cal_device) for b in stacked])
 
 
 def _stack(samples: list, batch: int) -> list:
@@ -783,19 +1280,26 @@ def _stack(samples: list, batch: int) -> list:
     calibration passes, the LUT-range recording and the decode-scale recording all iterate
     it. Only equal-length windows are grouped; a short tail (a source that ran out) stays
     on its own rather than being padded, since padding would feed the observers values the
-    model will never see.
+    model will never see. The result carries each row's index in ``samples``
+    (quant.CalibrationBatches), which the down_proj clip search reads its rows by.
     """
+    from .quant import CalibrationBatches
+
     if batch <= 1:
-        return samples
+        return CalibrationBatches(samples, [(i,) for i in range(len(samples))])
+    import torch
+
     by_len: dict = {}
-    for s in samples:
-        by_len.setdefault(tuple(s.shape[1:]), []).append(s)
-    out = []
+    for index, s in enumerate(samples):
+        by_len.setdefault(tuple(s.shape[1:]), []).append((index, s))
+    out, rows = [], []
     for group in by_len.values():
         for i in range(0, len(group), batch):
             chunk = group[i : i + batch]
-            out.append(torch.cat(chunk, dim=0) if len(chunk) > 1 else chunk[0])
-    return out
+            tensors = [s for _, s in chunk]
+            out.append(torch.cat(tensors, dim=0) if len(tensors) > 1 else tensors[0])
+            rows.append(tuple(index for index, _ in chunk))
+    return CalibrationBatches(out, rows)
 
 
 def main(config: GenerationConfig, prompt: str | None = None) -> str:
@@ -808,10 +1312,10 @@ def main(config: GenerationConfig, prompt: str | None = None) -> str:
     artifact_dir = build_artifact(config)
     tokenizer = load_tokenizer(config.repo_id)
     runtime = RuntimeModel(artifact_dir / "model.json", NUM_SUB_DEVICES[config.generation])
-    text = ""
-    for text in run_generation(runtime, tokenizer, artifact_dir, prompt, config):
+    texts = [""]
+    for texts in run_batch_generation(runtime, tokenizer, artifact_dir, [prompt], config):
         pass
-    return text
+    return texts[0]
 
 
 if __name__ == "__main__":

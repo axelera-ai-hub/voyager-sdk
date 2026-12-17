@@ -28,7 +28,8 @@ def _format_stdouterr(result, stdname, context):
 def run(cmd, shell=True, verbose=None, timing=False, dry_run=False):
     verbose = verbose or 0
     if verbose or dry_run:
-        print(cmd)
+        # flush so a piped log names the command before it runs, even if it hangs
+        print(cmd, flush=True)
     if dry_run:
         return subprocess.CompletedProcess(cmd, returncode=0), None
     if timing:
@@ -48,5 +49,5 @@ def run(cmd, shell=True, verbose=None, timing=False, dry_run=False):
             f"{_format_stdouterr(result, 'stderr', context)}"
         )
     if verbose > 1 and outerr:
-        print(outerr)
+        print(outerr, flush=True)
     return result, (time.time() - start if timing else None)

@@ -527,12 +527,20 @@ class NormalizedDataIterator:
                 self._first = axelera_batch_data
             else:
                 self._validated = True
-                for lhs, rhs in zip(self._first, axelera_batch_data):
-                    if np.array_equal(lhs, rhs):
-                        raise ValueError(
-                            "The second batch is the same as the previous batch. Please ensure batches are different for quantization"
-                        )
+                if _same_batch(self._first, axelera_batch_data):
+                    LOG.warning(
+                        "The first two calibration batches are identical. The calibration dataset "
+                        "probably contains duplicate images, or the dataloader returns the same data "
+                        "every time. Quantization continues, but duplicates add no calibration "
+                        "information: remove them from the calibration dataset."
+                    )
         return axelera_batch_data
+
+
+def _same_batch(lhs, rhs) -> bool:
+    if isinstance(lhs, (tuple, list)):
+        return len(lhs) == len(rhs) and all(np.array_equal(a, b) for a, b in zip(lhs, rhs))
+    return np.array_equal(lhs, rhs)
 
 
 class NormalizedDataLoaderImpl(types.NormalizedDataLoader):

@@ -110,6 +110,11 @@ class DinoBlockConfig:
     sdpa_n_luts: int = _DEFAULT_SDPA_NLUTS
     gelu_n_luts: int = _DEFAULT_GELU_NLUTS
     norm_n_luts: int = _DEFAULT_NORM_NLUTS
+    #: Zero point of the device's int8 softmax weights. 0 quantizes them symmetrically, so
+    #: weights in [0, 1] use only 0..127. -127 with a 1/254 scale gives them the whole int8
+    #: range, and the SDPA kernel removes the zero point inside the P@V accumulator. A device
+    #: setting only: the torch reference keeps the symmetric quantizer.
+    sdpa_weights_zero_point: int = 0
 
     @property
     def head_dim(self) -> int:

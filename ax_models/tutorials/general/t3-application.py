@@ -5,7 +5,7 @@
 from axelera.app import config, display
 from axelera.app.stream import create_inference_stream
 
-source = str(config.env.framework / "media/traffic1_1080p.mp4")
+source = str(config.env.framework / "media/h265/traffic1_1080p.mp4")
 
 stream = create_inference_stream(
     network="t3-learn-axtaskmeta",

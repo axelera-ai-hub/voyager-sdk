@@ -1,6 +1,6 @@
 # Copyright Axelera AI, 2024
 import re
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 import pytest
@@ -350,7 +350,7 @@ def test_BottomUpKeypointDetectionMeta_to_evaluation(bottom_up_keypoints_meta):
 
 @requires_runtime2
 def test_coco_keypoint_detection_meta_draw(coco_body_keypoints_meta):
-    draw = Mock(display.Draw)
+    draw = MagicMock(display.Draw)
     coco_body_keypoints_meta.draw(draw)
     expected_lines = [
         [np.array(p) for p in l]

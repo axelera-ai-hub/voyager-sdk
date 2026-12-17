@@ -193,6 +193,9 @@ gst_axinplace_propose_allocation(
 static GstFlowReturn
 gst_axinplace_transform_ip(GstBaseTransform *trans, GstBuffer *buffer)
 {
+  // [tracy] see the note in GstAxTransform.cpp: element plumbing on the
+  // standalone path, with the sub-plugin's own zone nested inside it.
+  AX_ZONE(PIPELINE, "[gst] axinplace transform_ip");
   bool success = true;
   GstAxinplace *axinplace = GST_AXINPLACE(trans);
   GST_DEBUG_OBJECT(axinplace, "transform_ip");

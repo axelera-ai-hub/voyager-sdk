@@ -157,6 +157,8 @@ KalmanBoxTracker::get_state()
   return convert_x_to_bbox(kf->x);
 }
 
+// Class-based ids are cls * cls_factor + n.
+constexpr int cls_factor = 10000;
 
 int
 KalmanBoxTracker::next_id()
@@ -166,8 +168,6 @@ KalmanBoxTracker::next_id()
   to ensure uniqueness across different classes; this is for compatibility with the
   tracker meta passing from C++ to Python. For C++ example, this is not necessary.
   */
-  int cls_factor = 10000;
-
   if (max_id > 0) {
     auto &[existing_ids, available_ids] = id_tables[this->cls];
     auto &class_count = count_per_class[this->cls];
@@ -179,7 +179,8 @@ KalmanBoxTracker::next_id()
       return reused_id;
     }
 
-    // Check if all possible IDs are already in use
+    // Check if all possible IDs are already in use. Running out ends the
+    // process, as it always has; throwing instead would let the host recover.
     if (existing_ids.size() == max_id) {
       std::cerr << "Error: All IDs for class " << this->cls << " are in use."
                 << " Please consider increasing max_id." << std::endl;
@@ -204,10 +205,15 @@ void
 KalmanBoxTracker::release_id()
 {
   if (max_id > 0) {
-    auto &[existing_ids, available_ids] = id_tables[this->cls];
-    if (this->id <= max_id) {
+    // Free the id in the table of the class that issued it: cls follows the latest
+    // detection, and a recovery merge can hand a track another class's id.
+    int issuing_cls = this->id / cls_factor;
+    if (this->id % cls_factor < 0) {
+      --issuing_cls; // round down: class -1 (no class) issues negative ids
+    }
+    auto &[existing_ids, available_ids] = id_tables[issuing_cls];
+    if (existing_ids.erase(this->id)) {
       available_ids.insert(this->id);
-      existing_ids.erase(this->id);
     }
   }
 }

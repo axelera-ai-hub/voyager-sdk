@@ -52,17 +52,17 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from ...host_inputs import BatchLayout, make_pad_mask, make_state_scale, make_valid_len
 from ...implementation import (
     DecoderLayerImplementation,
     HostKernel,
     LayerKernel,
-    make_state_scale,
-    make_valid_len,
     register_implementation,
 )
 
 # Design-P head padding (head_dim=64 -> 2 PWORD blocks); reused from Llama.
 from ..llama.naive_impl import _design_p_dims, _interleave_indices, _pad_axis
+from ..batching_helpers import batch_view, rows_view, swap_rows_axes
 from ..multicore_layer import NormFold, ddr1_split_shards
 
 if TYPE_CHECKING:
@@ -103,10 +103,24 @@ def _hidden_norm_dims(hidden_dim: int, seq_len: int):
     )
 
 
+def _batch_dims(batch_size: int, seq_len: int) -> tuple[int, int, int]:
+    """(batch, rows, seq_pos PWORDs) of a layer graph over ``batch_size`` sequences.
+
+    ``rows`` is batch*seq: the norms and matmuls take the batch folded into M (rows_view), so
+    a weight streams once per call rather than once per sequence. seq_pos carries one write
+    index per row in its lanes (lane b is row b, see host_inputs.make_seq_pos), so a batch
+    over 64 needs another PWORD. batch_size 1 gives the unbatched graph exactly.
+    """
+    batch = int(batch_size)
+    if batch < 1:
+        raise ValueError(f"batch_size must be positive, got {batch_size}")
+    return batch, batch * seq_len, -(-batch // 64)
+
+
 # Kernel builds
 
 
-def _head_projections(qkv_q, weights, dequants, reshapes, group_cores):
+def _head_projections(qkv_q, weights, dequants, reshapes, group_cores, pin_outputs=False):
     """(q, k, v) as head-major (1, heads, seq, head_dim_pw) buffers.
 
     Three independent matmuls over the same normed int8 input, so with a core each they
@@ -123,7 +137,8 @@ def _head_projections(qkv_q, weights, dequants, reshapes, group_cores):
     from ...ops.parallel_matmul_group import parallel_matmul_group
     from ...ops.quantized_matmul_activation import quantized_matmul_activation
 
-    if group_cores:
+    batched_chunk = reshapes[0][0] > 1 and reshapes[0][1] > 1
+    if group_cores and not batched_chunk:
         return parallel_matmul_group(
             qkv_q,
             weights,
@@ -132,19 +147,29 @@ def _head_projections(qkv_q, weights, dequants, reshapes, group_cores):
             output_dtype="float16x64",
             reshape_shape=reshapes,
             transpose_dims=[(0, 2, 1, 3)] * len(weights),
+            pin_outputs=pin_outputs,
         )
+    if group_cores:
+        # A batched prefill chunk: the group's matmuls, then each row's head transpose on its
+        # own (see swap_rows_axes). Batch 1 and a batched decode keep the fused epilogue.
+        projections = parallel_matmul_group(
+            qkv_q, weights, dequants, cores=group_cores, output_dtype="float16x64"
+        )
+        return [
+            swap_rows_axes(axol.atomic.reshape(proj, shape=shape))
+            for proj, shape in zip(projections, reshapes)
+        ]
     heads = []
     for weight, dequant, shape in zip(weights, dequants, reshapes):
         proj = quantized_matmul_activation(
             qkv_q, weight, dequant, output=BufferInfo(dtype="float16x64")
         )
-        heads.append(
-            axol.core.transpose(axol.atomic.reshape(proj, shape=shape), dims=(0, 2, 1, 3))
-        )
+        # Per row in a batched prefill chunk (see swap_rows_axes); the plain transpose otherwise.
+        heads.append(swap_rows_axes(axol.atomic.reshape(proj, shape=shape)))
     return heads
 
 
-def _stream_projections(activation, weights, dequants, group_cores):
+def _stream_projections(activation, weights, dequants, group_cores, pin_outputs=False):
     """The short-conv mixer's three hidden-wide streams B, C, x.
 
     in_proj emits them from one input, which is three independent matmuls sharing one
@@ -159,7 +184,12 @@ def _stream_projections(activation, weights, dequants, group_cores):
 
     if group_cores:
         return parallel_matmul_group(
-            activation, weights, dequants, cores=group_cores, output_dtype="float32x64"
+            activation,
+            weights,
+            dequants,
+            cores=group_cores,
+            output_dtype="float32x64",
+            pin_outputs=pin_outputs,
         )
     return [
         quantized_matmul_activation(
@@ -176,6 +206,7 @@ def make_attention_layer_kernel_multicore(
     chunk_len: int | None = None,
     debug: bool = False,
     cores: int = 1,
+    batch_size: int = 1,
 ):
     """The full_attention decoder layer: QK-Norm + RoPE + GQA SDPA + SwiGLU MLP.
 
@@ -186,6 +217,11 @@ def make_attention_layer_kernel_multicore(
     Chunked prefill (chunk_len set): the prefill graph processes chunk_len query
     positions while the KV cache and causal mask stay at full context_len; the host
     threads the cache by writing each chunk's K/V at seq_pos=base_pos.
+
+    batch_size > 1 processes that many sequences per call (see _batch_dims): the per-sequence
+    IO (hidden_states / residual_in, the RoPE tables, attn_mask) and the KV cache lead with the
+    row axis, seq_pos packs row b's write index into lane b, and the norms and projection / MLP
+    matmuls see batch_size*seq_len rows, so each weight streams once per call.
     """
     from axelera.compiler.alto import axol
     from axelera.compiler.alto import script as A
@@ -193,6 +229,7 @@ def make_attention_layer_kernel_multicore(
     from axelera.compiler.alto.axol.utils.lut_chain import ChainedLUTMethod
     import numpy as np
 
+    from ...ops.call_liveness import update_kv_cache as update_kv_cache_live
     from ...ops.fused_gate_up_swiglu import fused_gate_up_swiglu
     from ...ops.quantized_matmul_activation import quantized_matmul_activation
     from ...ops.rms_norm_dpu_reduce import rms_norm_dpu_reduce
@@ -224,6 +261,7 @@ def make_attention_layer_kernel_multicore(
     context_len = ctx_len
     # Chunked prefill: chunk_len query positions against the full context_len KV cache.
     seq_len = 1 if phase == "decode" else (chunk_len or ctx_len)
+    batch, rows, seq_pos_pw = _batch_dims(batch_size, seq_len)
 
     # Multicore: which shards apply is resolved here (build time), so the body holds one
     # unconditional call per op and cores == 1 emits exactly the single-core program.
@@ -231,19 +269,19 @@ def make_attention_layer_kernel_multicore(
     sdpa_cores_kw = {"cores": cores} if multicore else {}
     # One whole q/k/v projection per core, so the group needs three of them.
     qkv_group_cores = tuple(range(3)) if int(cores or 1) >= 3 else None
-    norm_dims = _hidden_norm_dims(hidden_dim, seq_len)
+    norm_dims = _hidden_norm_dims(hidden_dim, rows)
     qkv_reshapes = [
-        (1, seq_len, num_q_heads, head_dim_pw),
-        (1, seq_len, num_kv_heads, head_dim_pw),
-        (1, seq_len, num_kv_heads, head_dim_pw),
+        (batch, seq_len, num_q_heads, head_dim_pw),
+        (batch, seq_len, num_kv_heads, head_dim_pw),
+        (batch, seq_len, num_kv_heads, head_dim_pw),
     ]
 
     @A.ir_module
     class Lfm2AttentionLayer:
         @A.prim_func
         def main(
-            seq_pos: A.Buffer((1,), "uint64x64", scope=A.DDR),
-            hidden_states: A.Buffer((1, seq_len, hidden_dim_pw), "float32x64", scope=A.DDR),
+            seq_pos: A.Buffer((seq_pos_pw,), "uint64x64", scope=A.DDR),
+            hidden_states: A.Buffer((batch, seq_len, hidden_dim_pw), "float32x64", scope=A.DDR),
             # [inv-sqrt LUT rows, 1/D, eps] in one buffer: see pack_norm_consts. The norm
             # carries NO weight buffer -- the packer folds operator_norm's affine weight
             # into the quantize scale below (see multicore_layer.hidden_norm_quant).
@@ -263,16 +301,20 @@ def make_attention_layer_kernel_multicore(
             q_norm_consts: A.Buffer(_NORM_CONSTS_SHAPE, "float32x64", scope=A.DDR),
             k_norm_w: A.Buffer((head_dim_pw,), "float32x64", scope=A.DDR),
             k_norm_consts: A.Buffer(_NORM_CONSTS_SHAPE, "float32x64", scope=A.DDR),
-            k_rope_sin: A.Buffer((1, seq_len, rope_dim_pw), "float32x64", scope=A.DDR),
-            k_rope_cos: A.Buffer((1, seq_len, rope_dim_pw), "float32x64", scope=A.DDR),
-            q_rope_sin: A.Buffer((1, seq_len, rope_dim_pw), "float32x64", scope=A.DDR),
-            q_rope_cos: A.Buffer((1, seq_len, rope_dim_pw), "float32x64", scope=A.DDR),
+            k_rope_sin: A.Buffer((batch, seq_len, rope_dim_pw), "float32x64", scope=A.DDR),
+            k_rope_cos: A.Buffer((batch, seq_len, rope_dim_pw), "float32x64", scope=A.DDR),
+            q_rope_sin: A.Buffer((batch, seq_len, rope_dim_pw), "float32x64", scope=A.DDR),
+            q_rope_cos: A.Buffer((batch, seq_len, rope_dim_pw), "float32x64", scope=A.DDR),
             # Interleaved [scale, zp, ...] per-head-dim quant params for the fused
             # llm.quantize datapath (zp is zero-pinned for the SDPA quants).
             k_cache_qparams: A.Buffer((2 * head_dim_pw,), "float32x64", scope=A.DDR),
             v_qparams: A.Buffer((2 * head_dim_pw,), "float16x64", scope=A.DDR),
-            k_cache: A.Buffer((1, num_kv_heads, context_len, head_dim_pw), "int8x64", scope=A.DDR),
-            v_cache: A.Buffer((1, num_kv_heads, context_len, head_dim_pw), "int8x64", scope=A.DDR),
+            k_cache: A.Buffer(
+                (batch, num_kv_heads, context_len, head_dim_pw), "int8x64", scope=A.DDR
+            ),
+            v_cache: A.Buffer(
+                (batch, num_kv_heads, context_len, head_dim_pw), "int8x64", scope=A.DDR
+            ),
             q_attn_qparams: A.Buffer((2 * head_dim_pw,), "float32x64", scope=A.DDR),
             sdpa_exp_lut: A.Buffer((2,), "float32x64", scope=A.DDR),
             sdpa_inv_lut: A.Buffer((2,), "float32x64", scope=A.DDR),
@@ -285,11 +327,11 @@ def make_attention_layer_kernel_multicore(
             # context_len=4096 that is 4 MiB instead of 512 MiB per chunk to build on
             # the host, upload, and re-stream from DDR in every attention layer -- the
             # dominant chunked-prefill cost at long context.
-            attn_mask: A.Buffer((1, 1, seq_len, context_len // 64), "int8x64", scope=A.DDR),
+            attn_mask: A.Buffer((batch, 1, seq_len, context_len // 64), "int8x64", scope=A.DDR),
             o_qparams: A.Buffer((2 * q_out_dim_pw,), "float16x64", scope=A.DDR),
             o_proj_w: A.Buffer((hidden_dim_pw, q_out_dim), "int8x64", scope=A.DDR),
             o_proj_dq: A.Buffer((1, 1, 2 * hidden_dim_pw), "float32x64", scope=A.DDR),
-            residual_in: A.Buffer((1, seq_len, hidden_dim_pw), "float32x64", scope=A.DDR),
+            residual_in: A.Buffer((batch, seq_len, hidden_dim_pw), "float32x64", scope=A.DDR),
             rms2_consts: A.Buffer(_NORM_CONSTS_SHAPE, "float32x64", scope=A.DDR),
             # Interleaved [scale, zp, ...] for the gate/up input quantize (fused into
             # the ffn_norm; gate and up share one SmoothQuant group, and ffn_norm's
@@ -324,7 +366,11 @@ def make_attention_layer_kernel_multicore(
             # norm is quantized once, and folding the quantize into the norm drops the
             # fp32 intermediate and halves the write.
             qkv_q = hidden_norm_quant(
-                hidden_states, rms1_consts, q_proj_qparams, norm_dims, ATTN_NORM_FOLD
+                rows_view(hidden_states, rows, hidden_dim_pw),
+                rms1_consts,
+                q_proj_qparams,
+                norm_dims,
+                ATTN_NORM_FOLD,
             )
 
             q_heads, k_heads, v_heads = _head_projections(
@@ -341,9 +387,7 @@ def make_attention_layer_kernel_multicore(
             # DNn packing idles most of them, and there is no NDd<->DNn transpose. The
             # /padded-head correction lives in the packed consts and weight, not here
             # (see _put_qk_norm).
-            q_heads_flat = axol.atomic.reshape(
-                q_heads, shape=(1, num_q_heads * seq_len, head_dim_pw)
-            )
+            q_heads_flat = axol.atomic.reshape(q_heads, shape=(1, num_q_heads * rows, head_dim_pw))
             q_norm_flat = rms_norm_dpu_reduce(
                 q_heads_flat,
                 q_norm_consts,
@@ -351,9 +395,11 @@ def make_attention_layer_kernel_multicore(
                 weight_buffer=q_norm_w,
                 invsqrt_method="additive",
             )
-            q_norm = axol.atomic.reshape(q_norm_flat, shape=(1, num_q_heads, seq_len, head_dim_pw))
+            q_norm = axol.atomic.reshape(
+                q_norm_flat, shape=(batch, num_q_heads, seq_len, head_dim_pw)
+            )
             k_heads_flat = axol.atomic.reshape(
-                k_heads, shape=(1, num_kv_heads * seq_len, head_dim_pw)
+                k_heads, shape=(1, num_kv_heads * rows, head_dim_pw)
             )
             k_norm_flat = rms_norm_dpu_reduce(
                 k_heads_flat,
@@ -363,7 +409,7 @@ def make_attention_layer_kernel_multicore(
                 invsqrt_method="additive",
             )
             k_norm = axol.atomic.reshape(
-                k_norm_flat, shape=(1, num_kv_heads, seq_len, head_dim_pw)
+                k_norm_flat, shape=(batch, num_kv_heads, seq_len, head_dim_pw)
             )
 
             trig_k = axol.core.concat(k_rope_sin, k_rope_cos, dim=2)
@@ -379,15 +425,15 @@ def make_attention_layer_kernel_multicore(
             # quantize_activation works on a (heads*seq, head_dim_pw) view, keeping
             # head_dim_pw contiguous. (Same fused op the multicore attention uses.)
             k_update = quantize_activation(
-                k_rope, k_cache_qparams, (num_kv_heads, seq_len), head_dim_pw
+                k_rope, k_cache_qparams, (num_kv_heads, seq_len), head_dim_pw, batch=batch
             )
             v_update = quantize_activation(
-                v_heads, v_qparams, (num_kv_heads, seq_len), head_dim_pw
+                v_heads, v_qparams, (num_kv_heads, seq_len), head_dim_pw, batch=batch
             )
-            k_out, v_out = axol.core.update_kv_cache(k_update, v_update, k_cache, v_cache, seq_pos)
+            k_out, v_out = update_kv_cache_live(k_update, v_update, k_cache, v_cache, seq_pos)
 
             q_attn = quantize_activation(
-                q_rope, q_attn_qparams, (num_q_heads, seq_len), head_dim_pw
+                q_rope, q_attn_qparams, (num_q_heads, seq_len), head_dim_pw, batch=batch
             )
 
             attn_out = axol.core.scaled_dot_product_attention(
@@ -413,17 +459,17 @@ def make_attention_layer_kernel_multicore(
                 **sdpa_cores_kw,
             )
 
-            attn_t = axol.core.transpose(attn_out, dims=(0, 2, 1, 3))
-            attn_c = axol.atomic.dpu_cast(attn_t, output=BufferInfo(dtype="float16x64"))
-            attn_flat = axol.atomic.reshape(attn_c, shape=(1, seq_len, q_out_dim_pw))
+            attn_t = swap_rows_axes(attn_out)
+            attn_c = axol.core.dpu_cast(attn_t, output=BufferInfo(dtype="float16x64"))
+            attn_flat = axol.atomic.reshape(attn_c, shape=(1, rows, q_out_dim_pw))
 
-            # o_proj input quant, same fused datapath (over a (seq, q_out_dim_pw) view).
-            o3 = quantize_activation(attn_flat, o_qparams, (seq_len,), q_out_dim_pw)
+            # o_proj input quant, same fused datapath (over a (rows, q_out_dim_pw) view).
+            o3 = quantize_activation(attn_flat, o_qparams, (rows,), q_out_dim_pw)
             o6 = quantized_matmul_activation(
                 o3, o_proj_w, o_proj_dq, output=BufferInfo(dtype="float32x64")
             )
 
-            residual = axol.atomic.add(residual_in, o6)
+            residual = axol.core.add(rows_view(residual_in, rows, hidden_dim_pw), o6)
             # debug: in-context fp18 taps for per-op device-vs-fp32 attribution
             # (layer_out first so the non-debug output slot [0] is stable).
             if debug:
@@ -453,33 +499,39 @@ def make_attention_layer_kernel_multicore(
                     rms2_consts=rms2_consts,
                     norm_dims=norm_dims,
                 )
-                A.output(attn_layer_out, qkv_q, o6, residual, rms2, d6)
-            else:
                 A.output(
-                    _swiglu_mlp_tail(
-                        axol,
-                        BufferInfo,
-                        fused_gate_up_swiglu,
-                        quantized_matmul_activation,
-                        residual,
-                        # See the debug arm above: the Kahan operands go unused here.
-                        None,
-                        None,
-                        None,
-                        hidden_dim,
-                        None,
-                        None,
-                        gate_up_proj_w,
-                        mlp_dq_params,
-                        silu_lut,
-                        down_proj_w,
-                        down_dq_params,
-                        cores=cores,
-                        gate_proj_qparams=gate_proj_qparams,
-                        rms2_consts=rms2_consts,
-                        norm_dims=norm_dims,
-                    )
+                    batch_view(attn_layer_out, batch, seq_len, hidden_dim_pw),
+                    qkv_q,
+                    o6,
+                    residual,
+                    rms2,
+                    d6,
                 )
+            else:
+                layer_out = _swiglu_mlp_tail(
+                    axol,
+                    BufferInfo,
+                    fused_gate_up_swiglu,
+                    quantized_matmul_activation,
+                    residual,
+                    # See the debug arm above: the Kahan operands go unused here.
+                    None,
+                    None,
+                    None,
+                    hidden_dim,
+                    None,
+                    None,
+                    gate_up_proj_w,
+                    mlp_dq_params,
+                    silu_lut,
+                    down_proj_w,
+                    down_dq_params,
+                    cores=cores,
+                    gate_proj_qparams=gate_proj_qparams,
+                    rms2_consts=rms2_consts,
+                    norm_dims=norm_dims,
+                )
+                A.output(batch_view(layer_out, batch, seq_len, hidden_dim_pw))
 
     return Lfm2AttentionLayer
 
@@ -491,6 +543,7 @@ def make_conv_layer_kernel_multicore(
     chunk_len: int | None = None,
     debug: bool = False,
     cores: int = 1,
+    batch_size: int = 1,
 ):
     """The conv decoder layer: the LFM2 short-conv token mixer + SwiGLU MLP.
 
@@ -503,7 +556,13 @@ def make_conv_layer_kernel_multicore(
     supplies a per-call state_scale gate (0.0 at a sequence start -- full prefill,
     chunked prefill chunk 0, or the first decode step -- else 1.0) so the accumulator
     resets between prompts/windows without recompiling or reloading, and continues
-    within a sequence. See implementation.make_state_scale.
+    within a sequence. See host_inputs.make_state_scale.
+
+    batch_size > 1 processes that many sequences per call (see _batch_dims): hidden_states /
+    residual_in and the conv window lead with the row axis, so every sequence carries its own
+    K-1 window, and the norms and matmuls see batch_size*seq_len rows. state_scale and
+    valid_len stay one value per call: a split build resets a row only in its own batch-1
+    prefill_slot graph, and a lockstep batch starts and pads every row alike.
     """
     from axelera.compiler.alto import axol
     from axelera.compiler.alto import script as A
@@ -523,19 +582,192 @@ def make_conv_layer_kernel_multicore(
     # Chunked prefill compiles the prefill graph for chunk_len timesteps; the conv
     # window state (conv_state) threads the K-1 carry across chunks.
     seq_len = 1 if phase == "decode" else (chunk_len or ctx_len)
+    batch, rows, _ = _batch_dims(batch_size, seq_len)
 
-    norm_dims = _hidden_norm_dims(hidden_dim, seq_len)
+    norm_dims = _hidden_norm_dims(hidden_dim, rows)
 
     # Multicore, resolved here so the body holds one unconditional call per op and
     # cores == 1 emits exactly the single-core program. The depthwise conv stays on one
     # core: its state is a carried K-1 window, not a partitionable reduction.
     bcx_group_cores = tuple(range(3)) if int(cores or 1) >= 3 else None
 
+    def _conv_body(
+        hidden_states,
+        rms1_consts,
+        in_proj_qparams,
+        b_proj_w,
+        b_proj_dq,
+        c_proj_w,
+        c_proj_dq,
+        x_proj_w,
+        x_proj_dq,
+        conv_qs,
+        conv_weight,
+        conv_state,
+        conv_ds,
+        state_scale,
+        valid_len,
+        out_proj_qs,
+        out_proj_qz,
+        out_proj_w,
+        out_proj_dq,
+        residual_in,
+        rms2_consts,
+        gate_proj_qparams,
+        silu_lut,
+        gate_up_proj_w,
+        mlp_dq_params,
+        down_proj_w,
+        down_dq_params,
+        pad_mask=None,
+    ):
+        """The layer itself, traced from either signature below; returns its outputs.
+
+        The outputs are declared by each ``main`` (``A.output`` registers only from the parsed
+        body), which is also what puts ``A`` in ``main``'s closure for its decorator.
+        """
+        # Operator norm + the shared B/C/x input quantize in ONE single-pass
+        # dpu_reduce datapath (int8 out): the three streams share one input quant
+        # (see _stream_projections for the layout and the core split), so the norm
+        # is quantized once.
+        iq = hidden_norm_quant(
+            rows_view(hidden_states, rows, hidden_dim_pw),
+            rms1_consts,
+            in_proj_qparams,
+            norm_dims,
+            CONV_NORM_FOLD,
+        )
+        b_gate, c_gate, x_in = _stream_projections(
+            iq,
+            [b_proj_w, c_proj_w, x_proj_w],
+            [b_proj_dq, c_proj_dq, x_proj_dq],
+            bcx_group_cores,
+        )
+        bx = axol.core.mul(b_gate, x_in)
+
+        # Quantize bx to int8 for the DWPU conv. Per-channel symmetric activation
+        # (conv_qs is per-channel, zero-point 0): a pure per-channel scale, no
+        # zero-point add, and the int8 window/halo of zeros is exactly real-zero
+        # (correct causal padding / fresh state). Per-channel is essential -- the
+        # depthwise conv has no SmoothQuant, so a per-tensor bx scale zeros the
+        # quiet channels and destroys accuracy.
+        if pad_mask is not None:
+            # A left-padded lockstep row's pad slots carry whatever the attention layers
+            # wrote there; zero them here, before the conv reads them, so a padded row's
+            # window holds the zeros a fresh sequence's halo holds (see _pad_inputs).
+            bx = axol.core.mul(bx, rows_view(pad_mask, rows, 1))
+        bxq = axol.core.mul(bx, conv_qs)
+        bx_q = axol.core.dpu_cast(bxq, output=BufferInfo(dtype="int8x64"))
+
+        # Depthwise causal conv on the DWPU (conv_state is the persistent int8
+        # window, updated in place like a KV cache); the op returns the int32
+        # accumulation cast to float32. state_scale is the host-supplied per-call
+        # reset gate: 0.0 zeros the carried window at a sequence start (position 0 --
+        # full prefill, chunk 0, or the first decode step), 1.0 continues it across
+        # subsequent chunks/steps. Deriving it from position gives multi-prompt
+        # correctness for free (each new prompt/window prefills from position 0)
+        # without recompiling or reloading, and is the sequence-boundary hook a
+        # future incremental chat sets explicitly.
+        # valid_len is how many of this call's seq_len query rows are REAL tokens.
+        # A right-padded prefill chunk would otherwise persist a window taken from the
+        # pad, and the next decode step -- plus every KV entry it writes -- would be
+        # computed from it. See ops/causal_conv1d.valid_len.
+        # The conv walks each row's own timesteps against its own window, so it takes
+        # the (batch, seq, C) view; everything around it runs on the rows layout.
+        conv_raw = causal_conv1d(
+            batch_view(bx_q, batch, seq_len, hidden_dim_pw),
+            conv_weight,
+            conv_state,
+            state_scale=state_scale,
+            valid_len=valid_len,
+        )
+        # Per-channel dequant (symmetric -> pure scale ds = s_x*s_w), then gate by C.
+        conv_out = rows_view(axol.core.mul(conv_raw, conv_ds), rows, hidden_dim_pw)
+        y = axol.core.mul(c_gate, conv_out)
+
+        # out_proj (W8A8): hidden -> hidden.
+        o0 = axol.core.mul(y, out_proj_qs)
+        o1 = axol.core.add(o0, out_proj_qz)
+        oq = axol.core.dpu_cast(o1, output=BufferInfo(dtype="int8x64"))
+        o6 = quantized_matmul_activation(
+            oq, out_proj_w, out_proj_dq, output=BufferInfo(dtype="float32x64")
+        )
+
+        residual = axol.core.add(rows_view(residual_in, rows, hidden_dim_pw), o6)
+        # debug: emit in-context fp18 intermediates for per-op device-vs-fp32
+        # attribution (layer_out first, so the non-debug output slot [0] is stable).
+        if debug:
+            layer_out, rms2, d6 = _swiglu_mlp_tail(
+                axol,
+                BufferInfo,
+                fused_gate_up_swiglu,
+                quantized_matmul_activation,
+                residual,
+                # eps_const / rms2_w / rms2_lut and gate_proj_qs / _qz are the Kahan
+                # arm's operands (qwen3.5); the fused arm below takes rms2_consts and
+                # gate_proj_qparams instead.
+                None,
+                None,
+                None,
+                hidden_dim,
+                None,
+                None,
+                gate_up_proj_w,
+                mlp_dq_params,
+                silu_lut,
+                down_proj_w,
+                down_dq_params,
+                debug=True,
+                cores=cores,
+                gate_proj_qparams=gate_proj_qparams,
+                rms2_consts=rms2_consts,
+                norm_dims=norm_dims,
+            )
+            return (
+                batch_view(layer_out, batch, seq_len, hidden_dim_pw),
+                iq,
+                b_gate,
+                c_gate,
+                x_in,
+                bx,
+                conv_out,
+                y,
+                o6,
+                residual,
+                rms2,
+                d6,
+            )
+        else:
+            layer_out = _swiglu_mlp_tail(
+                axol,
+                BufferInfo,
+                fused_gate_up_swiglu,
+                quantized_matmul_activation,
+                residual,
+                # See the debug arm above: the Kahan operands go unused here.
+                None,
+                None,
+                None,
+                hidden_dim,
+                None,
+                None,
+                gate_up_proj_w,
+                mlp_dq_params,
+                silu_lut,
+                down_proj_w,
+                down_dq_params,
+                cores=cores,
+                gate_proj_qparams=gate_proj_qparams,
+                rms2_consts=rms2_consts,
+                norm_dims=norm_dims,
+            )
+            return (batch_view(layer_out, batch, seq_len, hidden_dim_pw),)
+
     @A.ir_module
     class Lfm2ConvLayer:
         @A.prim_func
         def main(
-            hidden_states: A.Buffer((1, seq_len, hidden_dim_pw), "float32x64", scope=A.DDR),
+            hidden_states: A.Buffer((batch, seq_len, hidden_dim_pw), "float32x64", scope=A.DDR),
             # [inv-sqrt LUT rows, 1/D, eps] in one buffer: see pack_norm_consts. No weight
             # buffer -- operator_norm's affine weight is folded into the quantize scale.
             rms1_consts: A.Buffer(_NORM_CONSTS_SHAPE, "float32x64", scope=A.DDR),
@@ -552,7 +784,7 @@ def make_conv_layer_kernel_multicore(
             # int8 taps + int8 window state, conv_ds is the per-channel dequant scale.
             conv_qs: A.Buffer((1, 1, hidden_dim_pw), "float32x64", scope=A.DDR),
             conv_weight: A.Buffer((hidden_dim_pw, k, 1, 1), "int8x64", scope=A.DDR),
-            conv_state: A.Buffer((1, k - 1, hidden_dim_pw), "int8x64", scope=A.DDR),
+            conv_state: A.Buffer((batch, k - 1, hidden_dim_pw), "int8x64", scope=A.DDR),
             conv_ds: A.Buffer((1, 1, hidden_dim_pw), "float32x64", scope=A.DDR),
             state_scale: A.Buffer((1, 1, 1), "float32x64", scope=A.DDR),
             valid_len: A.Buffer((1,), "uint64x64", scope=A.DDR),
@@ -560,7 +792,7 @@ def make_conv_layer_kernel_multicore(
             out_proj_qz: A.Buffer((1, 1, hidden_dim_pw), "float32x64", scope=A.DDR),
             out_proj_w: A.Buffer((hidden_dim_pw, hidden_dim), "int8x64", scope=A.DDR),
             out_proj_dq: A.Buffer((1, 1, 2 * hidden_dim_pw), "float32x64", scope=A.DDR),
-            residual_in: A.Buffer((1, seq_len, hidden_dim_pw), "float32x64", scope=A.DDR),
+            residual_in: A.Buffer((batch, seq_len, hidden_dim_pw), "float32x64", scope=A.DDR),
             rms2_consts: A.Buffer(_NORM_CONSTS_SHAPE, "float32x64", scope=A.DDR),
             # Interleaved [scale, zp, ...] for the gate/up input quantize (fused into
             # the ffn_norm; gate and up share one SmoothQuant group, and ffn_norm's
@@ -574,119 +806,130 @@ def make_conv_layer_kernel_multicore(
             down_proj_w: A.Buffer((hidden_dim_pw, intermediate_dim), "int8x64", scope=A.DDR),
             down_dq_params: A.Buffer((1, 1, 2 * hidden_dim_pw), "float32x64", scope=A.DDR),
         ):  # noqa: F821
-            # Operator norm + the shared B/C/x input quantize in ONE single-pass
-            # dpu_reduce datapath (int8 out): the three streams share one input quant
-            # (see _stream_projections for the layout and the core split), so the norm
-            # is quantized once.
-            iq = hidden_norm_quant(
-                hidden_states, rms1_consts, in_proj_qparams, norm_dims, CONV_NORM_FOLD
+            outs = _conv_body(
+                hidden_states=hidden_states,
+                rms1_consts=rms1_consts,
+                in_proj_qparams=in_proj_qparams,
+                b_proj_w=b_proj_w,
+                b_proj_dq=b_proj_dq,
+                c_proj_w=c_proj_w,
+                c_proj_dq=c_proj_dq,
+                x_proj_w=x_proj_w,
+                x_proj_dq=x_proj_dq,
+                conv_qs=conv_qs,
+                conv_weight=conv_weight,
+                conv_state=conv_state,
+                conv_ds=conv_ds,
+                state_scale=state_scale,
+                valid_len=valid_len,
+                out_proj_qs=out_proj_qs,
+                out_proj_qz=out_proj_qz,
+                out_proj_w=out_proj_w,
+                out_proj_dq=out_proj_dq,
+                residual_in=residual_in,
+                rms2_consts=rms2_consts,
+                gate_proj_qparams=gate_proj_qparams,
+                silu_lut=silu_lut,
+                gate_up_proj_w=gate_up_proj_w,
+                mlp_dq_params=mlp_dq_params,
+                down_proj_w=down_proj_w,
+                down_dq_params=down_dq_params,
             )
-            b_gate, c_gate, x_in = _stream_projections(
-                iq,
-                [b_proj_w, c_proj_w, x_proj_w],
-                [b_proj_dq, c_proj_dq, x_proj_dq],
-                bcx_group_cores,
+            A.output(*outs)
+
+    @A.ir_module
+    class Lfm2BatchedConvLayer:
+        @A.prim_func
+        def main(
+            hidden_states: A.Buffer((batch, seq_len, hidden_dim_pw), "float32x64", scope=A.DDR),
+            # [inv-sqrt LUT rows, 1/D, eps] in one buffer: see pack_norm_consts. No weight
+            # buffer -- operator_norm's affine weight is folded into the quantize scale.
+            rms1_consts: A.Buffer(_NORM_CONSTS_SHAPE, "float32x64", scope=A.DDR),
+            # Interleaved [scale, zp, ...] for the B/C/x input quantize, fused INTO the
+            # norm (one datapath, int8 out) rather than run as a separate mul/add/cast.
+            in_proj_qparams: A.Buffer((2 * hidden_dim_pw,), "float32x64", scope=A.DDR),
+            b_proj_w: A.Buffer((hidden_dim_pw, hidden_dim), "int8x64", scope=A.DDR),
+            b_proj_dq: A.Buffer((1, 1, 2 * hidden_dim_pw), "float32x64", scope=A.DDR),
+            c_proj_w: A.Buffer((hidden_dim_pw, hidden_dim), "int8x64", scope=A.DDR),
+            c_proj_dq: A.Buffer((1, 1, 2 * hidden_dim_pw), "float32x64", scope=A.DDR),
+            x_proj_w: A.Buffer((hidden_dim_pw, hidden_dim), "int8x64", scope=A.DDR),
+            x_proj_dq: A.Buffer((1, 1, 2 * hidden_dim_pw), "float32x64", scope=A.DDR),
+            # W8A8 depthwise conv on the DWPU: conv_qs quantizes bx to int8 (symmetric),
+            # int8 taps + int8 window state, conv_ds is the per-channel dequant scale.
+            conv_qs: A.Buffer((1, 1, hidden_dim_pw), "float32x64", scope=A.DDR),
+            conv_weight: A.Buffer((hidden_dim_pw, k, 1, 1), "int8x64", scope=A.DDR),
+            conv_state: A.Buffer((batch, k - 1, hidden_dim_pw), "int8x64", scope=A.DDR),
+            conv_ds: A.Buffer((1, 1, hidden_dim_pw), "float32x64", scope=A.DDR),
+            state_scale: A.Buffer((1, 1, 1), "float32x64", scope=A.DDR),
+            valid_len: A.Buffer((1,), "uint64x64", scope=A.DDR),
+            out_proj_qs: A.Buffer((1, 1, hidden_dim_pw), "float32x64", scope=A.DDR),
+            out_proj_qz: A.Buffer((1, 1, hidden_dim_pw), "float32x64", scope=A.DDR),
+            out_proj_w: A.Buffer((hidden_dim_pw, hidden_dim), "int8x64", scope=A.DDR),
+            out_proj_dq: A.Buffer((1, 1, 2 * hidden_dim_pw), "float32x64", scope=A.DDR),
+            residual_in: A.Buffer((batch, seq_len, hidden_dim_pw), "float32x64", scope=A.DDR),
+            rms2_consts: A.Buffer(_NORM_CONSTS_SHAPE, "float32x64", scope=A.DDR),
+            # Interleaved [scale, zp, ...] for the gate/up input quantize (fused into
+            # the ffn_norm; gate and up share one SmoothQuant group, and ffn_norm's
+            # affine weight is folded into this scale).
+            gate_proj_qparams: A.Buffer((2 * hidden_dim_pw,), "float32x64", scope=A.DDR),
+            silu_lut: A.Buffer((2,), "float32x64", scope=A.DDR),
+            gate_up_proj_w: A.Buffer(
+                (2 * intermediate_dim_pw, hidden_dim), "int8x64", scope=A.DDR
+            ),
+            mlp_dq_params: A.Buffer((1, 1, 6 * intermediate_dim_pw), "float32x64", scope=A.DDR),
+            down_proj_w: A.Buffer((hidden_dim_pw, intermediate_dim), "int8x64", scope=A.DDR),
+            down_dq_params: A.Buffer((1, 1, 2 * hidden_dim_pw), "float32x64", scope=A.DDR),
+            # One value per row and slot (all PWORD lanes equal): 1.0 for a real token,
+            # 0.0 for a left-pad slot of a ragged lockstep batch. Batched graphs only.
+            pad_mask: A.Buffer((batch, seq_len, 1), "float32x64", scope=A.DDR),
+        ):  # noqa: F821
+            outs = _conv_body(
+                hidden_states=hidden_states,
+                rms1_consts=rms1_consts,
+                in_proj_qparams=in_proj_qparams,
+                b_proj_w=b_proj_w,
+                b_proj_dq=b_proj_dq,
+                c_proj_w=c_proj_w,
+                c_proj_dq=c_proj_dq,
+                x_proj_w=x_proj_w,
+                x_proj_dq=x_proj_dq,
+                conv_qs=conv_qs,
+                conv_weight=conv_weight,
+                conv_state=conv_state,
+                conv_ds=conv_ds,
+                state_scale=state_scale,
+                valid_len=valid_len,
+                out_proj_qs=out_proj_qs,
+                out_proj_qz=out_proj_qz,
+                out_proj_w=out_proj_w,
+                out_proj_dq=out_proj_dq,
+                residual_in=residual_in,
+                rms2_consts=rms2_consts,
+                gate_proj_qparams=gate_proj_qparams,
+                silu_lut=silu_lut,
+                gate_up_proj_w=gate_up_proj_w,
+                mlp_dq_params=mlp_dq_params,
+                down_proj_w=down_proj_w,
+                down_dq_params=down_dq_params,
+                pad_mask=pad_mask,
             )
-            bx = axol.atomic.mul(b_gate, x_in)
+            A.output(*outs)
 
-            # Quantize bx to int8 for the DWPU conv. Per-channel symmetric activation
-            # (conv_qs is per-channel, zero-point 0): a pure per-channel scale, no
-            # zero-point add, and the int8 window/halo of zeros is exactly real-zero
-            # (correct causal padding / fresh state). Per-channel is essential -- the
-            # depthwise conv has no SmoothQuant, so a per-tensor bx scale zeros the
-            # quiet channels and destroys accuracy.
-            bxq = axol.atomic.mul(bx, conv_qs)
-            bx_q = axol.atomic.dpu_cast(bxq, output=BufferInfo(dtype="int8x64"))
+    # A batch-1 graph has no pad to hide, so it keeps exactly its unbatched parameters.
+    return Lfm2ConvLayer if batch == 1 else Lfm2BatchedConvLayer
 
-            # Depthwise causal conv on the DWPU (conv_state is the persistent int8
-            # window, updated in place like a KV cache); the op returns the int32
-            # accumulation cast to float32. state_scale is the host-supplied per-call
-            # reset gate: 0.0 zeros the carried window at a sequence start (position 0 --
-            # full prefill, chunk 0, or the first decode step), 1.0 continues it across
-            # subsequent chunks/steps. Deriving it from position gives multi-prompt
-            # correctness for free (each new prompt/window prefills from position 0)
-            # without recompiling or reloading, and is the sequence-boundary hook a
-            # future incremental chat sets explicitly.
-            # valid_len is how many of this call's seq_len query rows are REAL tokens.
-            # A right-padded prefill chunk would otherwise persist a window taken from the
-            # pad, and the next decode step -- plus every KV entry it writes -- would be
-            # computed from it. See ops/causal_conv1d.valid_len.
-            conv_raw = causal_conv1d(
-                bx_q, conv_weight, conv_state, state_scale=state_scale, valid_len=valid_len
-            )
-            # Per-channel dequant (symmetric -> pure scale ds = s_x*s_w), then gate by C.
-            conv_out = axol.atomic.mul(conv_raw, conv_ds)
-            y = axol.atomic.mul(c_gate, conv_out)
 
-            # out_proj (W8A8): hidden -> hidden.
-            o0 = axol.atomic.mul(y, out_proj_qs)
-            o1 = axol.atomic.add(o0, out_proj_qz)
-            oq = axol.atomic.dpu_cast(o1, output=BufferInfo(dtype="int8x64"))
-            o6 = quantized_matmul_activation(
-                oq, out_proj_w, out_proj_dq, output=BufferInfo(dtype="float32x64")
-            )
+def post_norm(x, consts, weight, hidden_dim):
+    """A sandwich RMSNorm over the hidden dim (fp32 in, fp32 out) with its D-major weight."""
+    from ...ops.rms_norm_dpu_reduce import rms_norm_dpu_reduce
 
-            residual = axol.atomic.add(residual_in, o6)
-            # debug: emit in-context fp18 intermediates for per-op device-vs-fp32
-            # attribution (layer_out first, so the non-debug output slot [0] is stable).
-            if debug:
-                layer_out, rms2, d6 = _swiglu_mlp_tail(
-                    axol,
-                    BufferInfo,
-                    fused_gate_up_swiglu,
-                    quantized_matmul_activation,
-                    residual,
-                    # eps_const / rms2_w / rms2_lut and gate_proj_qs / _qz are the Kahan
-                    # arm's operands (qwen3.5); the fused arm below takes rms2_consts and
-                    # gate_proj_qparams instead.
-                    None,
-                    None,
-                    None,
-                    hidden_dim,
-                    None,
-                    None,
-                    gate_up_proj_w,
-                    mlp_dq_params,
-                    silu_lut,
-                    down_proj_w,
-                    down_dq_params,
-                    debug=True,
-                    cores=cores,
-                    gate_proj_qparams=gate_proj_qparams,
-                    rms2_consts=rms2_consts,
-                    norm_dims=norm_dims,
-                )
-                A.output(
-                    layer_out, iq, b_gate, c_gate, x_in, bx, conv_out, y, o6, residual, rms2, d6
-                )
-            else:
-                A.output(
-                    _swiglu_mlp_tail(
-                        axol,
-                        BufferInfo,
-                        fused_gate_up_swiglu,
-                        quantized_matmul_activation,
-                        residual,
-                        # See the debug arm above: the Kahan operands go unused here.
-                        None,
-                        None,
-                        None,
-                        hidden_dim,
-                        None,
-                        None,
-                        gate_up_proj_w,
-                        mlp_dq_params,
-                        silu_lut,
-                        down_proj_w,
-                        down_dq_params,
-                        cores=cores,
-                        gate_proj_qparams=gate_proj_qparams,
-                        rms2_consts=rms2_consts,
-                        norm_dims=norm_dims,
-                    )
-                )
-
-    return Lfm2ConvLayer
+    return rms_norm_dpu_reduce(
+        x,
+        consts,
+        normalized_shape=(hidden_dim,),
+        weight_buffer=weight,
+        invsqrt_method="additive",
+    )
 
 
 def _swiglu_mlp_tail(
@@ -714,6 +957,8 @@ def _swiglu_mlp_tail(
     gate_proj_qparams=None,
     rms2_consts=None,
     norm_dims=None,
+    post_ffn_norm_consts=None,
+    post_ffn_norm_w=None,
 ):
     """Shared post-mixer SwiGLU MLP tail (ffn_norm + fused gate||up + down + residual).
 
@@ -736,6 +981,9 @@ def _swiglu_mlp_tail(
     ``gate_proj_qz``, and the ``rms2`` debug tap becomes the int8 output rather than the
     fp32 norm. Left None (qwen3.5) the tail keeps the Kahan norm + a separate
     mul/add/cast over those operands, unchanged.
+
+    ``post_ffn_norm_w`` (with its ``post_ffn_norm_consts``) is a sandwich norm (LFM3): an
+    RMSNorm over the down projection's output before the residual add. None adds nothing.
     """
     mlp_cores_kw = {"cores": cores} if cores and cores > 1 else {}
     if mlp_cores_kw:
@@ -760,9 +1008,9 @@ def _swiglu_mlp_tail(
             weight_buffer=rms2_w,
             invsqrt_method="additive",
         )
-        gu0 = axol.atomic.mul(rms2, gate_proj_qs)
-        gu1 = axol.atomic.add(gu0, gate_proj_qz)
-        gu_q = axol.atomic.dpu_cast(gu1, output=BufferInfo(dtype="int8x64"))
+        gu0 = axol.core.mul(rms2, gate_proj_qs)
+        gu1 = axol.core.add(gu0, gate_proj_qz)
+        gu_q = axol.core.dpu_cast(gu1, output=BufferInfo(dtype="int8x64"))
     # generation is threaded so a EUROPA caller gets the EXP2/RECIP SiLU inside the
     # fused datapath; left unset it resolves to OMEGA's LUT chain as before.
     mlp_split = fused_gate_up_swiglu(
@@ -783,7 +1031,9 @@ def _swiglu_mlp_tail(
         matrix_b1=down_matrix_b1,
         output=BufferInfo(dtype="float32x64"),
     )
-    out = axol.atomic.add(residual, d6)
+    if post_ffn_norm_w is not None:
+        d6 = post_norm(d6, post_ffn_norm_consts, post_ffn_norm_w, hidden_dim)
+    out = axol.core.add(residual, d6)
     # debug returns extra taps (rms2, d6) for per-op attribution; default keeps the
     # single-output contract (qwen3.5 deltanet also calls this helper).
     return (out, rms2, d6) if debug else out
@@ -1161,10 +1411,21 @@ class Lfm2OptimizedImplementation(DecoderLayerImplementation):
     name = "lfm2-metis-opt"
     architecture = "lfm2"
 
+    #: Both kinds take a batch_size: per-sequence IO, the KV cache and the conv window lead
+    #: with the row axis. A uniform build drives it in lockstep, prompts of different lengths
+    #: left-padded with the pad masked out of the conv (_pad_inputs); a split build prefills
+    #: each row alone and decodes every row at its own position (decode_rows_inputs,
+    #: SplitBatchDriver).
+    supports_batching = True
+
     #: Union of every kind's shared_inputs: the attention kind's RoPE/mask/seq_pos set
     #: plus the conv kind's per-call state_scale reset gate. Drives the host input
     #: builders (prefill/step/chunk); each kind's graph binds only its own subset.
-    shared_inputs = DecoderLayerImplementation.shared_inputs | {"state_scale", "valid_len"}
+    shared_inputs = DecoderLayerImplementation.shared_inputs | {
+        "state_scale",
+        "valid_len",
+        "pad_mask",
+    }
 
     #: conv_L_cache is 3 for every LFM2 size, so the carried window is K-1 = 2 rows and a
     #: padded chunk must hold at least that many real tokens; a 1-token remainder replays
@@ -1173,8 +1434,8 @@ class Lfm2OptimizedImplementation(DecoderLayerImplementation):
 
     #: Measured on OMEGA at the default 1024-wide chunk: one padded prefill chunk beats
     #: replaying the remainder through decode from 8 real tokens up, i.e. chunk_len // 128.
-    #: The base default of 4 would replay every prompt up to 256 tokens -- which is every
-    #: prompt an `axzoo benchmark --workload generate` run sends -- through decode.
+    #: The base default of 4 would replay every prompt up to 256 tokens (every prompt an
+    #: `axzoo benchmark` run sends) through decode.
     padded_chunk_breakeven_ratio = 128
 
     chunked_remainder_via_padded_chunk = True
@@ -1185,15 +1446,40 @@ class Lfm2OptimizedImplementation(DecoderLayerImplementation):
     mask_num_heads = 1
     mask_dtype = np.int8
 
-    def _mixer_state_inputs(self, base_position: int, n_real: int) -> dict:
+    def _mixer_state_inputs(self, base_write_slot: int, n_real: int) -> dict:
         # The conv mixer's carried K-1 window is a sequential accumulator (unlike the
         # position-indexed KV cache), so it must reset at a sequence start. state_scale
         # = 0.0 at position 0 (fresh) else 1.0 (continue); see make_state_scale.
         return {
-            "state_scale": make_state_scale(base_position),
+            "state_scale": make_state_scale(base_write_slot),
             # n_real < seq_len only for a right-padded chunk; the op then persists the
             # window from the last REAL rows instead of the buffer tail.
             "valid_len": make_valid_len(n_real),
+        }
+
+    def _pad_inputs(self, live):
+        # The attention mask keeps a left pad out of attention, but nothing masks it out of
+        # the short conv: the pad slots' hidden states are not zero after the first attention
+        # layer, and every later conv layer would fold them into the row's first real tokens.
+        # The batched conv graph zeroes them by this mask (a batch-1 graph declares none).
+        # No pad then reaches a real token, but a padded row's tokens sit at later cache slots
+        # than they would alone, so the int8 kernels round them differently: on Metis a
+        # padded row is as accurate as batch 1 against fp32, not bit-identical to it.
+        # Equal-length (unpadded) rows are bit-identical.
+        return {"pad_mask": make_pad_mask(live)}
+
+    def _rows_mask_inputs(self, positions, host_params, context_len):
+        # One decode query per row at its own slot, no left pad (each row was prefilled from
+        # slot 0 on its own): the int8 head-broadcast mask `causal_mask` builds, row by row.
+        return {
+            "attn_mask": np.concatenate(
+                [
+                    self.causal_mask(
+                        np.array([p]), BatchLayout.from_prompts([[0]], 1), host_params, context_len
+                    )
+                    for p in np.asarray(positions).reshape(-1)
+                ]
+            )
         }
 
     def host_kernels(self):
@@ -1225,13 +1511,16 @@ class Lfm2OptimizedImplementation(DecoderLayerImplementation):
             phases=("prefill", "decode"),
             # The conv mixer has no RoPE / mask / seq_pos; its only runtime input is the
             # per-call state_scale reset gate for its window accumulator.
-            shared_inputs=frozenset({"state_scale", "valid_len"}),
+            # pad_mask only where a lockstep batch can be ragged: a stack pinned to batch 1
+            # (the LFM2.5-VL text side) never has pad to hide.
+            shared_inputs=frozenset(
+                {"state_scale", "valid_len"} | ({"pad_mask"} if self.supports_batching else set())
+            ),
             state=frozenset({"conv_state"}),
-            # The chunked causal_conv1d stages an extended-input DDR scratch that the
-            # buffer-promotion pass mis-groups (assertion in AnnotatePromotion); the
-            # conv mixer is weight-stream bound, not L2-residency bound, so promotion
-            # buys little here. Disabled until the conv scratch is promotion-safe.
-            enable_buffer_promotion=False,
+            # Promotion stages the conv workspace (the causal_conv1d scratch and the MLP
+            # tail's intermediates) in L2 rather than DDR, so the down_proj column-shard
+            # writes land in L2 as they do in the attention kernel.
+            enable_buffer_promotion=True,
             # Fusion is safe on the conv mixer's generated (not hand-built) datapaths.
             enable_datapath_fusion=True,
         )
@@ -1243,11 +1532,15 @@ class Lfm2OptimizedImplementation(DecoderLayerImplementation):
             for i in range(model_config.num_hidden_layers)
         ]
 
-    def _rope_tables(self, position, head_dim, rope_theta):
+    def _rope_tables(self, positions, head_dim, rope_theta, inv_freq=None):
         """Plain RoPE cos/sin in the design-P padded-head layout.
 
         head_dim=64: rope_dim_pw blocks with head_dim/2 freqs in the low lanes,
         pad lanes 0. For head_dim>=128 this matches the default half-rotation tables.
+
+        ``positions`` is one sequence's positions, a scalar or 1-D: the batched hook calls this
+        once per row (see DecoderLayerImplementation._rope_tables_batched), so each row of a
+        batch, padded or at its own position, gets its own positions.
         """
         import numpy as np
 
@@ -1256,15 +1549,17 @@ class Lfm2OptimizedImplementation(DecoderLayerImplementation):
         inv_freq = 1.0 / (
             float(rope_theta) ** (np.arange(0, int(head_dim), 2, dtype=np.float64) / int(head_dim))
         )
-        pos = np.atleast_1d(np.asarray(position, dtype=np.float64))
-        angles = pos[:, None] * inv_freq[None, :]  # (n_pos, half)
-        cos = np.zeros((1, pos.size, rope_dim_pw, 64), dtype=np.float32)
-        sin = np.zeros((1, pos.size, rope_dim_pw, 64), dtype=np.float32)
+        pos = np.asarray(positions, dtype=np.float64)
+        pos = pos.reshape(1, -1) if pos.ndim < 2 else pos
+        batch, n_pos = pos.shape
+        angles = pos[:, :, None] * inv_freq[None, None, :]  # (batch, n_pos, half)
+        cos = np.zeros((batch, n_pos, rope_dim_pw, 64), dtype=np.float32)
+        sin = np.zeros((batch, n_pos, rope_dim_pw, 64), dtype=np.float32)
         flat_cos, flat_sin = np.cos(angles).astype(np.float32), np.sin(angles).astype(np.float32)
         for b in range(rope_dim_pw):
             lo, hi = b * 64, min((b + 1) * 64, half)
-            cos[0, :, b, : hi - lo] = flat_cos[:, lo:hi]
-            sin[0, :, b, : hi - lo] = flat_sin[:, lo:hi]
+            cos[:, :, b, : hi - lo] = flat_cos[:, :, lo:hi]
+            sin[:, :, b, : hi - lo] = flat_sin[:, :, lo:hi]
         return cos, sin
 
 

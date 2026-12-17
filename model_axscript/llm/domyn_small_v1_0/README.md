@@ -129,7 +129,7 @@ costs ~2.6 GB over `from_pretrained` and buys the ~32 GB that merging would have
 python -m model_axscript.llm build domyn-small-v1.0                   # compile the artifact
 python -m model_axscript.llm run domyn-small-v1.0 "The capital of Italy is"
 python -m model_axscript.llm benchmark domyn-small-v1.0 "The capital of Italy is"
-python -m model_axscript.llm run domyn-small-v1.0 "..." --device metis-0:1:0   # no recompile
+python -m model_axscript.llm run domyn-small-v1.0 "..." --device metis-0-1-0   # no recompile
 python -m model_axscript.llm eval domyn-small-v1.0 --tasks wikitext   # score accuracy (lm-eval)
 
 axzoo build domyn-small-v1.0 --backend axscript                       # compile by zoo tag
@@ -219,10 +219,11 @@ every one of the 4096 channels, and the bias is non-zero in all 4096, which is t
 RMSNorm-only export would drop. The gain itself averages 0.157 because this checkpoint's raw 1P
 weight averages -0.843 (range -1.156 to -0.081); that is the model, not a missing offset.
 
-## Licence and intended use
+## License and intended use
 
-`domyn/Domyn-Small-v1.0` is published by Domyn S.p.A. under its MIT-style licence
-(`licenses/LICENSE-domyn-small.txt`, listed in `licenses/Credits.txt`). The only condition is
+`domyn/Domyn-Small-v1.0` is published by Domyn S.p.A. under its MIT-style license
+(`licenses/LICENSE-domyn-small.txt`, listed in `licenses/Credits.txt`, at the release root or in
+`model_axscript/` in a wheel install). The only condition is
 that the copyright and permission notice accompanies every copy or substantial portion of the
 model. An artifact this recipe compiles is a substantial portion, so ship that notice with it.
 

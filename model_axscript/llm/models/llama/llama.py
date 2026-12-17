@@ -26,6 +26,8 @@ from ...quant import ActivationObserver, QuantLinear
 from ...quant import quantize_model as _quantize_model
 from ...quant import record_lut_ranges
 from ..architecture import LLMArchitecture, register_architecture
+from ..hf_rope import rope_parameters
+from ..hf_rope import rope_scaling as _rope_scaling
 
 
 def _quant_linear_kwargs(config: "LlamaConfig") -> dict:
@@ -168,8 +170,14 @@ class LlamaConfig:
 
     @classmethod
     def from_hf_dict(cls, cfg: dict) -> "LlamaConfig":
-        """Builds a LlamaConfig from a HuggingFace config.json dict."""
+        """Builds a LlamaConfig from a HuggingFace config.json dict.
+
+        RoPE is read through ``hf_rope``, so either spelling transformers writes works: SmolVLM2
+        hands this the resolved HF object's ``to_dict()``, in whichever spelling the installed
+        transformers uses.
+        """
         head_dim = cfg.get("head_dim", cfg["hidden_size"] // cfg["num_attention_heads"])
+        rope = rope_parameters(cfg)
         return cls(
             vocab_size=cfg["vocab_size"],
             hidden_size=cfg["hidden_size"],
@@ -180,9 +188,11 @@ class LlamaConfig:
             head_dim=head_dim,
             max_position_embeddings=cfg["max_position_embeddings"],
             rms_norm_eps=cfg["rms_norm_eps"],
-            rope_theta=cfg["rope_theta"],
+            rope_theta=rope["rope_theta"],
             tie_word_embeddings=cfg.get("tie_word_embeddings", True),
-            rope_scaling=cfg.get("rope_scaling"),
+            # llama3_inv_freq reads any non-None scaling as llama3 rescaling, so plain RoPE must
+            # come back as None, not as {"rope_type": "default"}.
+            rope_scaling=_rope_scaling(rope),
         )
 
 
@@ -385,7 +395,16 @@ class LlamaArchitecture(LLMArchitecture):
     def load_pretrained(self, repo_id, **kwargs):
         return LlamaForCausalLM.from_pretrained(repo_id, **kwargs)
 
-    def quantize(self, model, calibration, *, smooth_alpha=0.8, qk_alpha=None):
+    def quantize(
+        self,
+        model,
+        calibration,
+        *,
+        smooth_alpha=0.8,
+        qk_alpha=None,
+        hessian_device=None,
+        hessian_dtype="float32",
+    ):
         # qk_alpha is always forced to None: Llama has no QK-Norm so QK-smoothing
         # is not applicable. Linear SmoothQuant (smooth_alpha) is unaffected.
         quantize_model(model, calibration, smooth_alpha=smooth_alpha, qk_alpha=None)

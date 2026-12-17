@@ -11,7 +11,12 @@ import dataclasses
 from dataclasses import dataclass
 from pathlib import Path
 
-from model_axscript.shared.hardware import default_cal_device
+from model_axscript.shared.hardware import (
+    CORES_PER_GENERATION,
+    DEFAULT_CAL_THREADS,
+    default_cal_device,
+    supported_generation,
+)
 
 from .source import EncoderSource
 
@@ -31,7 +36,7 @@ class EncoderConfig:
     implementation: str = "dinov2-metis"
     repo_id: str = "facebook/dinov2-small"  # identity for naming / meta.json (== source.name)
     # Where the fp weights come from. None => the per-model default (HFSource(repo_id));
-    # set it to any EncoderSource (torchvision / local checkpoint / SoT) to decouple from HF.
+    # set it to any EncoderSource (torchvision / local checkpoint / own export) to decouple from HF.
     source: EncoderSource | None = None
     target: str = "device"  # "device" (real Metis) or "sim" (AICORE_SIM)
     # Torch device for the reference-model load + PTQ CALIBRATION (build time only, not the
@@ -39,6 +44,9 @@ class EncoderConfig:
     # "cpu"), so every consumer sees a concrete device. The ALTO compile + export always run
     # on CPU.
     cal_device: str = ""
+    # torch threads the calibration runs on. Fixed, because the count changes the calibrated
+    # weights (see shared.hardware.DEFAULT_CAL_THREADS); `--cal-threads N` names another.
+    cal_threads: int = DEFAULT_CAL_THREADS
     # Reference-load dtype. "float32" is the default (ViT-small/base/large fit easily in fp32).
     load_dtype: str = "float32"
     artifact_dir: Path = Path("build/dinov2-vits14")  # holds model.json + meta.json + blobs
@@ -50,12 +58,18 @@ class EncoderConfig:
     supported_image_sizes: tuple[int, ...] = (224,)
     # AI cores ONE inference is split across (a latency shard, not a batch or a replica
     # count). This is a build-time decision: the runtime reserves whatever the build spans,
-    # derived from `call_graphs` (`shared.runtime.required_cores`), so it is never re-picked
-    # at run time. 4 is the default because it is the shipped shard and what the eval
-    # harnesses measure - leaving it at 1 here made `__main__.py --benchmark` and `knn.py`
-    # report different numbers for the same model. Drop to 1 to measure the single-core
-    # baseline.
-    shard: int = 4
+    # derived from its invocation sequences (`shared.runtime.required_cores`), so it is never
+    # re-picked at run time. None, the default, is every core of the part `generation` names
+    # (`CORES_PER_GENERATION`: 4 on Omega, 8 on Europa), resolved in __post_init__: the shipped
+    # shard and what the eval harnesses measure. Drop to 1 to measure the single-core baseline.
+    shard: int | None = None
+    # Compile with the DPU loop unroll (`AltoConfig.dpu_unroll`): the compiler replicates each
+    # DPU loop body into disjoint register windows where that fits, which shortens DPU-bound
+    # kernels without changing what they compute. A compile decision, so a different artifact.
+    dpu_unroll: bool = False
+    # Hardware generation the artifact is compiled for: OMEGA (Metis) or EUROPA, the names
+    # `shared.hardware.CORES_PER_GENERATION` keys. A build for one does not load on the other.
+    generation: str = "OMEGA"
     n_calib: int = 32  # real images for min/max + SmoothQuant observers (~32-256 is plenty)
     calibration_dataset: str = _DEFAULT_CALIBRATION_DATASET
     # Apply the encoder's final LayerNorm (default). False bypasses it (nn.Identity on the
@@ -76,10 +90,30 @@ class EncoderConfig:
     smooth_alpha: float | None = 0.5  # SmoothQuant migration strength; None disables it
     calib_method: str = "minmax"  # "minmax" | "percentile"
     percentile: float = 99.99  # only used when calib_method == "percentile"
+    # Zero point of the int8 softmax weights on device (see DinoBlockConfig). -127 gives them
+    # the whole int8 range; it needs an SDPA kernel that takes `weights_zero_point`.
+    sdpa_weights_zero_point: int = 0
 
     def __post_init__(self) -> None:
+        self.generation = supported_generation(self.generation)
+        if self.shard is None:
+            self.shard = CORES_PER_GENERATION[self.generation]
+        cores = CORES_PER_GENERATION[self.generation]
+        if not 1 <= self.shard <= cores:
+            raise ValueError(
+                f"shard {self.shard!r} does not fit {self.generation}, a {cores}-core part: "
+                f"choose 1 to {cores}"
+            )
+        zero_point = self.sdpa_weights_zero_point
+        if not isinstance(zero_point, int) or not -127 <= zero_point <= 0:
+            # The kernel adds -zp as an int8 term, and the weights lie in [0, 1].
+            raise ValueError(
+                f"sdpa_weights_zero_point must be an int in [-127, 0], got {zero_point!r}"
+            )
         if not self.cal_device:
             self.cal_device = default_cal_device()
+        if int(self.cal_threads) < 1:
+            raise ValueError(f"cal_threads must be at least 1, got {self.cal_threads!r}")
 
 
 #: Configuration fields the artifact key leaves out: where the artifact goes, and which torch
@@ -96,6 +130,23 @@ class EncoderConfig:
 _NOT_IN_THE_ARTIFACT = ("artifact_dir", "cal_device")
 
 
+def for_generation(config, generation: str):
+    """`config` retargeted to `generation`, with a shard that spans its whole part kept whole.
+
+    `dataclasses.replace` would carry the resolved shard across, so an Omega card's 4 cores
+    would become a Europa build that leaves half of that part idle. A shard narrower than the
+    part is the card's own choice and is kept as it is.
+    shortcut: a shard equal to the whole part reads as "the whole part", so no card can pin
+    exactly 4 cores on Europa; add an explicit field if one ever needs to.
+    """
+    generation = supported_generation(generation)
+    if generation == config.generation:
+        return config
+    whole = config.shard == CORES_PER_GENERATION[config.generation]
+    shard = CORES_PER_GENERATION[generation] if whole else config.shard
+    return dataclasses.replace(config, generation=generation, shard=shard)
+
+
 def artifact_fields(config) -> list:
     """Everything about `config` that decides what gets compiled, as comparable text.
 
@@ -108,4 +159,7 @@ def artifact_fields(config) -> list:
         (field.name, repr(getattr(config, field.name)))
         for field in dataclasses.fields(config)
         if field.name not in _NOT_IN_THE_ARTIFACT
+        # Every build before the field existed was for Omega, so leaving it out keeps the keys
+        # those builds were cached under; any other generation moves the key.
+        and not (field.name == "generation" and config.generation == "OMEGA")
     )

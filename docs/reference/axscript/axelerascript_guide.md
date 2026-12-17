@@ -1,12 +1,29 @@
+---
+title: "AxeleraScript (AxScript)"
+---
 # AxeleraScript (AxScript) — Language Guide
 
-**Version:** 0.2 — see [Versioning](#versioning) for what a number signals.
+**Version:** 0.3 — see [Versioning](#versioning) for what a number signals.
 
 **What this is.** A guide to the AxScript language for engineers writing kernels or models for
 Axelera devices: its constructs, the execution model it exposes, and the rules that make
 a program valid, with the non-obvious behaviors and limits called out. Every limit it states is
 one the compiler enforces for the target you build for, and a limit can change between releases —
 [§14](#14-correctness-hazards--limits) collects them.
+
+**Hardware generations.** AxScript is one language for both generations of Axelera AI Processing
+Units (AIPUs), **Metis** and **Europa**. The SDK identifies them as `HardwareGeneration.OMEGA`
+(Metis) and `HardwareGeneration.EUROPA` (Europa), and compiler messages use the same names (`omega`,
+`europa`). Select one at compile time with `AltoConfig(generation=...)`; the default is `OMEGA`, and
+the program runs only on the generation it is built for. A program that uses more than one AI core
+also sets `AltoConfig(num_cores=N)`. Operators read the generation earlier, when the module is
+parsed: define a module for Europa inside
+`with alto_config_context(generation=HardwareGeneration.EUROPA):` (from
+`axelera.compiler.alto.compiler.config`), or pass `generation=` to each operator call that takes it;
+otherwise its operators are expanded for Metis. Use the same generation in both places: the
+compiler keeps each operator as it was expanded when the module was parsed. The generations differ in scale, such as AI cores
+and memory, and in some capabilities, and the compiler enforces the limits of the generation you
+build for.
 
 **How to read it.** [Part I](#part-i--introduction) introduces the execution model and the vocabulary the rest of the guide relies
 on; read it in order. [Part II](#part-ii--writing-programs) covers writing programs. It opens with a complete one you can run —
@@ -29,7 +46,8 @@ vocabulary the rest of the guide relies on.
 
 ## 1. Why AxeleraScript exists
 
-An Axelera device holds several **AI cores**. A core is not a general-purpose processor or a SIMT
+An Axelera device holds several **AI cores**: up to 4 on Metis and up to 8 on Europa, with the
+number available depending on the product, such as an M.2 module or a PCIe card. A core is not a general-purpose processor or a SIMT
 GPU: it runs a computation by *streaming* data through a pipeline of stages — feeding data in,
 computing on it, storing the result — each working on a different element at the same instant.
 Performance comes from **how data flows through that pipeline** and from **keeping data close to
@@ -117,7 +135,6 @@ rather than inside an `A.Datapath` ([§8.1](#81-the-block-contract-table), [§9.
 | Unit | Role |
 |---|---|
 | **CoreDMA** | copies buffers into and out of one AI core's memory; no compute |
-| **SysDMA** | copies buffers between shared memories; no compute |
 
 **Datapath kinds.** Every datapath has a `kind`, and each kind is a fixed chain of stages in
 pipeline order; no kind has both a MatMul and a depthwise stage:
@@ -160,7 +177,7 @@ matrix is a layer's weights, and the guide calls it that, but it need not be: at
 holds only one resident matrix at a time ([§6.2](#62-canonical-mvm-datapath--a-matrix-multiply)).
 
 **Values are vectors — the PWORD.** Every value is a fixed-width vector called a **PWORD**, of
-**64 lanes**. This is why dtypes are written `"<base>x<lanes>"` (e.g. `int8x64`)
+**64 lanes**. This is why dtypes are written `"<base>x<lanes>"` (e.g., `int8x64`)
 and a PWORD-packed dimension carries a trailing `/64` block dimension — the `x64` is the lane
 count, not a shape you choose ([§5](#5-data-types-and-buffers)).
 
@@ -220,7 +237,7 @@ predicates ([§10](#10-predicates-and-conditionals)), tiling ([§11](#11-tiling)
   matrix resident ([§6.2](#62-canonical-mvm-datapath--a-matrix-multiply)).
 - **Blocks inside a datapath** — `A.IFD`, `A.pseudo.MatMul`, `A.DPU`, `A.ODR`
   ([§8.1](#81-the-block-contract-table)).
-- **Movement blocks** — `A.CoreDMA`, `A.SysDMA`, written outside any datapath
+- **Movement block** — `A.CoreDMA`, written outside any datapath
   ([§8.1](#81-the-block-contract-table)).
 - **Compute intrinsics** — `A.mvm_1x1`, `A.dpu.ops.*`, accumulators; depthwise goes through the
   operator library instead, since it has no `A.pseudo` block yet ([§6.3](#63-depthwise-operators)).
@@ -251,6 +268,10 @@ how you organize code, not about what you can express:
 and the stages it omits — the main compute stage and IFD1 — are bypassed for it ([§6.4](#64-bypass--writing-only-the-units-you-need)).
 
 ```python
+import numpy as np
+
+import axelera.compiler.alto.script as A
+
 SCALE = np.full((1, 64), 2.0, np.float32)                       # the multiplier, 2.0 in every lane
 
 @A.ir_module
@@ -282,6 +303,7 @@ so the whole body collapses to one call:
 
 ```python
 from axelera.compiler.alto import axol          # alto's operator library (§4.3)
+import axelera.compiler.alto.script as A
 
 @A.ir_module
 class Scale:
@@ -337,7 +359,7 @@ has nothing to parse.
 > **Shapes are static.** Every extent and buffer dimension resolves to a compile-time constant
 > before the program is executed — nothing stays dynamic at runtime. Most are fixed at
 > parse time (metaprogramming computes them from Python variables / operator args); some stay
-> **symbolic** longer and are resolved by the compiler during lowering — e.g. a tiling loop's
+> **symbolic** longer and are resolved by the compiler during lowering — e.g., a tiling loop's
 > tile factor, chosen within the bounds you set via `tile_min` / `tile_max` ([§11](#11-tiling)).
 
 ### 4.1 The build-time / runtime boundary
@@ -440,7 +462,7 @@ which is why [Part II](#part-ii--writing-programs)'s program needs no wrapper, a
   construct and pointing at your line.
 - The body **must exist as real source in a `.py` file.** AxeleraScript is parsed from the
   function's *source text* (located by file and line number), not from its compiled/runtime
-  form — so a body generated dynamically at runtime (e.g. built with `exec()`/`eval()`, or
+  form — so a body generated dynamically at runtime (e.g., built with `exec()`/`eval()`, or
   any function whose source cannot be retrieved) cannot be parsed.
 - For the same reason, **`from __future__ import annotations` (PEP 563) at module scope**
   breaks a parameterized `prim_func` signature; the error points at `def main(`, not at the
@@ -457,7 +479,7 @@ These statements parse:
 | Statement | Notes |
 |---|---|
 | `x = …`, `x: T = …`, `x += …` | assignment; `+=` is how an accumulator is updated ([§6.2](#62-canonical-mvm-datapath--a-matrix-multiply)) |
-| `for` | over a device loop or a build-time `range` — [§4.4](#44-device-loop-constructs) |
+| `for` | over a device loop (`A.serial`, `A.grid`, `A.unroll`) or a bare `range`, which inside the script is the same as `A.serial` — [§4.4](#44-device-loop-constructs); only a `range` loop *outside* the parsed region unrolls at build time ([§9.1](#91-the-two-for-rule)) |
 | `if` / `else` | a branch — **both arms are parsed**, see the caution below; [§10](#10-predicates-and-conditionals) covers when to prefer `A.if_then_else` or `A.where` |
 | `with` | unit blocks, `A.Datapath`, `A.If`/`A.Then`/`A.Else`, `A.init`, `A.tiles` |
 | a call on its own line | `stream.push(…)`, `A.sync(…)`, an operator call |
@@ -526,26 +548,30 @@ each, then shows a complete example.
 
 **Declaring arguments — `Arg`.** An op subclasses `ScriptOp` and declares each parameter as a
 class-level `Arg(...)`. Positional args bind in **declaration order**; `kw=True` makes one
-**keyword-only** — it can only be passed by name at the call site, so `dpu_cast(x, core=0)` is
-accepted and `dpu_cast(x, 0)` is not. That keeps optional parameters out of the positional order.
+**keyword-only** — it can only be passed by name at the call site, so `my_dpu_cast(x, core=0)` is
+accepted and `my_dpu_cast(x, 0)` is not. That keeps optional parameters out of the positional order.
 
 | `Arg(...)` field | Meaning |
 |---|---|
-| `expected_type` | allowed type(s): a **tensor** type (`Int8x64[tir.Buffer, "..."]`) for tensor operands, or a plain Python type (`int`, `tuple`, an enum, `... \| None`) for **scalar attributes** |
+| `expected_type` | allowed type(s): a **tensor** type (`Int8x64[tir.Buffer, "..."]`) for tensor operands, or a plain Python type (`int`, `tuple`, an enum, `... \| None`) for **scalar attributes**. A tensor operand is **checked against it** before `validate` runs |
 | `description` | human-readable purpose |
 | `kw` | `True` → keyword-only (default `False` → positional) |
-| `default` | value used when the arg is omitted (an arg with a `default` is optional) |
+| `default` | value used when the arg is omitted. An arg **without** one is required, and omitting it raises |
 | `is_output` | `True` → an output buffer the op writes; auto-allocated when not supplied (see `infer_outputs`) |
 | `variadic` / `trailing` | advanced: collect trailing positionals into a tuple / force the arg to the end of the list |
 
 **Reading `Int8x64[tir.Buffer, "..."]`.** The class before the bracket constrains the **dtype**
 — `Int8x64` admits only `int8x64`, and a union of classes admits each of them, as the example
-below does — and the quoted string constrains the **shape**, with `"..."` meaning *any shape*.
-Give a spec instead when the op needs one: `Float32x64[tir.Buffer, "1"]` is a single-element
-buffer.
+below does — and the quoted string constrains the **shape**: `"..."` is
+any shape, otherwise one word per dimension. A number fixes that extent (`"4 1"`); a name admits
+any extent but must match itself within the spec (`"n n"` is square). Names are local to one argument, so `"m k"` on one operand and `"k n"` on another do
+**not** force the two `k`s to agree — a relation between operands is `validate`'s job.
+
+**Declared tensor types are enforced** before `validate` runs; a mismatch is reported as
+`<op>: argument '<arg>' declares <type>, got ...`. Scalar attributes are not checked.
 
 **Introspecting a tensor arg.** A bound tensor argument is a buffer handle: read `arg.shape`
-(a static tuple), `arg.dtype` (e.g. `"int8x64"`), and `arg.scope()` — used in `validate` /
+(a static tuple), `arg.dtype` (e.g., `"int8x64"`), and `arg.scope()` — used in `validate` /
 `infer_outputs` / `implementation`.
 
 > **In `emulate()` these same attributes mean something else** — a NumPy dtype, and a shape carrying
@@ -559,7 +585,9 @@ buffer.
 > parent's data. Getting this wrong reads and writes a valid but **wrong** region, silently ([§14](#14-correctness-hazards--limits)).
 
 **The four methods** every op implements:
-- `validate() -> None` — raise if the bound arguments are unsupported (clear message).
+- `validate() -> None` — raise if the bound arguments are unsupported (clear message). Check what
+  a declaration cannot express: relations between arguments, generation, buffer scope, execution
+  limits, scalar attributes. The declared dtypes and shapes are already enforced.
 - `infer_outputs() -> dict[str, BufferInfo]` — return, per output arg, a
   `BufferInfo(shape, dtype, scope)`; the `str` key is the **name of the `Arg` field** it
   describes (`"output"` in the example below). Omitted / `None` outputs are auto-allocated from it.
@@ -569,10 +597,15 @@ buffer.
 - `implementation() -> None` — emit the AxeleraScript body (inside `with A.script():`).
 - `emulate(...)` — a NumPy reference implementation of the op's semantics.
 
-**Registration.** `register_op(Cls, "axol.atomic.<name>", generation=<target-generation>,
-atomic=True)`. `generation` names the target the op is registered for: pass the
-`HardwareGeneration` value, or a list of them, for the targets you build for — the same value you
-give `AltoConfig(generation=...)`. `atomic=True` marks a
+**Registration.** `register_op(Cls, "axol.atomic.<name>", generation=[HardwareGeneration.OMEGA,
+HardwareGeneration.EUROPA], atomic=True)`. `generation` names the hardware generations the op is
+registered for: one `HardwareGeneration`, or a list of them — the same values you give
+`AltoConfig(generation=...)`. An op exists only for the
+generations it is registered for; calling it in a module parsed for another one fails with
+`No implementation registered for axop '<name>' for generation '<generation>'.` Register an op
+for both when its implementation is valid on both, which is the usual case — and compile it for
+each generation you register, since a limit it sizes against can differ between them
+([§14](#14-correctness-hazards--limits)). `atomic=True` marks a
 single-datapath primitive (core/aten omit it — default `atomic=False`). The flag decides **when**
 the op is expanded: the compiler decomposes composite ops first, folds constants over the result,
 and expands the atomics only afterwards — so an atomic stays one opaque call while the ops built
@@ -581,13 +614,12 @@ from it are being taken apart.
 **A complete atomic op** — a DPU cast (`int8x64` ⇄ `float*x64`), one datapath, IFD → DPU → ODR:
 
 ```python
+import axelera.compiler.alto.script as A   # first: the compiler modules below import through it
 from axelera.compiler.alto.compiler.op_registry import Arg, BufferInfo, ScriptOp, register_op
 from axelera.compiler.alto.compiler.dtypes import Float16x64, Float32x64, Int8x64
 from axelera.compiler.alto.compiler.device import DatapathKind
-from axelera.compiler.alto.axol.common import UnsupportedError
 from axelera.compiler.alto.compiler.interpreter import emulation as emu
 from axelera.config import HardwareGeneration
-import axelera.compiler.alto.script as A
 import numpy as np
 from tvm import tir
 
@@ -602,10 +634,10 @@ class AtomicDpuCast(ScriptOp):
     core          = Arg(int | None,          default=None, kw=True, description="Optional core.")
 
     def validate(self) -> None:
-        # dtype is a STRING in validate / infer_outputs / implementation — the lane count is part
-        # of it ("int8x64"). Compare against strings here; see emulate() below, where they read differently.
-        if self.data.dtype not in {"int8x64", "float16x64", "float32x64"}:
-            raise UnsupportedError("Unsupported input dtype")
+        # The declarations fix each dtype; how the output's shape relates to data is ours to check.
+        shape = getattr(self.output, "shape", None)
+        if shape is not None and tuple(shape) != tuple(self.data.shape):
+            raise ValueError(f"output shape {tuple(shape)} must match data shape {tuple(self.data.shape)}")
 
     def infer_outputs(self) -> dict[str, BufferInfo]:
         return {"output": BufferInfo(shape=tuple(self.data.shape),
@@ -626,7 +658,7 @@ class AtomicDpuCast(ScriptOp):
 
     def emulate(self) -> None:
         # Here every operand is a NumPy array, so the SAME attributes read differently:
-        #   .dtype  is a NumPy dtype  — np.int8, NOT "int8x64"  (note the contrast with validate)
+        #   .dtype  is a NumPy dtype, np.int8, NOT "int8x64"  (contrast implementation above)
         #   .shape  carries the lane axis — a buffer of (M, K_BLOCKS) int8x64 arrives as
         #           (M, K_BLOCKS, 64), so shape[-1] == 64 and negative axis indices shift by one
         # emu.rf18 rounds a float32 array to the DPU's native float18 precision. Apply it
@@ -636,8 +668,9 @@ class AtomicDpuCast(ScriptOp):
         x = np.clip(np.round(x), -128, 127) if self.output.dtype == np.int8 else x
         np.copyto(self.output, x.astype(self.output.dtype))
 
-dpu_cast = register_op(AtomicDpuCast, "axol.atomic.dpu_cast",
-                       generation=<target-generation>, atomic=True)
+my_dpu_cast = register_op(AtomicDpuCast, "axol.atomic.my_dpu_cast",   # a name not yet taken
+                          generation=[HardwareGeneration.OMEGA, HardwareGeneration.EUROPA],
+                          atomic=True)
 ```
 
 `Arg` values are read at build time, but a scalar arg may arrive as a **TIR constant** rather
@@ -667,7 +700,7 @@ opposed to a Python `for … in range(…)`, which unrolls at build time ([§9.1
 - **`A.unroll(N)`** — a loop the **compiler** fully unrolls into `N` copies during lowering
   (device-side unroll; distinct from the parse-time Python `range` unroll).
 
-`A.serial` and `A.unroll` also accept a two-argument `(start, stop)` form (like `range`): e.g.
+`A.serial` and `A.unroll` also accept a two-argument `(start, stop)` form (like `range`): e.g.,
 `A.serial(1, N)` iterates `1 … N-1`. (`A.grid` axes are always extents, `0 … extent-1`.)
 
 Loop **extents must be resolved to constants** by the time the loop is lowered. Loop
@@ -707,13 +740,13 @@ Scalar/vector helpers: `A.int8(v)`, `A.int32(v)`, `A.float32(v)`,
 constants come from a buffer, not an immediate ([§7](#7-compute-intrinsics)).
 
 `A.cast(value, "dtype")` converts a value to another dtype — it is how data crosses between the
-streaming dtypes at unit boundaries (e.g. the MVM's accumulator → `float18` for the DPU →
+streaming dtypes at unit boundaries (e.g., the MVM's accumulator → `float18` for the DPU →
 `float32` out). It applies the target type's rounding/clipping: casting into `float18`
 rounds to DPU precision ([§7](#7-compute-intrinsics)), and casting into `int8` rounds and clips to `[-128, 127]`. It is
 an expression (returns a value).
 
 > **PWORD is always 64.** The PWORD-packed dimension must be a multiple of 64; the buffer
-> carries it as a trailing `/64` block dimension with an `x64` dtype (e.g. `(H, W, C // 64)`,
+> carries it as a trailing `/64` block dimension with an `x64` dtype (e.g., `(H, W, C // 64)`,
 > `"int8x64"`). Concretely, a `56 × 56` feature map with `C = 128` channels is a buffer of shape
 > `(56, 56, 2)` and dtype `"int8x64"` — the last dimension counts *blocks of 64 channels*
 > (`128 / 64 = 2`), and the 64 channels within a block live in the dtype's lanes, not in the
@@ -728,9 +761,9 @@ an expression (returns a value).
 
 **Indexing.** A buffer access `buf[i, j, k]` reads/writes one element. An index may also be
 a **strided slice** `A.Ramp(base, step, lanes)` — `lanes` elements starting at
-`base`, spaced by `step` (e.g. `A.Ramp(row*64, 1, 64)` selects a 64-wide contiguous block).
+`base`, spaced by `step` (e.g., `A.Ramp(row*64, 1, 64)` selects a 64-wide contiguous block).
 A contiguous ramp can also be written with Python slice sugar: `buf[base : base+lanes]` is the
-same as `A.Ramp(base, 1, lanes)` (e.g. `inp[64:128]`).
+same as `A.Ramp(base, 1, lanes)` (e.g., `inp[64:128]`).
 Addresses must be **affine** (linear) in the loop variables in the movement units (IFD / ODR
 / DMA, [§8](#8-per-unit-primitive-contracts-what-is-legal-in-which-block)).
 
@@ -743,12 +776,20 @@ Addresses must be **affine** (linear) in the loop variables in the movement unit
 | `A.DDR` | external memory, shared |
 | `A.IMC` | the store the resident matrix lives in, local to one AI core |
 | `A.*_WEAK` (`A.L1_WEAK`, …) | "weak" — placement passes may move it |
-| `A.L1_<n>`, `A.IMC_<n>` | pinned to core `n` (also `_WEAK` forms) |
+
+An L1 or IMC buffer belongs to the core whose datapath or `A.AICore` region uses it; choose the
+core with `core=` there ([§6](#6-the-datapath-model)).
 
 Prefer the `*_WEAK` forms unless you must pin: a weak scope is one the placement passes may
 move — elsewhere in the same memory, or to a different memory — which is what lets them fit your buffers
 around everything else. Pin only when the placement itself is part of the design. `buf.scope()`
 returns a buffer's scope string — reuse it to match an input's scope.
+
+**Constants live in shared memory.** Scope an `A.alloc_constant` to `A.DDR` or `A.L2` (or a
+`_WEAK` form), or omit the scope. L1 and IMC are core-local and not initialized when the artifact
+is loaded, so any L1 or IMC scope on a constant is refused, weak or not.
+Do not give a constant an input buffer's scope (`scope=input_buffer.scope()`), as the input may be
+in L1. The IFD reads only from L1, so when a datapath feeds a constant in, the compiler inserts the DMA copy that brings it there.
 
 A scope says **where** data is accessed from, not **how much** of it is resident. Even a pinned
 scope makes no promise that the whole buffer sits there at once: when a buffer does not fit, the
@@ -762,7 +803,7 @@ whether the data fits is the question.
 
 ```python
 buf   = A.alloc_buffer(shape, dtype, scope=A.L1_WEAK)    # weak: let placement move it (§5.1)
-const = A.alloc_constant([0.0]*64, "float32x64", scope=inp.scope())
+const = A.alloc_constant([0.0]*64, "float32x64", scope=A.DDR_WEAK)  # shared memory only (§5.1)
 
 imc   = A.alloc_imc((K_BLOCKS, N_BLOCKS), dtype="int8x4096", core=0)  # logical resident matrix
 
@@ -775,33 +816,94 @@ pick the `(K_BLOCKS, N_BLOCKS)` shape in 64×64 tiles (and optional core), and t
 it.
 
 `A.mvm_accumulator()` is likewise not general memory: it is a one-element handle to the MVM's
-own accumulator register. Being a register, it is read and written
+own accumulator register. **That call is what allocates it**, and it is the spelling a MatMul
+block is written with. Being a register, it is read and written
 **without an index**, the same as `A.var` below: `A.reset_accumulator(acc)` zeroes it, and MAC
-results accumulate into `acc` inside a MatMul block ([§6.2](#62-canonical-mvm-datapath--a-matrix-multiply)). `acc[0]` is a parse error.
+results accumulate into `acc` inside a MatMul block ([§6.2](#62-canonical-mvm-datapath--a-matrix-multiply)). Every index on it, `acc[0]`
+included, is refused on both authoring paths, and so is an index passed to a write:
+`A.buffer_store(acc, value)` takes none.
 
 **Register files.** The DPU works out of register files of `float18x64`, its working dtype:
 
 - `A.array(dtype, size=N)` — an `N`-register file, **indexed `reg[i]`**. The **scope is inferred
-  from the dtype**: `float18x64` → DPU registers. `size` has a large
+  from the dtype**: `float18x64` → DPU registers. Inside a DPU block `size` has a large
   default; pass the count you actually need. `N` must be a build-time positive integer (its
-  upper bound is a parser limit, not a register count), or a device-loop expression the register allocator sizes
-  later; anything else is refused where you wrote it.
-- `A.var(dtype)` — a single register, **accessed directly (not indexed)**: assign to `v` and read `v`.
-  (`A.array` above is the indexed form; indexing an `A.var` fails with *"Cannot index v with
-  [0]: it is a var (a.k.a. single element buffer)"* on a read, and *"Cannot store into v at 0"* on a
-  write; both name the register and the form to write instead.)
+  upper bound is a parser limit, not a register count), or a device-loop expression the register
+  allocator sizes later. Outside a DPU block a `size` you give must be a build-time integer
+  of at least 1; leave it out only for a file that one DPU program uses (a *DPU program* is what
+  one DPU block compiles to, [§8.5](#85-dpu-register-programs)), because a file kept across DPU programs (below) holds fixed
+  registers from its first use to its last. Anything else is refused
+  where you wrote it.
+- `A.var(dtype)` — a single register, **read and written without an index**: read `v`, and write
+  it with `v = expr` in a parsed region or `A.buffer_store(v, expr)` outside one. `A.array` above
+  is the indexed form. Indexing a register fails with *"Cannot index v with [0]: it is a register
+  (a single element buffer)"* on a read, and *"Cannot store into v at 0"* on a write.
+
+**`A.var` or `A.array`?** Choose by intent, not by size. `A.var` is one register, used without
+an index. `A.array` is an indexed file; a one-element `A.array` is legal and still takes `[0]`,
+which is what generic code needs when a computed size comes out as one.
+
+**Reading and writing a register.** A register reads as a plain value everywhere: `v` works in
+`A.cast(v, dt)`, `v + w` and `stream.push(v)`, in a parsed region and in a plain-Python
+`implementation()` alike. Writing depends on where you are:
+
+| Body | Write |
+|---|---|
+| parsed region (`prim_func`, `with A.script():`) | `v = expr` |
+| plain-Python `implementation()` | `A.buffer_store(v, expr)`, or `v += expr` (also `-=`, `*=`) |
+
+In a plain-Python body, `v = expr` only rebinds the Python name. Nothing is stored, and every
+later use re-evaluates `expr`, so a `stream.pop()` in it pops again each time.
 
 > **A value used by a *later statement* must be a declared register** — an `A.var` or an `A.array`.
-> Binding a plain Python name and reading it in a later statement is **not supported** and fails at
-> compile time ([§14](#14-correctness-hazards--limits)). Within one statement it is free: an expression assembled inline, or returned by a
-> Python helper and passed straight into the statement that consumes it ([§8.3](#83-ifd--input-feed)), never crosses a
-> statement boundary.
-Registers are storage the DPU owns, so a file may only be read or written from a DPU block.
-Declaring on a `Datapath` lets several DPU blocks share one file; it does not open it to the
-other blocks.
+> In a parsed region, binding a plain Python name and reading it in a later statement is refused
+> when the unit's program is generated, not while the region is parsed
+> ([§14](#14-correctness-hazards--limits)). Within one statement an inline expression is free:
+> assembled in place, or returned by a Python helper and passed straight into the statement that
+> consumes it ([§8.3](#83-ifd--input-feed)), it never crosses a statement boundary.
 
-> **Where you may declare one.** A register file must be declared inside a DPU block or on a
-> `Datapath` — one declared inside any other block is refused, naming the block you are in. The general buffer constructors refuse
+**Where you declare a file sets where it can be used: its *declaration scope*, in the table
+below.** Inside it, values written to the file carry from one program (what one DPU block compiles to, [§8.5](#85-dpu-register-programs)) to the next, or from one
+streaming iteration to the next; a use outside the scope is refused. The scope is a limit, not a
+reservation: the compiler holds the file's registers only from its first use in the scope to its
+last, files whose uses don't overlap share registers, and you never choose where they are stored.
+
+| Declared | Usable within |
+|---|---|
+| inside a DPU block (`with A.DPU():`) | that block's program, across all of its streaming iterations ([§8.5](#85-dpu-register-programs)) |
+| directly on a `Datapath` | that datapath; each of its blocks still runs all of its streaming iterations before the next block runs ([§9.2](#92-one-datapath-in-the-loop--the-loop-is-sunk-into-the-datapath)) |
+| in an `A.unroll` or `A.tiles` loop body, outside the units | one iteration of that loop |
+| at the top of the function | the function |
+
+A `float18x64` file is read and written only inside a DPU block; an access at function level or
+directly on a `Datapath` is refused (*"register file 'saved' can only be read or written inside a 'with
+A.DPU():' block, not outside any unit block."*). So are a use outside the scope — another
+datapath, after the loop, or a second DPU block — and a declaration in an `A.If` branch, in an
+`A.serial` / `A.grid` loop outside the units (its iterations are not separate programs: write
+`A.unroll` or `A.tiles`), or in a loop inside a `Datapath` but outside its units.
+
+> **Handing values between programs.** A file declared outside the DPU blocks carries values
+> from one datapath to a later one, with no trip through memory. Its rules, each an error:
+> - a file is *kept across DPU programs* when more than one DPU program uses it, or one that runs
+>   more than once in the file's declaration scope. Such a file holds nothing when that scope
+>   starts (the function, each loop iteration, or each datapath): **write each register before
+>   any block reads it, in program order.** The compiler checks this for the first start of the
+>   scope, when the loop extents, indices and conditions involved are build-time constants. A register only one program reads before
+>   anything writes it is not checked: it holds whatever was left there
+>   ([§14](#14-correctness-hazards--limits));
+> - a file kept across programs gives its `size`;
+> - every use is in datapaths of one kind and on one core, since each has its own registers;
+> - a DPU statement reads at most one register kept across programs — copy one into an `A.var`
+>   first;
+> - the files kept across programs whose uses overlap fit the registers that hold them ([§14](#14-correctness-hazards--limits)).
+>
+> An operator receives such a file as an ordinary buffer operand, declared `Arg(A.Buffer)`
+> ([§4.3](#43-operators-as-the-usual-authoring-path-scriptop--arg)). Like any operand it may be a sub-region, so read it `regs[i]` and write it
+> `A.buffer_store(regs.buffer, value, regs.sliced_indices((i,)))`. Where fusion is enabled,
+> datapaths that share a file, or whose files reuse the same registers, are not fused ([§12](#12-synchronization-and-fusion)).
+
+> **Where you may declare one.** Inside a unit block, a register file must be declared in a DPU
+> block — one declared inside an IFD, MatMul or ODR block is refused, naming the block you are in. The general buffer constructors refuse
 > a register scope outright: `A.alloc_buffer(..., scope=A.DPU_REGISTERS)` tells you to use
 > `A.array` instead, because it checks neither the register count nor the block the file is
 > declared in.
@@ -821,7 +923,8 @@ See [§8.5](#85-dpu-register-programs) for how a DPU block reads and writes thes
 This is the core of the language: the pipeline [§2](#2-the-execution-model-that-the-language-targets) described, as you actually write it. A datapath
 is a `with A.Datapath(kind=..., core=...):` region containing per-unit `with`-blocks. The concept — a concurrent pipeline of stream units wired by FIFOs, in one of
 the two kinds — is introduced in [§2](#2-the-execution-model-that-the-language-targets); this section covers it in detail: streams ([§6.1](#61-streams)), the
-MVM and depthwise sections ([§6.2](#62-canonical-mvm-datapath--a-matrix-multiply)–[§6.3](#63-depthwise-operators)), and how omitted units are bypassed ([§6.4](#64-bypass--writing-only-the-units-you-need)).
+MVM and depthwise sections ([§6.2](#62-canonical-mvm-datapath--a-matrix-multiply)–[§6.3](#63-depthwise-operators)), and how omitted units are bypassed ([§6.4](#64-bypass--writing-only-the-units-you-need)), with RVV
+kernels on Europa, which run beside the datapaths, in [§6.5](#65-rvv-kernels-europa--ainvoke).
 
 Both `kind` and `core` are **optional**: omit `kind` and the compiler infers it — a datapath
 holding a `pseudo.MatMul` is `DP_MVMEXE`, and every other one is `DP_DWPU` — and omit `core` to let
@@ -833,6 +936,10 @@ To place **a whole region** on one core rather than a single datapath, wrap it i
 `with A.AICore(core=n):` — buffers and operators inside it are allocated and run there. Work
 sharded across cores this way is independent, so ordering between the shards needs an explicit
 `A.barrier(*cores)` ([§12](#12-synchronization-and-fusion)); nothing infers it.
+
+A `core` index runs from 0 to one less than the generation's AI-core count: 0–3 on Metis, 0–7
+on Europa (`Invalid core` otherwise). A program that uses more than one core also sets
+`AltoConfig(num_cores=N)` to at least the number it uses; the default is 1.
 
 **Ordering & visibility.** Within a datapath, ordering is carried by the **stream FIFOs**:
 each stream delivers elements in push order, and a consumer stalls until its input arrives —
@@ -1002,8 +1109,9 @@ lanes are 64 *reduction* terms, the tile's are the 64 *output* columns. Swapping
 > matrix in tiles, and the one thing you must respect is the cap: **one residency holds a bounded
 > number of `K_BLOCKS · N_BLOCKS` tiles** ([§14](#14-correctness-hazards--limits)).
 >
-> Where each tile goes below that is chosen for you, and a matrix that does not fit one residency
-> is tiled along K ([§14](#14-correctness-hazards--limits)).
+> Where each tile goes below that is chosen for you, and a matrix too wide for one residency is
+> tiled along N for you. One whose reduction is too long for one residency is refused: tile K
+> yourself ([§11.2](#112-directing-it--atiles), [§14](#14-correctness-hazards--limits)).
 >
 > **A second resident matrix on the same core replaces the first, not beside it.** The cap above
 > is what *one* `A.alloc_imc` holds on one core, not a budget several share, and loading a new
@@ -1095,7 +1203,7 @@ to `0`. Feeder routing is [§8.2](#82-how-the-blocks-interact--topology-and-ifd-
 
 A real layer rarely stops at the product: a bias, a scale, an activation. Those belong in the **DPU**
 block, which is already there to convert the result. A per-output-column bias held as a constant is
-one statement — note that two `A.cast`es plus a single `+` is legal, because casts do not count
+one statement — note that two `A.cast` calls plus a single `+` are legal, because casts do not count
 toward the one-operation-per-statement rule ([§8.5](#85-dpu-register-programs)):
 
 ```python
@@ -1128,9 +1236,11 @@ block itself:
 - `axol.core.dw_convolution_1d(data, weight, stride=s, dilation=d, padding=0)` — the same over
   `(L, C_BLOCKS)`, with `weight` `(C_BLOCKS, K, 1)`;
 - `axol.core.dwpu_pool(input, pool_type=..., kernel=..., stride=..., dilation=..., padding=0)` —
-  `pool_type` is one of `axol.core.DwpuPoolType.MAX` / `AVERAGE` / `SUM` / `MIN`, and `kernel`'s
-  length picks 1-D or 2-D pooling; `ceil_mode=True` rounds the output size up, and
-  `divisor_override` sets the `AVERAGE` divisor in place of the window area.
+  every argument after `input` is keyword-only, and these five are required; `pool_type` is one
+  of `axol.core.DwpuPoolType.MAX` / `AVERAGE` / `SUM` / `MIN`, `kernel`'s length picks 1-D or 2-D
+  pooling, and only `padding=0` is accepted. `divisor_override=` sets the `AVERAGE` divisor in
+  place of the window area. `ceil_mode=` is declared but not yet supported: `ceil_mode=True`
+  raises `NotImplementedError`.
 
 A 3×3 depthwise convolution over two channel blocks:
 
@@ -1180,9 +1290,126 @@ with A.Datapath():                       # every compute unit bypassed
         out[i, 0] = s.pop()
 ```
 
+Leave `kind` unset by default, and specify it only if needed.
+
 This is the right shape for pure rearrangement — copies, padding, replication, transposes. Prefer it
 over routing values through the DPU when you have no arithmetic to do: DPU registers are `float18x64`
 ([§7](#7-compute-intrinsics)), so a value that passes through them is rounded, and a movement operator would stop being exact.
+
+### 6.5 RVV kernels (Europa) — `A.Invoke`
+
+On **Europa**, each AI core can execute hand-written C kernels expressed using the RISC-V
+Vector (RVV) C intrinsics (`#include <riscv_vector.h>`), processing many elements per
+instruction. Build a program that calls one for Europa, and register an operator that wraps one for Europa
+only ([§4.3](#43-operators-as-the-usual-authoring-path-scriptop--arg)).
+
+A kernel is a C function `static int <name>(cfunc_ctx_t* ctx)`. Register it at build time with
+`axol.intrinsic_registry.set(name, arguments, implementation)`: one `FunctionArgument(name, type)`
+per argument, and the C source as a string or a `pathlib.Path`. Call it with
+`with A.Invoke(core=k): A.extern("<name>", *args)`. This one computes `out = 2.5 * x + y`:
+
+```python
+import struct
+
+from axelera.compiler.alto.axol import intrinsic_registry
+from axelera.compiler.alto.axol.intrinsic_registry import FunctionArgument, FunctionArgumentType
+import axelera.compiler.alto.script as A
+
+AXPY_C = """
+#include <riscv_vector.h>
+
+static int axpy_f32(cfunc_ctx_t* ctx) {           /* out = alpha * x + y */
+    cfunc_dltensor_t x, y, out;
+    ctx->api->get_dltensor_arg(ctx, 0, &x);
+    ctx->api->get_dltensor_arg(ctx, 1, &y);
+    ctx->api->get_dltensor_arg(ctx, 2, &out);
+    uint32_t bits = (uint32_t)ctx->api->get_uint64_arg(ctx, 3);
+    float alpha;
+    __builtin_memcpy(&alpha, &bits, sizeof alpha);  /* the float arrives as its bits */
+
+    uint64_t n = 1;
+    for (int32_t d = 0; d < x.ndim; d++) n *= (uint64_t)x.shape[d];
+    const float* xp = (const float*)x.data;
+    const float* yp = (const float*)y.data;
+    float* op = (float*)out.data;
+    for (uint64_t i = 0; i < n;) {
+        size_t vl = __riscv_vsetvl_e32m8(n - i);
+        vfloat32m8_t vx = __riscv_vle32_v_f32m8(xp + i, vl);
+        vfloat32m8_t vy = __riscv_vle32_v_f32m8(yp + i, vl);
+        __riscv_vse32_v_f32m8(op + i, __riscv_vfmacc_vf_f32m8(vy, alpha, vx, vl), vl);
+        i += vl;
+    }
+    return 0;
+}
+"""
+
+if not intrinsic_registry.has("axpy_f32"):
+    intrinsic_registry.set(
+        name="axpy_f32",                                   # the C function's name
+        arguments=[
+            FunctionArgument(name="x", type=FunctionArgumentType.DLTENSOR),
+            FunctionArgument(name="y", type=FunctionArgumentType.DLTENSOR),
+            FunctionArgument(name="out", type=FunctionArgumentType.DLTENSOR),
+            FunctionArgument(name="alpha", type=FunctionArgumentType.UINT64),
+        ],
+        implementation=AXPY_C,
+    )
+
+ALPHA = struct.unpack("<I", struct.pack("<f", 2.5))[0]    # 2.5 as float32 bits
+
+
+@A.ir_module
+class Axpy:
+    @A.prim_func
+    def main(
+        x: A.Buffer((4, 4), "float32x64", scope=A.DDR),
+        y: A.Buffer((4, 4), "float32x64", scope=A.DDR),
+    ):
+        out = A.alloc_buffer((4, 4), "float32x64", scope=A.DDR)
+        with A.Invoke(core=0):                              # blocks until the kernel returns
+            A.extern("axpy_f32", x, y, out, ALPHA)
+        A.output(out)
+```
+
+**Arguments.** Each `FunctionArgumentType` has its reader on `ctx->api`:
+
+| Type | AxScript argument | In C |
+|---|---|---|
+| `DLTENSOR` | a buffer | `get_dltensor_arg(ctx, i, &t)` fills a `cfunc_dltensor_t`: `data`, `ndim`, `dtype_code`, `dtype_bits`, `shape[8]` |
+| `ADDRESS` | a buffer | `get_address_arg(ctx, i)`: the data pointer alone |
+| `INT64` / `UINT64` | a build-time integer | `get_int64_arg(ctx, i)` / `get_uint64_arg(ctx, i)` |
+
+- A buffer arrives dense and row-major, with no strides, and a vector dtype arrives unpacked: a
+  `float32x64` buffer of shape `(4, 4)` is `float32` of shape `[4, 4, 64]`. `A.unpack(buf,
+  shape=...)` gives the same scalar view in AxScript, e.g., to stage a tile into a scalar buffer.
+- There is no float scalar argument: pass a float's bit pattern as a `UINT64`, as above.
+- Arguments match the registered list by position. An `A.Invoke` holds exactly one call. The kernel returns nothing to
+  AxScript: it writes its results into its buffer arguments.
+
+**Running.**
+- An `A.Invoke` runs on AI core `core`: by default core 0, or the core of the enclosing
+  `A.AICore`. It blocks that core until the kernel returns, so a core runs one kernel at a time,
+  while other cores run their own work. It never fuses with a datapath.
+- A buffer argument lives in `A.DDR`, `A.L2`, or the L1 of the Invoke's core. The compiler moves no
+  data for an `A.Invoke`: stage what the kernel reads and copy out what it writes yourself. It
+  treats every buffer argument as read and written, so the statements around the call keep
+  their order.
+- Every buffer starts on a 64-byte (PWORD) boundary: size a scalar-dtype buffer to a multiple of
+  64 bytes, or the buffers after it are misaligned and refused.
+- The C is built freestanding: no C library (use builtins such as `__builtin_memcpy`), and
+  warnings are errors. A build error surfaces when the model is loaded, as `Failed to create
+  executor for model`, with the C compiler's diagnostics in the log.
+
+**Ready-made operators.** `axol.core.gather` (like `torch.gather`) and `axol.core.topk` (like
+`torch.topk`, largest first, sorted), and their `axol.aten` wrappers, are RVV kernels registered
+for Europa only; call them rather than writing your own. They take `float32x64`, `float16x64` or
+`int8x64` values and `int32x64` indices.
+
+> **Caution.** Pass whole buffers: a slice such as `x[2:4, 0:4]` reaches the kernel as all of `x`,
+> with no error. The functional interpreter (`interpret()`), which runs a program on the host
+> through each operator's `emulate`, skips a bare `A.Invoke`, so the kernel's outputs come back
+> uninitialized; emulate it through a `ScriptOp` ([§4.3](#43-operators-as-the-usual-authoring-path-scriptop--arg)). One kernel cannot yet be invoked on two AI cores
+> of one program — the build fails; register a copy under a second name for the second core.
 
 ---
 
@@ -1292,9 +1519,8 @@ skeletons and intrinsics in [§6](#6-the-datapath-model)–[§7](#7-compute-intr
 | `A.IFD(num=…)` | input feed | affine address gen + optional PWORD pad; a **single `stream.push`**; no compute |
 | `A.pseudo.MatMul` | multiply | reset the accumulator, `acc += A.mvm_1x1(stream.pop(), w_imc[kb, nb])` over a reduction of **compile-time-constant length**, push acc |
 | `A.DPU` | elementwise | preload registers (init), then a program of register ops (cast/lut/fma/reduce/arith), push |
-| `A.ODR` | output drain | pop → optional `cast`/`vtrsp` → store at affine address, **or drop** on a predicate; no compute |
-| `A.CoreDMA` | copy via the AI core's own DMA unit | affine buffer→buffer copy (e.g. `out[i]=in[i]`), no compute/cast; can move data on- or off-core |
-| `A.SysDMA` | copy via the system DMA unit | affine buffer→buffer copy, no compute/cast |
+| `A.ODR` | output drain | pop → optional `vtrsp`, or a matmul result narrowed to `int8x64` → store at affine address, **or drop** on a predicate; no compute |
+| `A.CoreDMA` | copy via the AI core's own DMA unit | affine buffer→buffer copy (e.g., `out[i]=in[i]`), no compute/cast; can move data on- or off-core; may carry an `A.where(cond)` region predicate ([§10](#10-predicates-and-conditionals)) |
 
 `A.pseudo.LoadIMC` is not a block inside a datapath but a datapath of its own, written outside any
 `A.Datapath`. Its contract: one store per IMC block, of a 64-row slice of the weights —
@@ -1374,16 +1600,16 @@ with A.IFD(num=0):
 The helper is what keeps the block a single `stream.push` — see the caution below. This is the
 shape the operator library uses for every padded op.
 
-> **Caution — "Expected a single StreamPush".** Do **not** introduce intermediate
-> assignments inside the IFD block — each becomes a `LetStmt` (an intermediate binding), which is
-> not allowed in an IFD block. Build any index/condition math in a **Python helper that returns the
+> **Caution — no intermediate assignments in an IFD block.** Each becomes a `LetStmt` (an
+> intermediate binding), which an IFD block refuses: *"An intermediate assignment is not supported
+> inside an IFD block, whose body must reduce to a single stream.push(...). …"*. Build any index/condition math in a **Python helper that returns the
 > expression**, then pass it straight to `.push(...)`.
 
 Rules: the address must be **linear** in the loop vars; the value reaches the stream exactly as
 loaded — an IFD block casts nothing, so give the load the dtype the consumer wants; the pad
 `Broadcast` must have **64 lanes**; no compute on the loaded data. The compiler lowers the
 `if_then_else(cond, load, Broadcast)` shape into offset/width bounds on the load,
-using the pad value **you supply in the `Broadcast`** (e.g. `0` for conv, `-inf` for maxpool).
+using the pad value **you supply in the `Broadcast`** (e.g., `0` for conv, `-inf` for maxpool).
 
 #### Several streams on one feeder are read in order, not interleaved
 
@@ -1445,23 +1671,25 @@ with A.ODR():
 > file, as in [§8.5](#85-dpu-register-programs).
 
 > **Caution — the pop appears in both branches.** The stream pop is one action
-> routed to store-or-drop. The store value may be wrapped in `A.cast` and/or `A.vtrsp`
-> (vector transpose; `vtrsp` only on packed dtypes `int8x64`/`float16x32`/`float32x16`).
-> **`A.vtrsp` is only available on the DWPU datapath (`A.DP_DWPU`), not on the MVMEXE
-> datapath (`A.DP_MVMEXE`).**
+> routed to store-or-drop. The store value may be wrapped in `A.vtrsp`
+> (vector transpose; only on packed dtypes `int8x64`/`float16x32`/`float32x16`). Which
+> datapaths can transpose depends on the hardware generation; the DWPU datapath
+> (`A.DP_DWPU`) always can, and a transpose a datapath cannot do is refused
+> (`A.vtrsp is only available on the DWPU datapath …`).
 
 A whole transpose is written through the operator library: `axol.core.transpose(x, dims=...)`
 permutes any axes, and `axol.atomic.transpose` / `axol.atomic.vector_transpose` do it in a single
 datapath.
 
-A cast is legal here, but the DPU is where conversions normally go; prefer it unless you have a
-reason not to.
+The ODR has no compute stage, so it takes one cast only: an `int32x64` matmul result stream
+narrowed with `A.cast(stream.pop(), "int8x64")`, which wraps, where a DPU cast saturates. Do every
+other conversion in the DPU.
 
 `A.drop(...)` is the primitive **restricted to the ODR (drop) pattern** — it is how you
-discard surplus stream positions. `CoreDMA` may carry an `A.where(cond)` region predicate.
+discard surplus stream positions.
 
 > **You may see `A.where` on an ODR block in existing operators; it has no effect there.** Block
-> predicate takes effect only on the top-level blocks — `A.Datapath`, `A.CoreDMA`, `A.SysDMA`
+> predicate takes effect only on the top-level blocks — `A.Datapath` and `A.CoreDMA`
 > ([§10](#10-predicates-and-conditionals)) — and `ODR` is a stream unit, so the predicate is never applied; the compiler reads
 > the `A.If` instead. It
 > is redundant, not wrong; write the `A.If` alone.
@@ -1472,41 +1700,91 @@ A `with A.DPU():` block is a short program over **registers** — `A.var(dtype)`
 register (read/written as `x`), `A.array(dtype, N)` for an `N`-element file (read/written as
 `regs[i]`); scope is inferred from the dtype ([§5.2](#52-allocation)). The idioms:
 
-- **write** by assignment — `x = expr` or `regs[i] = expr`; shipped operators instead write the
-  explicit `A.buffer_store(regs, expr, (i,))` and read `regs[i]`, which is the same thing;
+- **write** by assignment — `x = expr` or `regs[i] = expr`. A body that is not a parsed region
+  writes the call instead: `A.buffer_store(x, expr)` for a register, which takes no index, and
+  `A.buffer_store(regs, expr, (i,))` for an element of a file. Both emit the same store as the
+  assignment;
 - **read** by name/index — `x`, `regs[i]` — and combine reads with the operators `+ - *` and the
   DPU ops `A.dpu.ops.*` (`lut`, `prelu`, `fma`, `add_reduce` / `max_reduce`, …);
 - **`with A.init():`** is a one-time preamble that runs **once before the streaming
-  iterations** — use it to preload constants that later iterations only read; a register it
-  writes cannot be written again in the loop ([§14](#14-correctness-hazards--limits));
+  iterations** — use it to preload constants, and to seed a value the block carries from one
+  iteration to the next (below);
 - **push** results to the output stream.
 
 The example below applies a per-channel affine transform: `A.init` loads a `scale` and a `bias`
 once (constants arrive on the IFD1 side-input feeder, [§8.2](#82-how-the-blocks-interact--topology-and-ifd-feeder-routing)), and each streamed input is scaled
-and shifted by them. Registers that a preamble fills and later iterations read must be `A.array`,
-not `A.var` — `A.var` is within-iteration scratch.
+and shifted by them. A register the preamble fills keeps its value for every iteration, whether it
+is an `A.var` or an `A.array`; choose between them by whether you need an index.
 
 ```python
 with A.DPU():
-    scale = A.array("float18x64", size=1)      # loaded once in the preamble, read every iteration
-    bias  = A.array("float18x64", size=1)
-    acc   = A.array("float18x64", size=1)      # written and read within one iteration
+    scale = A.var("float18x64")                # loaded once in the preamble, read every iteration
+    bias  = A.var("float18x64")
+    acc   = A.var("float18x64")                # scratch for one iteration
     with A.init():                             # preamble — runs once, before the per-element loop
-        scale[0] = A.cast(ifd1_stream.pop(), "float18x64")   # constants on the side-input feeder
-        bias[0]  = A.cast(ifd1_stream.pop(), "float18x64")
-    x = A.var("float18x64")                               # declared: it is read by a later statement
-    x = A.cast(ifd0_stream.pop(), "float18x64")           # each iteration: read the main input,
-    acc[0] = x * scale[0]                                 #   scale …
-    dpu_stream.push(A.cast(acc[0] + bias[0], out.dtype))  #   … then shift — one op per statement
+        scale = A.cast(ifd1_stream.pop(), "float18x64")   # constants on the side-input feeder
+        bias  = A.cast(ifd1_stream.pop(), "float18x64")
+    x = A.var("float18x64")                            # declared: it is read by a later statement
+    x = A.cast(ifd0_stream.pop(), "float18x64")        # each iteration: read the main input,
+    acc = x * scale                                    #   scale …
+    dpu_stream.push(A.cast(acc + bias, out.dtype))     #   … then shift — one op per statement
 ```
 
 > **One arithmetic operation per statement.** A DPU statement carries at most one `+`, `-` or `*`.
-> Writing the affine transform as a single `x * scale[0] + bias[0]` is **refused**, and the error
-> names the enclosing statement rather than the expression (`Failed to parse TIR statement …`), so
-> split it as above. Both operands of that one operation must also already be `float18x64` ([§7](#7-compute-intrinsics)).
+> Writing the affine transform as a single `x * scale + bias` is **refused** (*"A DPU statement
+> carries one operation, on registers or stream values, but this one in the body performs 2. …"*),
+> so split it as above. Both operands of that one operation must also already be `float18x64` ([§7](#7-compute-intrinsics)).
 
-**A reduction inside one DPU block.** An accumulator the block updates is seeded in the body, from
-the first value, not in `A.init`. Read the whole reduction into a register file, then combine it —
+**Carrying a value across iterations.** A register keeps its value from one streaming iteration of
+its DPU block to the next ([§5.2](#52-allocation)), whether you declare it inside the block or
+before the loop around it. That loop is sunk into the block
+([§9.2](#92-one-datapath-in-the-loop--the-loop-is-sunk-into-the-datapath)), so the block compiles to
+one DPU program that runs every iteration, and its `A.init` runs once, before the first iteration,
+not once per `i`. Seed the register in `A.init` and update it in the body. A running sum, `out[i] =
+inp[0] + … + inp[i]`, over 8 elements:
+
+```python
+import numpy as np
+
+import axelera.compiler.alto.script as A
+
+ZERO = np.zeros((1, 64), np.float32)
+
+@A.ir_module
+class RunningSum:
+    @A.prim_func
+    def main(inp: A.Buffer((8, 1), "float32x64", scope=A.DDR)):
+        out = A.alloc_buffer((8, 1), "float32x64", scope=A.DDR)
+        zero = A.alloc_constant(ZERO, dtype="float32x64", scope=A.DDR)
+        with A.Datapath():
+            ifd0 = A.decl_stream("float32x64")
+            ifd1 = A.decl_stream("float32x64")
+            dpu = A.decl_stream("float32x64")
+            for i in A.grid(8):
+                with A.IFD(num=0):
+                    ifd0.push(inp[i, 0])
+            with A.IFD(num=1):                                  # the seed, once
+                ifd1.push(zero[0])
+            acc = A.var("float18x64")                           # lives for all 8 iterations
+            for i in A.grid(8):                                 # sunk: the block's 8 iterations
+                with A.DPU():
+                    with A.init():                              # once, before iteration 0
+                        acc = A.cast(ifd1.pop(), "float18x64")
+                    acc = acc + A.cast(ifd0.pop(), "float18x64")  # every iteration
+                    dpu.push(A.cast(acc, "float32x64"))
+            for i in A.grid(8):
+                with A.ODR():
+                    out[i, 0] = dpu.pop()
+        A.output(out)
+```
+
+A carried register that nothing writes before the first iteration reads it is refused (*"DPU
+registers acc[0] keep their value from one streaming iteration to the next, but nothing writes
+them before the first iteration reads them. Seed them in 'with A.init():', or write them before
+reading them in each iteration."*), and so is an `A.init` that reads a register before writing it.
+
+**A reduction inside one DPU block.** An accumulator that restarts every iteration is seeded in
+the body, from the first value. Read the whole reduction into a register file, then combine it —
 the shape a row sum, a softmax or a norm takes:
 
 ```python
@@ -1523,6 +1801,11 @@ with A.DPU():
 
 A reduction longer than the registers hold is staged through memory, across datapaths
 ([§14](#14-correctness-hazards--limits)).
+
+**Loops in a DPU block.** `A.serial` and `A.unroll` are the same thing here: a loop that indexes a
+register is unrolled, one copy of its body per iteration. The extent must be known when the program
+is compiled — a literal, a Python value, or a tile's `.lanes` ([§11.2](#112-directing-it--atiles)) — and every
+iteration costs instructions against the limits in [§14](#14-correctness-hazards--limits).
 
 ---
 
@@ -1577,7 +1860,7 @@ with A.Datapath(kind=A.DP_MVMEXE):
     with A.ODR():           for oh, ow in A.grid(OH, OW): out[oh, ow] = dpu_stream.pop()
 ```
 
-A unit that already has its own inner loop — e.g. the IFD streaming a reduction — keeps that
+A unit that already has its own inner loop — e.g., the IFD streaming a reduction — keeps that
 loop nested inside the sunk one, so its loop nest is deeper than the others'.
 
 That "all pushes, then all pops" shape is safe even though it puts far more than a stream's worth
@@ -1649,12 +1932,12 @@ guard**, or a plain Python `if` resolved at **build time**.
   (chooses which body executes at runtime, not build time), as opposed to `A.if_then_else`
   which selects a value; its primary use is the ODR store-or-drop pattern ([§8.4](#84-odr--output-store--drop)).
 - `with A.when(cond):` — shorthand for `with A.If(cond): with A.Then(): ...` (no else); gates
-  a region on a runtime predicate (e.g. software-pipeline stages).
+  a region on a runtime predicate (e.g., software-pipeline stages).
 - `A.where(cond)` — records a **block predicate**: a region guard on the enclosing block. It
-  bounds generated data movement, and takes effect on the **top-level** blocks — `A.Datapath`,
-  `A.CoreDMA`, `A.SysDMA` — only. On a stream-unit block such as `A.ODR` it is inert ([§8.4](#84-odr--output-store--drop)).
+  bounds generated data movement, and takes effect on the **top-level** blocks — `A.Datapath`
+  and `A.CoreDMA` — only. On a stream-unit block such as `A.ODR` it is inert ([§8.4](#84-odr--output-store--drop)).
 - Python-level `if` on **compile-time-known** values selects a branch at *build time*
-  (e.g. `if self.has_bias:` picks a datapath variant) — it never becomes a runtime branch.
+  (e.g., `if self.has_bias:` picks a datapath variant) — it never becomes a runtime branch.
   Inside a parsed region it behaves differently in one way worth knowing before you rely on it:
   both arms are parsed ([§4.2](#42-the-parsed-form-and-what-it-accepts)).
 
@@ -1861,6 +2144,11 @@ with A.prevent_fuse():
   tiling).
 - `unsafe=True` — shorthand that sets both of the above.
 
+Where fusion is enabled, datapaths that hand values to each other through a register file, or
+whose files reuse the same registers ([§5.2](#52-allocation)), are never fused, so a strict group holding one is refused (*"… is used in a datapath inside a strict
+A.fuse() group, but that datapath shares the file's registers with another datapath, so it is
+never fused."*).
+
 ---
 
 ## Part III — Model Authoring & Reference
@@ -1910,7 +2198,7 @@ It is **PyTorch-like but explicit and static**:
 - **Which axis is packed follows the data**, and `permute` moves it: the image arrives packed
   along W, and the permute to NHWC makes channels innermost ([§5](#5-data-types-and-buffers)) —
   which is why the 3 image channels are padded to a full PWORD first.
-- **Quantization is spelled out**, not hidden: e.g. `mul(qs) → add(qz) → dpu_cast(int8)
+- **Quantization is spelled out**, not hidden: e.g., `mul(qs) → add(qz) → dpu_cast(int8)
   → matmul → sub(dz) → mul(ds)`.
 - It is a **static functional graph** — no `nn.Module`, no autograd, no dynamic shapes
   (every shape — the image size, patch count, hidden dim — is resolved at build time in plain
@@ -1925,37 +2213,83 @@ things: an index from the error you are holding to its cause, the failure modes 
 nothing at all, the invariants your program has to uphold, and the limits the compiler enforces
 for the target you build for.
 
+**Script validation is in beta.** Before lowering, the compiler checks the script against the rules
+in this section and reports every error of the module at once, each against its source line. The
+checks run when both `enable_input_validation` and `enable_axscript_validation` are on, which is the
+default. They are new, so in rare cases one may flag a valid program or stop with an internal error.
+If you believe your program is valid, turn the script checks alone off with
+`AltoConfig(enable_axscript_validation=False)`, and please report the case. With them off, the
+script is lowered as-is, and an ill-formed one typically fails later with an error that names the IR
+rather than a line.
+
 ### Index by symptom — start here if you have an error
 
 Find the error you are holding, then read its entry below. The error strings are quoted as
 emitted, so they can be searched for verbatim. **The middle column is where the error
-*points*, which is usually not where the problem is** — that mismatch is what makes these
-expensive.
+*points*. For some rows that is not where the problem is**, and those are the expensive ones.
 
 | What you see | Where it points | Actual cause |
 |---|---|---|
-| `Failed to parse TIR statement` | the compute block | a Python name read by a later statement; values crossing a statement boundary must be registers (`A.var` / `A.array`, [§5.2](#52-allocation)) |
-| `Failed to parse TIR statement` | the compute block | more than one arithmetic operation in a single DPU statement; split it, one op per statement ([§8.5](#85-dpu-register-programs)) |
-| `Cannot index acc with [0]` / `Cannot store into acc at 0` | the indexed read / the indexed write | the MVM accumulator and `A.var` are registers, used without an index ([§5.2](#52-allocation), [§6.2](#62-canonical-mvm-datapath--a-matrix-multiply)) |
-| `The MVM accumulator only supports 'acc += A.mvm_1x1(...)'` | the accumulate itself | an accumulate that is not `acc += A.mvm_1x1(...)`, e.g. `acc *= …`; the other deviations from the reset / reduction / push form each get their own message naming the rule ([§6.2](#62-canonical-mvm-datapath--a-matrix-multiply)) |
-| `Expected a single StreamPush` | the IFD block | intermediate `LetStmt` in an IFD block; build the expression in a Python helper and push the result ([§8.3](#83-ifd--input-feed)) |
-| `Expected linear index` | at lowering | non-affine addressing in a movement unit, e.g. `buf[(i * 5) % 8]` |
-| `Cannot match type handle vs int32` | memory scheduling, no source line | a data-dependent index — a buffer value used as an index — in a movement unit |
+| `LetStmt is not supported in DPU body.` (`Failed to parse TIR statement` with validation off) | the compute block | a Python name read by a later statement; values crossing a statement boundary must be registers (`A.var` / `A.array`, [§5.2](#52-allocation)) |
+| `A DPU statement carries one operation, on registers or stream values, but this one in the body performs 2` (`Failed to parse TIR statement` with validation off) | the compute block | more than one arithmetic operation in a single DPU statement; split it, one op per statement ([§8.5](#85-dpu-register-programs)) |
+| `Cannot index acc with [0]` / `Cannot store into acc at 0` | the indexed read / the indexed write | the MVM accumulator and `A.var` are registers, used without an index — the write takes none either ([§5.2](#52-allocation), [§6.2](#62-canonical-mvm-datapath--a-matrix-multiply)) |
+| `Expected the reduction to add one A.mvm_1x1(...) into the accumulator, but it assigns` … (`The MVM accumulator only supports 'acc += A.mvm_1x1(...)'` with validation off) | the accumulate itself | an accumulate that is not `acc += A.mvm_1x1(...)`, e.g., `acc *= …`; the other deviations from the reset / reduction / push form each get their own message naming the rule ([§6.2](#62-canonical-mvm-datapath--a-matrix-multiply)) |
+| `An intermediate assignment is not supported inside an IFD block` (`Expected a single StreamPush` with validation off) | the IFD block | an intermediate assignment in an IFD block; build the expression in a Python helper and push the result ([§8.3](#83-ifd--input-feed)) |
+| `Expected linear index` | at lowering | non-affine addressing in an IFD or ODR block over a loop outside the block, e.g., `buf[(i * 5) % 8]` with `i` from an enclosing `A.grid`; over the block's own loops it is reported as in the next row |
+| `Expected linear expression for buffer load index` (`buffer store index` in an ODR block) | the IFD push / the ODR store | a data-dependent index — a buffer value used as an index — or non-affine addressing over the block's own loops, in an IFD or ODR block |
+| `Cannot match type int32 vs handle` (`handle vs int32` for an IFD block), with validation off | memory scheduling, no source line | a data-dependent index in an IFD or ODR block |
+| `Expected linear expression for CoreDMA source index` (or `destination`) | the copy | a non-affine or data-dependent index in a DMA copy |
+| `copy must run through their elements in the same order` | the copy | a DMA copy that transposes; a DMA cannot transpose |
+| `Loop variable 'j' runs up the CoreDMA source and down the destination` | the copy | a DMA copy with one side reversed |
+| `Loop variable 'j' steps dimension 1 of the CoreDMA source by 2` | the copy | a DMA copy that strides inside a dimension |
+| `Loop variable 'i' does not index the CoreDMA source` | the copy | a loop the copy runs under that does not index one side, e.g., a broadcast |
+| `copy can be guarded only by a condition known at build time` | the `if`, or the block for `A.where` | a guard on a DMA copy that reads a value on the device |
 | `expected Object but got str`, at `def main(` | the signature | `from __future__ import annotations` (PEP 563) at module scope, with a parameterized signature ([§4.2](#42-the-parsed-form-and-what-it-accepts)) |
 | `A nested 'def' is not valid AxeleraScript` | the nested `def` | a `def` inside a parsed region; define the helper outside it and call it from inside ([§4.1](#41-the-build-time--runtime-boundary), [§4.2](#42-the-parsed-form-and-what-it-accepts)) |
+| `Constant '…' is scoped to global.…, which is core-local` (`… lives in global.…` after lowering, with validation off) | the code after the constant's allocation; the message names the constant | a constant in L1 or IMC — weak or not, including one given an input's `buf.scope()`; scope it to `A.DDR` or `A.L2` ([§5.1](#51-memory-buffer-scopes--bufferscope)) |
 | `Function must be decorated` | the `def` itself | an undecorated method in an `@A.ir_module` class — a genuine missing decorator, not nesting ([§4.2](#42-the-parsed-form-and-what-it-accepts)) |
-| `stored in the loop section after being initialized in the init section` | the DPU block | a register written in `A.init` and written again in the loop, e.g. an accumulator seeded in `A.init`; seed it in the loop body instead ([§8.5](#85-dpu-register-programs)) |
+| `keep their value from one streaming iteration to the next, but nothing writes them before the first iteration reads them` | the DPU block | a register read before the iteration writes it, with nothing seeding it: seed it in `A.init` ([§8.5](#85-dpu-register-programs)) |
+| `DPU registers` … `are read before anything writes them, so they hold whatever the previous command left` | the DPU block | a DPU program that runs once reads a register before it writes it, and nothing in `A.init` seeds it: write it first, or seed it in `A.init` ([§8.5](#85-dpu-register-programs)) |
+| `are read in 'with A.init():' before anything writes them` | the DPU block | `A.init` reads a register it has not written ([§8.5](#85-dpu-register-programs)) |
+| `The register '…' is read but never written` / `is read in 'with A.init():' but written only in the body` | the statement that reads it | an `A.var` read before anything writes it: write it first, or seed it in `A.init` ([§8.5](#85-dpu-register-programs)) |
+| `can only be read or written inside a 'with A.DPU():' block` | the access | a register file read or written at function level, directly on a `Datapath`, or from another unit's block ([§5.2](#52-allocation)) |
+| `but a DPU block outside that Datapath uses it` / `outside that loop uses it` / `is declared in one DPU block and used in another` | the declaration; for `used in another`, the use | a register file used outside the scope it is declared in ([§5.2](#52-allocation)) |
+| `holds no value when each loop iteration starts` (or `each datapath starts`, `the function starts`), `but a DPU block reads` | the declaration | a register of a file kept across programs read before any block writes it ([§5.2](#52-allocation)) |
+| `is used by datapaths of different kinds` / `on different cores` | the declaration | one register file shared across datapath kinds or cores ([§5.2](#52-allocation)) |
+| `registers that are kept across DPU programs` … `Copy one of them into an A.var first.` | the statement | one DPU statement reading two registers kept across programs ([§5.2](#52-allocation)) |
+| `Register files kept across DPU programs at the same time need` | the declaration | files kept across programs whose uses overlap need more registers than the DPU holds ([§5.2](#52-allocation)) |
+| `Register files kept across DPU programs at the same time need` … `in one unbroken range` | the declaration | the total fits, but no unbroken range of free registers is large enough for one of the files; use smaller files ([§5.2](#52-allocation)) |
+| `is used in a datapath inside a strict A.fuse() group` | the declaration | a datapath sharing a register file inside `A.fuse(strict=True)` ([§12](#12-synchronization-and-fusion)) |
+| `cannot be declared inside an A.If branch` / `is declared inside an A.serial or A.grid loop outside the units` / `is declared inside a loop in a Datapath` | the declaration | a register file declared outside the unit blocks where no scope holds it ([§5.2](#52-allocation)) |
+| `declared outside a unit block needs` | the declaration | a register file declared outside the unit blocks with a `size` that is not a build-time integer of at least 1 ([§5.2](#52-allocation)) |
+| `keeps its values from one program to another, so its registers are reserved for its whole lifetime and it needs size` | the declaration | a register file kept across programs declared without `size` ([§5.2](#52-allocation)) |
+| `is not known at build time. A loop in a unit block is unrolled or becomes the command's iteration count` | the loop | a loop inside a DPU block whose trip count is a run-time value, such as a function parameter; use a literal, a Python value, or a tile's `.lanes` ([§8.5](#85-dpu-register-programs)) |
 | `Padding is not yet supported for` | the depthwise or pooling call | a nonzero `padding` on a core depthwise or pooling op ([§6.3](#63-depthwise-operators)) |
 | `Cannot tile` / `Cannot fit kernel` | the depthwise or pooling call | a kernel, dilation and stride too large for the op to tile ([§6.3](#63-depthwise-operators)) |
-| parser crash, no useful message | the `prim_func` | Python `None` bound to a `prim_func` variable — including in a never-taken `if` branch |
+| `axop '…' could not be expanded`, under `Failed to expand AxOps.` | the operator call in your script | the operator's implementation failed as it was expanded; the *Error overview* below the report gives the error it raised, the calls of helpers and macros that led there, the line of the operator that raised it where there is one and, for an operator used inside another, the operators it was expanded from ([§4.3](#43-operators-as-the-usual-authoring-path-scriptop--arg)) |
+| `No implementation registered for axop '…' for generation '…'`, under `Failed to expand AxOps.` | the operator call in your script | an operator that is not registered for the hardware generation the module was parsed for; register it for that generation, or call one that is ([§4.3](#43-operators-as-the-usual-authoring-path-scriptop--arg)). `'omega'` while you build for Europa means the module was parsed under the default generation: parse it inside `alto_config_context(generation=HardwareGeneration.EUROPA)` (*Hardware generations*, at the top) |
+| `Number of AI cores used in script (…) exceeds the number of AI cores specified in the config` | no source line | the program uses more AI cores than `AltoConfig(num_cores=...)` allows; the default is 1 |
+| `Invalid num_cores=` | no source line | `AltoConfig(num_cores=...)` above the AI-core count of the generation built for |
+| `is already registered for generation` | the `register_op` call | an operator registered under a name already taken, such as a library operator's ([§4.3](#43-operators-as-the-usual-authoring-path-scriptop--arg)) |
+| `argument '…' declares` … `, got` | the operator call | an operand whose dtype or shape does not match the type its `Arg` declares ([§4.3](#43-operators-as-the-usual-authoring-path-scriptop--arg)) |
+| `IMC buffer '…' holds` … `no A.tiles loop splits it` | the `A.alloc_imc` | a resident matrix whose reduction is too long for one residency; tile K with `A.tiles` and `partial=` ([§6.2](#62-canonical-mvm-datapath--a-matrix-multiply), [§11.2](#112-directing-it--atiles)) |
+| `Unknown function: <name>` | at lowering, on the call | an RVV kernel called before `axol.intrinsic_registry.set` registered it under that name ([§6.5](#65-rvv-kernels-europa--ainvoke)) |
+| `Argument count mismatch for <name>` | at lowering, on the call | arguments that do not match the kernel's registered list ([§6.5](#65-rvv-kernels-europa--ainvoke)) |
+| `Invoke block body is not an Evaluate statement` | at lowering, on the `A.Invoke` | more than one statement in an `A.Invoke`; it holds exactly one call ([§6.5](#65-rvv-kernels-europa--ainvoke)) |
+| `Failed to create executor for model` | model load, no source line | an RVV kernel that failed to build: the log holds the C compiler's diagnostics; check also that the program is built for Europa ([§6.5](#65-rvv-kernels-europa--ainvoke)) |
+| `which is not a multiple of PWORD` | the `A.Invoke` | a kernel buffer argument off a 64-byte boundary, because a scalar-dtype buffer before it is not a multiple of 64 bytes ([§6.5](#65-rvv-kernels-europa--ainvoke)) |
+| `Invalid core` | no source line | a `core=` index past the AI cores of the generation the program is compiled for |
+| `A.vtrsp is only available on the DWPU datapath` | the store | `A.vtrsp` in the ODR of a matmul datapath, compiled for a generation whose matmul datapath cannot transpose; transpose in a `DP_DWPU` datapath ([§8.4](#84-odr--output-store--drop)) |
+| `Cannot bind 'x' to None in a prim_func` | the assignment | Python `None` bound to a `prim_func` variable — including in a never-taken `if` branch |
 | stall, or wrong values, no error at all | nowhere | IFD interleave hazard: two logical streams sharing one feeder, popped interleaved ([§8.3](#83-ifd--input-feed)) |
 | reads or writes the wrong region, nothing faults | nowhere | a sub-region operand's offset dropped; the address stays in bounds ([§4.3](#43-operators-as-the-usual-authoring-path-scriptop--arg)) |
 | only the last iteration's state is seen, no error | nowhere | state carried between two blocks of one unit inside a sunk loop; each block runs every iteration before the next block starts ([§9.2](#92-one-datapath-in-the-loop--the-loop-is-sunk-into-the-datapath)) |
 | a K-tiled matmul keeps only the last K tile, no error | nowhere | `atomic.matmul` called per K tile without `partial=`; each tile overwrites the last ([§11.2](#112-directing-it--atiles)) |
 | wrong MVM results (matmul / conv / linear), no error at all | nowhere | an IMC matrix reused after a different one was used on the same core; loading the second ends the first's residency ([§6.2](#62-canonical-mvm-datapath--a-matrix-multiply)) |
 | stale data read, no error | nowhere | hand-written waits placed after two dependent datapaths; the consumer launches before the producer finishes ([§12](#12-synchronization-and-fusion)) |
+| wrong values, no error | nowhere | a register of an `A.array` file that nothing writes, read in a file only one DPU program uses; an `A.var` in the same position is refused ([§5.2](#52-allocation)) |
 
-The last six rows have no error string on purpose: a *silent* wrong answer is a known failure
+The last seven rows have no error string on purpose: a *silent* wrong answer is a known failure
 mode here, not necessarily a bug in your kernel.
 
 **Correctness hazards.** Grouped by *how* they fail — most are easy to miss because they do
@@ -1964,6 +2298,10 @@ not produce a clean authoring-time error:
 *Silently wrong, or hangs, with no error raised:*
 - **IFD interleave hazard** ([§8.3](#83-ifd--input-feed)) → **undefined**: a stall, or elements
   read in the wrong order; not compiler-checked.
+- **A slice passed to an RVV kernel** → the kernel receives the whole buffer from its start, with
+  no error; pass whole buffers ([§6.5](#65-rvv-kernels-europa--ainvoke)).
+- **The functional interpreter (`interpret()`) on a program with a bare `A.Invoke`** → the kernel is skipped and its outputs
+  come back uninitialized; emulate the kernel through a `ScriptOp` ([§6.5](#65-rvv-kernels-europa--ainvoke)).
 - **Dropping a sub-region operand's offset** → reads or writes the wrong region, with no error:
   the address stays in bounds, so nothing faults. Happens when an op materializes a sliced operand
   using the region's `shape` against the parent's data ([§4.3](#43-operators-as-the-usual-authoring-path-scriptop--arg)).
@@ -1977,26 +2315,30 @@ not produce a clean authoring-time error:
   so this appears only when the program runs. Reload the matrix immediately before each reuse.
 - **A K-tiled matmul without `partial=`** → each K tile's product overwrites the one before it,
   with no error. Zero the output once before the K loop and pass it as `partial=` too ([§11.2](#112-directing-it--atiles)).
-- **Waiting after two dependent datapaths** → the consumer reads stale data, with no error: a
+- **Waiting after two dependent datapaths** → the consumer can read stale data, with no error
+  (two datapaths may instead stop the build with `Unconsumed tokens detected: …`): a
   hand-written wait placed after both launches replaces the ordering the compiler would insert
   between them ([§12](#12-synchronization-and-fusion)). Wait on the producer before launching its consumer.
 
 *Hard failure:*
-- **A Python name read by a later statement in a compute block** → `Failed to parse TIR statement …
-  T.LetStmt(...)`. Values that cross a statement boundary must be declared registers (`A.var` /
-  `A.array`, [§5.2](#52-allocation)); a bare name becomes a `LetStmt`, which the DPU program parser refuses. Applies
-  equally in a `prim_func` and in an operator's `implementation()`.
-- **Binding Python `None` to a `prim_func` variable crashes the parser.** The AxScript parser
-  also evaluates *untaken* `if`-branch bodies, so a `None` used even in a never-taken branch
-  still crashes:
+- **A Python name read by a later statement in a compute block** → `LetStmt is not supported in DPU
+  body.` (with validation off, `Failed to parse TIR statement … T.LetStmt(...)`). Values that cross a statement boundary must be declared registers (`A.var` /
+  `A.array`, [§5.2](#52-allocation)). A bare name becomes a `LetStmt`, which the DPU program parser refuses. This is
+  a parsed-region failure, so it applies in a `prim_func` and inside `with A.script():`. A
+  plain-Python `implementation()` body has no parser to refuse it: `reg = expr` there rebinds the
+  Python name, emits no store, and leaves every later use re-evaluating the expression.
+- **Binding Python `None` to a `prim_func` variable** → `Cannot bind 'bias' to None in a
+  prim_func; bind it to a real value before use.`, reported at the assignment. The AxScript
+  parser also evaluates *untaken* `if`-branch bodies, so a `None` bound, or used (`'NoneType'
+  object is not subscriptable`), even in a never-taken branch is still refused:
   ```python
   bias = self.bias                     # ✗ None when the optional `bias` input is absent
   if self.bias is not None:
-      out[i] = out[i] + bias[i]        #   parsed even when None → crash
+      out[i] = out[i] + bias[i]        #   parsed even when None → refused
   ```
   Bind unconditionally to a real buffer, or inline the optional arg into the call kwargs:
   ```python
-  zeros = A.alloc_constant([0.0] * 64, "float32x64", scope=out.scope())  # a real zero-filled buffer
+  zeros = A.alloc_constant([0.0] * 64, "float32x64", scope=A.DDR_WEAK)   # a real zero-filled buffer
   bias  = self.bias if self.bias is not None else zeros                  # ✓ never binds None
   out[i] = out[i] + bias[i]                                              #   (adds zero when bias absent)
   ```
@@ -2009,51 +2351,87 @@ not produce a clean authoring-time error:
   ...
   def main(x: A.Buffer((1, seq_len, dim_pw), "float32x64")):  # ← the error points here
   ```
-  A signature built only from literals and module-level names still parses under PEP 563, so
+  A signature built only from literals, module-level names, or names the body also uses still
+  parses under PEP 563, so
   the import can sit in a module harmlessly until someone parameterizes a kernel — and then it
   breaks every such `prim_func` in the file at once.
+- **A DMA copy that is not a straight copy of one rectangle into another** → reported at the
+  copy, one message per rule. A `CoreDMA` walks a rectangle of addresses in address
+  order on each side and pairs the two walks element by element. The two sides may differ in
+  shape and rank, and either may be a sub-rectangle of a larger buffer. What the transfer
+  cannot do is anything that changes the order of the elements or skips some of them:
+  ```python
+  with A.CoreDMA():
+      for i, j in A.grid(4, 8):
+          dst[j, i] = src[i, j]      # ✗ transpose → "… copy must run through their elements in the same order …"
+          dst[i, 7 - j] = src[i, j]  # ✗ one side reversed → "Loop variable 'j' runs up the CoreDMA source and down the destination."
+          dst[i, j] = src[i, 2 * j]  # ✗ stride → "Loop variable 'j' steps dimension 1 of the CoreDMA source by 2, …"
+          dst[i, j] = src[j]         # ✗ broadcast → "Loop variable 'i' does not index the CoreDMA source, …"
+          dst[i, j] = src[i, j + 2]  # ✓ a sub-rectangle of a wider src
+  ```
+  Transpose on the datapath instead (`A.vtrsp` in an `A.ODR` block). A guard on the copy —
+  `A.If` without `A.Else` inside or around the block, or `A.where` — narrows the range it
+  copies, and must be decidable at build time: one that reads a value on the device is refused
+  with "A CoreDMA copy can be guarded only by a condition known at build time".
 
-*Caught at lowering (the error names the symptom, not your source line):*
-- **Intermediate `LetStmt` in an IFD block** → "Expected a single StreamPush"; build the
+*Caught at lowering in some forms (the error then names the symptom, not your source line):*
+- **Intermediate assignment in an IFD block** → "An intermediate assignment is not supported
+  inside an IFD block, …" (with validation off, "Expected a single StreamPush"); build the
   expression in a Python helper and push the result directly ([§8.3](#83-ifd--input-feed)):
   ```python
   with A.IFD(num=0):
-      x = buf[i * 64 + j]                 # ✗ intermediate assignment → LetStmt → "Expected a single StreamPush"
+      x = buf[i * 64 + j]                 # ✗ intermediate assignment → refused
       ifd_stream.push(x)
   with A.IFD(num=0):
       ifd_stream.push(buf[_addr(i, j)])   # ✓ compute in a Python helper that returns the expression
   ```
-- **Non-affine addressing** in **IFD / ODR / CoreDMA** → "Expected linear index"
-  at lowering; a data-dependent index fails earlier, with "Cannot match type handle vs
-  int32" and no source line. What CoreDMA *does* accept beyond the other two is an affine but
-  **non-contiguous** access — it splits that into contiguous chunk transfers — but the index
-  must still be affine:
+- **Non-affine addressing** in **IFD / ODR** → over the block's own loops, reported at the push
+  as "Expected linear expression for buffer load index, but found non-linear sub-expressions:
+  FloorMod." (`buffer store index` in an ODR); over a loop around the datapath, which sinking moves
+  into the block ([§9.2](#92-one-datapath-in-the-loop--the-loop-is-sunk-into-the-datapath)), only at lowering, as "Expected linear index". A data-dependent index is
+  reported at the push or store either way, with `BufferLoad` in place of `FloorMod` (with
+  validation off, "Cannot match type int32 vs handle" and no source line). In a **CoreDMA** both are reported at the copy, as
+  "Expected linear expression for CoreDMA source index, but found non-linear sub-expressions:
+  FloorMod." (`BufferLoad` for a data-dependent index); an affine index there has further rules,
+  in the DMA copy entry under *Hard failure*:
   ```python
-  ifd_stream.push(buf[(i * 5) % 8])    # ✗ non-affine index → "Expected linear index"
+  ifd_stream.push(buf[(i * 5) % 8])    # ✗ non-affine index → refused
   ifd_stream.push(buf[i * 64 + j])     # ✓ affine in the loop vars
   ```
 
 *Wrong mental model → wrong structure (no error):*
 - **Confusing a build-time `for` with a device loop** — a `for … in range(...)` in the
-  metaprogramming layer (plain Python, e.g. wrapping `with A.script():`) unrolls at build time
+  metaprogramming layer (plain Python, e.g., wrapping `with A.script():`) unrolls at build time
   into copies, whereas loops *inside* the parsed script (`A.grid`/`A.serial`/`A.unroll`) are
   device loops. Mixing up the two silently produces the wrong structure ([§9.1](#91-the-two-for-rule), [§4.4](#44-device-loop-constructs)).
 - **One vs many datapaths in a loop behave oppositely** — one datapath is *sunk into* the
   units, two or more are *unrolled* ([§9](#9-loops-build-time-unrolling-and-loop-lowering)).
 
 **Author obligations (invariants you must uphold for a valid program)**
+- **Constants in shared memory** — `A.DDR` or `A.L2`, never core-local ([§5.1](#51-memory-buffer-scopes--bufferscope)).
 - **PWORD alignment** — the vectorized data format already assumes it: values are 64-lane
   (`x64`) blocks and a PWORD-packed dimension carries a trailing `/64` block dim, so any
   dimension packed that way must be a multiple of 64 (PWORD). Ops that pack a dimension
   validate this and raise a clear error otherwise.
-- **Affine, in-bounds addressing in movement units** — in IFD / ODR / CoreDMA, each buffer's
-  index must independently be an **affine** function of the device-loop variables
+- **Affine, in-bounds addressing in movement units** — in IFD / ODR / CoreDMA, each
+  buffer's index must independently be an **affine** function of the device-loop variables
   (Σ cₖ·loopvarₖ + const, with build-time-constant coefficients and offset, possibly negative).
-  Source and destination are independent affine maps and need not match. Addresses must also be
-  in-bounds and fit the offset/width bounds; use the IFD `if_then_else` pad ([§8.3](#83-ifd--input-feed)) for
-  out-of-range positions.
+  Addresses must also be in-bounds and fit the offset/width bounds; use the IFD `if_then_else`
+  pad ([§8.3](#83-ifd--input-feed)) for out-of-range positions. An IFD and an ODR address one
+  buffer each, so that buffer's map and the stream are independent and need not match. In a
+  `CoreDMA` the two sides are **not** independent of each other, because both are
+  buffers the one command addresses: the copy walks a rectangle of addresses in address order on
+  each side and pairs the two walks position by position, so both sides must run through their
+  dimensions in the same order and the same direction. Their shapes may differ, but the unit
+  cannot transpose, reverse, stride or broadcast; such a copy is refused where you write it (the
+  DMA copy entry under *Hard failure*).
 
 **Limits the compiler enforces (some invisible until exceeded — validate/guard yourself)**
+- **A limit belongs to a hardware generation.** The limits below apply on both generations, but
+  how large each one is can differ between them, as can the number of AI cores. The
+  compiler checks a program against the generation it is compiled for
+  (`AltoConfig(generation=...)`), so a kernel that fits one is not thereby shown to fit the other.
+  Compile and test an operator for each generation it is registered for.
 - **A MatMul reduction cannot overflow its accumulator**, whatever its length ([§6.2](#62-canonical-mvm-datapath--a-matrix-multiply)). How much
   of K one residency holds is a separate limit — the IMC entry below.
 - **MVM reduction extent must be a compile-time constant** at lowering (resolve
@@ -2062,15 +2440,19 @@ not produce a clean authoring-time error:
 - **DPU:** `float18x64` registers; DPU program size is bounded (ties into the fusion
   register-pressure heuristic). A literal index past an `A.array` file's size is refused where you
   write it ([§5.2](#52-allocation)).
+  Register files kept across DPU programs whose uses overlap have a bounded total, which they share
+  with the programs' own values ([§5.2](#52-allocation)).
 - **IMC weight store holds a bounded number of tiles per core.** That cap is also per buffer, not shared across buffers on one
   core: loading a second matrix ends the first's residency rather than adding to it. Layout within
   the store is automatic: you allocate `(K_BLOCKS, N_BLOCKS)` tiles ([§6.2](#62-canonical-mvm-datapath--a-matrix-multiply)) and never address the store directly. A **larger matrix is
   supported by tiling the K dimension**, which splits it across several residencies and accumulates
-  the partial results through `partial=` ([§11.2](#112-directing-it--atiles)). Guard the product yourself: an over-long reduction without K-tiling fails
-  with a clear error, an over-wide one surfaces later in lowering as an internal assertion.
+  the partial results through `partial=` ([§11.2](#112-directing-it--atiles)). A matrix too wide
+  for one residency is tiled along N for you; one whose reduction alone is too long is refused
+  at the `A.alloc_imc` with "IMC buffer '…' holds … weight blocks …, but the IMC holds … and no
+  A.tiles loop splits it." — tile K yourself.
 - **Depthwise and pooling ops:** `padding` must be zero, the output dtype is `float32x64`, and a
   window too large to tile is rejected where you call the op ([§6.3](#63-depthwise-operators)).
-- **Memory capacity:** the L1 and L2 capacities depend on the hardware generation, and the compiler
+- **Memory capacity:** on-chip memory capacities depend on the hardware generation, and the compiler
   enforces them for the one you build for (`AltoConfig(generation=...)`). They bound what can be *resident*, not
   what you may declare — see [§5.1](#51-memory-buffer-scopes--bufferscope): a larger buffer still compiles, provided a
   loop accesses it, because the compiler tiles that loop and moves the buffer through memory one tile
@@ -2089,19 +2471,21 @@ The `Version:` in the header is independent of the compiler version; it signals 
 language change:
 - **major** (`1.6 → 2.0`) — a breaking language change (existing kernels must be re-learned or rewritten);
 - **minor** (`1.0 → 1.1`) — an additive or corrective change (a new construct, or clarified/fixed behavior);
-- **no bump** for purely editorial edits.
+- **no bump** for a release whose changes are purely editorial.
 
-The guide is at **v0.2**; every edit is versioned and logged.
+The guide is at **v0.3**. It takes one version step per SDK release, and the changelog has one
+entry for each release.
 
 ---
 
 ## Changelog
 
-- **v0.2** — The datapath model is described through abstract compute units (`A.pseudo.MatMul`,
-  `A.pseudo.LoadIMC`) and library operators (depthwise, pooling, transpose), with the two datapath
-  kinds and how they run in parallel. Clarified synchronization, K-tiling, `A.init` and DPU
-  reductions; corrected examples and error strings.
-- **v0.1** — Initial release: covers authoring modes and the build-time / device boundary,
-  data types and buffers, the datapath and streaming model, compute intrinsics, per-unit
-  contracts, loop lowering, tiling, sync and fusion, high-level model authoring, and
-  correctness hazards and limits.
+- **v0.3** (SDK 1.10) — Covers both hardware generations, Metis and Europa: selecting one,
+  registering an operator per generation, and limits that depend on the generation. Also new:
+  RVV kernels on Europa (`A.Invoke`); script validation, on by default and in beta (turn it off
+  with `AltoConfig(enable_axscript_validation=False)`), which the error index now follows; register
+  files that carry a value across streaming iterations and between datapaths; `Arg` type checking;
+  constants in shared memory only; and the rules for a DMA copy.
+- **v0.2** (SDK 1.9) — The datapath model is described through `A.pseudo.MatMul`, `A.pseudo.LoadIMC` and
+  library operators. Clarified synchronization and K-tiling.
+- **v0.1** — Initial release.

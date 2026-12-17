@@ -1,3 +1,6 @@
+---
+title: "Quick Start: Integrating Axelera Inference"
+---
 # Quick Start: Integrating Axelera Inference
 
 ## Introduction
@@ -8,20 +11,20 @@ This low-level API provides direct control over model loading, device management
 
 **Key requirement:** Using axelera.runtime requires additional processing steps (depadding, transposing, dequantizing, and handling postamble graphs if your model has one) beyond standard AI inference. All our examples include helper functions for these Axelera-required operations.
 
-**Note:** Most developers should consider using the higher-level InferenceStream (Python) or AxInferenceNet (C++) APIs, which handle threading, resource management, and these transformations automatically. This low-level API is for users who need fine-grained control or have specific requirements not covered by the higher-level APIs. For API overview and when to use this API, see the [main documentation](../../reference/apis/axruntime-py.md).
+**Note:** Most developers should consider using the higher-level [Pipeline Builder](../../reference/pipeline-builder/README.md) (Python) or AxInferenceNet (C++) APIs, which handle threading, resource management, and these transformations automatically. This low-level API is for users who need fine-grained control or have specific requirements not covered by the higher-level APIs. For API overview and when to use this API, see the [main documentation](../../reference/apis/axruntime-py.md).
 
 ## What You Get
 
-- **Working example**: [axruntime_quickstart.py](../../../examples/axruntime/python/axruntime_quickstart.py) - ImageNet classification (350 lines)
+- **Working example**: [axruntime_quickstart.py](../../../examples/axruntime/python/axruntime_quickstart.py) - ImageNet classification (under 400 lines)
 - **Three functions**: `initialize_axelera()`, `run_inference()`, `cleanup_axelera()`
 - **Pattern to follow**: Shows exactly what to change for your model
 
 ## Prerequisites
 
-- Voyager SDK installed and activated (`source venv/bin/activate`)
-- Compiled model (`build/your-model/model.json`)
-    - In this example, use pre-compiled `ResNet-50` model: `axdownloadmodel resnet50-imagenet-coco`
-    - To use your own model, compile it first (see [Compiler CLI Guide](../../reference/compiler/compiler-cli.md)) and use the path `build/<pipeline-name>/<model-name>/<core_count>/model.json`
+- Voyager SDK installed and activated (`source venv_<version>/bin/activate`)
+- Compiled model (`build/<network-name>/<model-name>/<aipu-cores>/model.json`)
+    - In this example, download the pre-compiled ResNet-50 model with `axdownloadmodel resnet50-imagenet-onnx`; it lands at `build/resnet50-imagenet-onnx/resnet50-imagenet-onnx/1/model.json`
+    - To use your own model, compile it first (see [Compiler CLI Guide](../../reference/compiler/compiler-cli.md)) and point at the `model.json` it wrote; `deploy.py` writes it to the same `build/<network-name>/<model-name>/<aipu-cores>/` layout
 
 ---
 
@@ -29,9 +32,8 @@ This low-level API provides direct control over model loading, device management
 
 ```bash
 python examples/axruntime/python/axruntime_quickstart.py \
-    build/resnet50/model.json \
-    test_image.jpg \
-    --labels imagenet_labels.txt
+    build/resnet50-imagenet-onnx/resnet50-imagenet-onnx/1/model.json \
+    test_image.jpg
 ```
 
 ## Complete Example Flow
@@ -39,7 +41,7 @@ python examples/axruntime/python/axruntime_quickstart.py \
 ### With Axelera Integration
 ```python
 # STEP 1: Initialize once at startup
-input_info, output_infos = initialize_axelera("build/model.json", num_cores=4)
+input_info, output_infos = initialize_axelera("build/resnet50-imagenet-onnx/resnet50-imagenet-onnx/1/model.json", num_cores=4)
 
 try:
     # STEP 2: Process frames
@@ -52,6 +54,9 @@ finally:
     # STEP 3: Cleanup at shutdown
     cleanup_axelera()
 ```
+
+> [!NOTE]
+> `num_cores=4` is the AI core count of a Metis device; Europa has 8. Read it from the device rather than hard-coding it: `Context().list_devices()[0].subdevice_count`. The example script assumes Metis, with `--cores` defaulting to 4.
 
 ---
 
@@ -162,10 +167,10 @@ def cleanup_axelera():
 
 Open [axruntime_quickstart.py](../../../examples/axruntime/python/axruntime_quickstart.py) and modify two functions:
 
-**If you have your own pre- and postprocessing code already:** 
-- Preprocessing and postprocessing need quantization/depadding steps added for compatibility with the Axelera hardware- see how to do these steps in this example
+**If you have your own pre- and postprocessing code already:**
+- Preprocessing and postprocessing need quantization/depadding steps added for compatibility with the Axelera hardware - see how to do these steps in this example
 - You need to load your compiled model instead of the default model in this example
-  - The Axelera compiler created a folder for your model- point the model loading code in this example to the `model.json` file in that folder.
+  - The Axelera compiler created a folder for your model - point the model loading code in this example to the `model.json` file in that folder.
 
 
 ### 1. Preprocessing
@@ -212,7 +217,8 @@ def postprocess_imagenet(int8_output: np.ndarray, output_info: TensorInfo,
     # Depad and dequantize (KEEP THIS PATTERN)
     depadded = int8_output[tuple(slice(b, -e if e else None)
                                  for b, e in output_info.padding)]
-    depadded = depadded.squeeze()
+    # A submission repeats one image across the batch, so read the first.
+    depadded = depadded[0].reshape(-1)
     float_output = (depadded.astype(np.float32) - output_info.zero_point) * output_info.scale
 
     # Top-1 classification (CHANGE THIS for your model)

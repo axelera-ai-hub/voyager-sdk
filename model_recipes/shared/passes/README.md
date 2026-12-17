@@ -56,12 +56,13 @@ Most models need no pass at all.
 | `replace_focus_layer` | the build stops: the compiler cannot lower the Focus stem | Some YOLO models start by cutting the image into four half-size copies and stacking them before the first convolution. The pass folds that into the one convolution it is equivalent to. | `.onnx` | `axrelay` |
 | `gemm_to_conv` | the model builds and runs, with the last layer using a fraction of the matrix array | Some classifiers end in one large matrix multiply. Rewritten as convolutions the compiler can split across the array, the same arithmetic uses more of the chip. Skips itself on layers small enough not to matter. | `.onnx` | `axrelay` |
 | `disable_ceil_mode_in_avgpool` | the build stops: the codegen has no ceil-mode pooling window | Some models average-pool with a window that hangs off the edge of the feature map (`ceil_mode=True`). The pass clears the flag. | `.pt2` | `axrelay`, `axgraph` |
+| `upgrade_onnx_opset` | the build stops: the ONNX importer cannot convert an opset-11 MaxPool | Some ONNX files were exported at an old opset that the axgraph importer does not convert for every operator. The pass converts the graph to opset 12 and checks that it computes the same output. | `.onnx` | `axgraph` |
 
 This table is the whole list. A test fails if a file here has no row, or a row
 here has no file, so it cannot go stale as passes are added and retired.
 
 The "without it" column is the one to read first, because the passes are not
-all the same kind of thing. Two of these announce themselves by stopping your
+all the same kind of thing. Three of these announce themselves by stopping your
 build. `gemm_to_conv` does not: that model compiles, runs, and is simply slower
 than its arithmetic requires, which is a thing no error message will ever tell
 you. Two caveats on it, therefore: no model in the Axelera Model Zoo declares

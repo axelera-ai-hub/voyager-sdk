@@ -32,7 +32,7 @@ float32): measured ~0.1% vs the float64 recurrence, flat across chunks. Per-chun
 are stacked on a leading NC axis and precomputed by the host (q, kβ, kᵀ, vβ, q⊙exp g,
 kβ⊙exp g, k_decᵀ, decay_mask, nsl = -strict_lower·decay_mask, exp(g_last)).
 """
-from axelera.compiler.alto.axol import atomic
+from axelera.compiler.alto.axol import atomic, core
 from axelera.compiler.alto.axol.utils import to_tuple
 from axelera.compiler.alto.compiler.config import HardwareGeneration
 from axelera.compiler.alto.compiler.device import PWORD
@@ -442,8 +442,8 @@ class GatedDeltaNetChunkImcMulti(ScriptOp):
         absa = pointwise_lut(a, zc, self.abs_lut, self.one)  # |a|
         amax_a = self._rowmax(absa)  # (C, 1)
         inv_a = self._recip(amax_a, (c, 1))
-        sa = atomic.mul(amax_a, col127)  # absmax_a/127 (C, 1)
-        qa = atomic.mul(a, atomic.mul(inv_a, col127inv))  # a * 127/absmax_a
+        sa = core.mul(amax_a, col127)  # absmax_a/127 (C, 1)
+        qa = core.mul(a, core.mul(inv_a, col127inv))  # a * 127/absmax_a
         a_hi = A.alloc_buffer((c, nblk), i8, scope=A.L1)
         a_lo = A.alloc_buffer((c, nblk), i8, scope=A.L1)
         self._quant_resid(qa, False, a_hi, a_lo)
@@ -451,8 +451,8 @@ class GatedDeltaNetChunkImcMulti(ScriptOp):
         absb = pointwise_lut(b, zc, self.abs_lut, self.one)  # |b|
         amax_b = self._maxtree(absb)  # (1, nblk)
         inv_b = self._recip(amax_b, (1, nblk))
-        sb = atomic.mul(amax_b, row127)  # absmax_b/127 (1, nblk)
-        qb = atomic.mul(b, atomic.mul(inv_b, row127inv))
+        sb = core.mul(amax_b, row127)  # absmax_b/127 (1, nblk)
+        qb = core.mul(b, core.mul(inv_b, row127inv))
         b_hi = A.alloc_buffer((nblk, c), i8, scope=A.L1)
         b_lo = A.alloc_buffer((nblk, c), i8, scope=A.L1)
         self._quant_resid(qb, True, b_hi, b_lo)
@@ -465,7 +465,7 @@ class GatedDeltaNetChunkImcMulti(ScriptOp):
         self._mm_raw(a_hi, b_hi, o1)  # hi*hi
         self._mm_raw(a_lo, b_hi, o23)  # lo*hi (residual of a)
         self._mm_raw(a_hi, b_lo, o23, accumulate=True)  # += hi*lo (residual of b), in the mvm DPU
-        combined = atomic.add(o1, atomic.mul(o23, row256inv))  # o1 + (o2+o3)/256
+        combined = core.add(o1, core.mul(o23, row256inv))  # o1 + (o2+o3)/256
         atomic.copy(atomic.mul(atomic.mul(combined, sa), sb), output=out)  # * sa[m] * sb[n]
 
     def _ew(self, a, b, out, op) -> None:
@@ -511,7 +511,7 @@ class GatedDeltaNetChunkImcMulti(ScriptOp):
         rows = int(x.shape[0])
         while rows > 1:
             h = rows // 2
-            x = atomic.add(atomic.copy(x[0:h, :]), atomic.copy(x[h:rows, :]))
+            x = core.add(atomic.copy(x[0:h, :]), atomic.copy(x[h:rows, :]))
             rows = h
         return x
 

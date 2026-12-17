@@ -3,8 +3,9 @@
 """Run a compiled LFM2.5-VL artifact through the HuggingFace image-text-to-text API.
 
 The inference half of ``pipeline.build_artifacts`` (which the family entry drives through
-``shared/vl_entry.py``), and a worked example of the API a customer meets: the model class is Axelera's, everything above it -- the processor, the chat
-template, the sampling parameters, the streamer -- is stock transformers.
+``model_axscript/vlm/shared/entry.py``), and a worked example of the API a customer meets:
+the model class is Axelera's, and everything above it (the processor, the chat template, the
+sampling parameters, the streamer) is stock transformers.
 
     python -m model_axscript.llm.models.lfm2vl.lfm2vl_run --artifact-dir build/lfm2.5-vl-450m
     python -m model_axscript.llm.models.lfm2vl.lfm2vl_run --artifact-dir build/lfm2.5-vl-450m \\
@@ -27,9 +28,10 @@ picture (one dispatch each, never tiled) and labels it with its timestamp as ord
 prompt text. That is how Liquid presents video for this family, and multi-frame reasoning
 is a headline improvement in the 3B. What it is NOT: video-native temporal encoding, an
 audio track, or long-video handling. `--frames` defaults to EVERY frame in the clip and
-the context caps how many fit (7 x 256 tokens of 2048 on the 450M), so a clip longer than
-a few frames is refused until you say how to sample it -- deliberately, because silently
-keeping a handful would drop most of a clip without saying so.
+the context caps how many fit (6 x 256 tokens of 2048 on either size, with the default
+128-token answer), so a clip longer than a few frames is refused until you say how to
+sample it -- deliberately, because silently keeping a handful would drop most of a clip
+without saying so.
 
 Anywhere a picture is accepted it may be a local path or an http(s) URL; fetched media is
 cached in ``$AXELERA_IMAGE_CACHE`` (default ``~/.cache/axelera_images``).
@@ -48,6 +50,8 @@ import argparse
 import logging
 import sys
 import time
+
+from ....shared.decoding import decoding_line
 
 logger = logging.getLogger(__name__)
 
@@ -445,6 +449,7 @@ def main(argv=None) -> int:
         raise SystemExit("--frames only means something with --video")
 
     model = load(args)
+    print(decoding_line(model, sampling_kwargs(args)))
     if args.interactive:
         return interactive(model, args)
 

@@ -127,8 +127,7 @@ Track::apply_cmc(const Eigen::Matrix<float, 2, 3> &warp_matrix)
   }
 
   // Apply to mean
-  Eigen::VectorXf mean = kf_->get_state();
-  mean = rot_8x8 * mean;
+  Eigen::VectorXf mean = rot_8x8 * kf_->get_state();
   mean.head<2>() += trans;
   kf_->set_state(mean);
 

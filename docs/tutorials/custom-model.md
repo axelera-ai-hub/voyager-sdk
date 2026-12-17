@@ -4,6 +4,12 @@ title: "Custom Model Architecture"
 # Custom Model Architecture
 
 > [!WARNING]
+> **Deprecated:** the YAML pipeline flow (`deploy.py`, `inference.py`, YAML network files and
+> `InferenceStream`). Build new applications with the
+> [Pipeline Builder](../reference/pipeline-builder/README.md), starting from a Model Zoo recipe.
+> [Moving from YAML pipelines](../reference/pipeline-builder/README.md#moving-from-yaml-pipelines) gives the replacement for each step.
+
+> [!WARNING]
 > **Experimental**
 > This feature is in beta. Some parts of the workflow require implementing SDK-internal Python classes. API stability is not guaranteed between releases.
 
@@ -32,7 +38,7 @@ The SDK provides five extension points. You only implement the ones you need:
 |-----|-------------------|----------------|
 | `types.Model` | A deployable PyTorch or ONNX model class. Referenced in YAML `models` section. | `AxUltralyticsYOLO` |
 | `types.DataAdapter` | A dataset adapter: outputs images and ground truth in `AxTaskMeta` format. Referenced in YAML `datasets` section. | `ObjDataAdapter` |
-| `types.Evaluator` | Compares inference results against ground truth to compute accuracy metrics (e.g. mAP). Defined as a property of a `DataAdapter`. | `ObjectEvaluator` |
+| `types.Evaluator` | Compares inference results against ground truth to compute accuracy metrics (e.g., mAP). Defined as a property of a `DataAdapter`. | `ObjectEvaluator` |
 | `AxOperator` | A host-side pipeline element: pre-processing or post-processing (resize, normalize, etc.). | `Resize` |
 | `AxOperator` decoder | An `AxOperator` that converts raw model output tensors to `AxTaskMeta` metadata. Referenced in YAML `operators` section. | `YoloDecode` |
 
@@ -50,7 +56,7 @@ All components communicate through `AxTaskMeta` — the SDK's common metadata re
 
 > [!WARNING]
 > **Image operators are stripped during compilation**
-> The Axelera model compiler removes any image pre-processing operators from the source model definition before compiling for Metis hardware. You **must** specify those operations as pipeline operators in your YAML file. If you don't, the end-to-end pipeline will run without the preprocessing your model was trained with, silently producing incorrect results.
+> The Axelera model compiler removes any image pre-processing operators from the source model definition before compiling for the AIPU. You **must** specify those operations as pipeline operators in your YAML file. If you don't, the end-to-end pipeline will run without the preprocessing your model was trained with, silently producing incorrect results.
 
 
 ---

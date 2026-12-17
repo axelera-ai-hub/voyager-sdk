@@ -8,8 +8,9 @@ Command-line tools included with the Voyager SDK. Use these to run inference, co
 
 | Tool | What it does |
 |------|-------------|
-| [install.sh](install-sh.md) | **Removed.** Use `quick-start.sh` or the pip instructions instead. |
-| [axdevice](axdevice.md) | List connected Metis devices, show firmware versions, and manage device configuration. |
-| [inference.py](inference-py.md) | Run any model on Metis hardware. The primary everyday tool for inference, display, and benchmarking. |
-| [deploy.py](deploy-py.md) | Compile and deploy a model from a YAML definition. Used for custom weights and new architectures. |
+| [axdevice](axdevice.md) | List connected Axelera AI devices, show firmware versions, and manage device configuration. |
+| [axzoo](axzoo.md) | Find, build, run, evaluate and measure the models of the Axelera AI model zoo, from the `axelera-zoo` package. |
 | [axrunmodel](axrunmodel.md) | Run a compiled model directly against the AIPU to measure peak hardware throughput. Advanced benchmarking. |
+| [inference.py](inference-py.md) | \[deprecated\] Run a YAML pipeline model on an Axelera AI device, for inference, display, and benchmarking. Use `axzoo run`, `axzoo eval` and `axzoo benchmark` instead. |
+| [deploy.py](deploy-py.md) | \[deprecated\] Compile and deploy a model from a YAML definition. Use `axzoo build` instead. |
+| [axclvkinfo](axclvkinfo.md) | List the OpenCL and Vulkan devices on this host and mark the one the SDK uses by default for each. |

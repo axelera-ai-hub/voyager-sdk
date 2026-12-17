@@ -29,7 +29,7 @@
   - instance: axinferencenet
     name: inference-task0
     model: build/fruit-demo/yolov8lpose-coco-onnx/1/model.json
-    devices: metis-0:1:0
+    devices: metis-0-1-0
     double_buffer: true
     dmabuf_inputs: true
     dmabuf_outputs: true
@@ -49,7 +49,7 @@
   - instance: axinferencenet
     name: inference-task1
     model: build/fruit-demo/yolov8sseg-coco-onnx/1/model.json
-    devices: metis-0:1:0
+    devices: metis-0-1-0
     double_buffer: true
     dmabuf_inputs: true
     dmabuf_outputs: true
@@ -69,7 +69,7 @@
   - instance: axinferencenet
     name: inference-task2
     model: build/fruit-demo/yolov8s-fruit/1/model.json
-    devices: metis-0:1:0
+    devices: metis-0-1-0
     double_buffer: true
     dmabuf_inputs: true
     dmabuf_outputs: true

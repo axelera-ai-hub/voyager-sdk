@@ -23,10 +23,14 @@ parser is how a flag comes to exist on six models and be missing from the sevent
    the zoo config for this model declares: one model, one public id.
 2. **Configuration.** Fill in `make_config` with your family's config dataclass, including the
    run sizes this model has been MEASURED at. Widening that set is a measurement, never an
-   edit to make a build pass.
+   edit to make a build pass. If the model builds for one hardware generation only, declare
+   `SUPPORTED_GENERATIONS = ("EUROPA",)` (or `("OMEGA",)`) beside `MODEL_TAG`. The door then
+   refuses any other `--generation` up front. Leave it out to allow every generation.
+   If it loads only on a card with enough DDR, declare `REQUIRED_DEVICE_MEMORY_GIB = 64` (the size
+   `axdevice` prints beside the card); `run`, `benchmark` and `axzoo run` refuse a smaller card.
 3. **Seams.** Implement the seams your family's driver calls. Open
    `model_axscript/<family>/shared/entry.py` to see which ones that is and which verbs the
-   family honours; delete the seams it does not call. A genuinely NEW family also writes that
+   family honors; delete the seams it does not call. A genuinely NEW family also writes that
    file, declaring its `VERBS` and `OPTIONS`.
 4. **Run it.**
 

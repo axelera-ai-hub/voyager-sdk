@@ -105,6 +105,22 @@ def run_all_transformers(
         t(ops)
 
 
+def fused_resize_args(resize: operators.Resize) -> dict:
+    '''The Resize fields that a mega operator must carry over when it absorbs a Resize.
+
+    A mega operator rebuilds its own Resize, so anything not returned here is reset to the
+    Resize default. `interpolation` is deliberately excluded: the mega operators take no
+    interpolation field and run their own fixed filter, so a non-default mode is reported
+    rather than dropped in silence.
+    '''
+    if resize.interpolation is not operators.InterpolationMode.bilinear:
+        LOG.warning(
+            f"fused resize operators take no interpolation mode, so "
+            f"'{resize.interpolation.name}' is replaced by the fused operator's own filter"
+        )
+    return {f: getattr(resize, f) for f in operators.Resize.supported if f != 'interpolation'}
+
+
 @builtin
 @transformer(priority=5)
 def composite_expansion(composite: operators.preprocessing.CompositePreprocess):
@@ -118,11 +134,7 @@ def resize_and_convert_transform(resize: operators.Resize, convert: operators.Co
     '''Example mega operator to merge a resize and color convert. This should be used
     as the basis for a VAAPI mega operator.
     '''
-    if resize.size != 0:
-        width, height = resize.size, resize.size
-    else:
-        width, height = resize.width, resize.height
-    return [operators.mega.ResizeAndConvert(width=width, height=height, format=convert.format)]
+    return [operators.mega.ResizeAndConvert(**fused_resize_args(resize), format=convert.format)]
 
 
 @builtin
@@ -131,9 +143,7 @@ def cropped_resize_with_extra_crop(resize: operators.Resize, center_crop: operat
     '''Mega operator that replaces a resize and center crop.'''
     return [
         operators.mega.CroppedResizeWithExtraCrop(
-            width=resize.width,
-            height=resize.height,
-            size=resize.size,
+            **fused_resize_args(resize),
             hcrop=resize.effective_width - center_crop.width,
             vcrop=resize.effective_height - center_crop.height,
         )
@@ -229,9 +239,7 @@ def opencl_colorconvert_with_cameraundistort_and_resize(
                 distort_coefs=barrel.distort_coefs,
                 normalized=barrel.normalized,
                 format=convert.format.name.lower(),
-                width=resize.width,
-                height=resize.height,
-                size=resize.size,
+                **fused_resize_args(resize),
             )
         ]
     else:
@@ -277,9 +285,7 @@ def opencl_cropped_resize_with_extra_crop(
     '''Mega operator that replaces a resize and center crop with an OpenCL one.'''
     return [
         operators.mega.OpenCLCroppedResizeWithExtraCrop(
-            width=resize.width,
-            height=resize.height,
-            size=resize.size,
+            **fused_resize_args(resize),
             hcrop=resize.effective_width - center_crop.width,
             vcrop=resize.effective_height - center_crop.height,
         )
@@ -307,9 +313,7 @@ def opencl_cropped_resize_with_extra_crop_and_2norms(
     ):
         return [
             operators.mega.OpenCLCroppedResizeWithExtraCropAndNormalize(
-                width=resize.width,
-                height=resize.height,
-                size=resize.size,
+                **fused_resize_args(resize),
                 hcrop=resize.effective_width - center_crop.width,
                 vcrop=resize.effective_height - center_crop.height,
                 mean=norm2.mean,
@@ -341,9 +345,7 @@ def opencl_cc_cropped_resize_with_extra_crop_and_2norms(
     ):
         return [
             operators.mega.OpenCLColorConvertCroppedResizeWithExtraCropAndNormalize(
-                width=resize.width,
-                height=resize.height,
-                size=resize.size,
+                **fused_resize_args(resize),
                 hcrop=resize.effective_width - center_crop.width,
                 vcrop=resize.effective_height - center_crop.height,
                 mean=norm2.mean,
@@ -365,9 +367,7 @@ def opencl_cropped_resize_with_extra_crop_and_color_convert(
     return [
         operators.mega.OpenCLCroppedResizeWithExtraCropWithColor(
             format=convert.format.name.lower(),
-            width=resize.width,
-            height=resize.height,
-            size=resize.size,
+            **fused_resize_args(resize),
             hcrop=resize.effective_width - center_crop.width,
             vcrop=resize.effective_height - center_crop.height,
         )
@@ -380,9 +380,7 @@ def opencl_resize(color: operators.ConvertColorInput, resize: operators.Resize):
     '''Mega operator that replaces a resize with an OpenCL one.'''
     return [
         operators.mega.OpenCLResize(
-            width=resize.width,
-            height=resize.height,
-            size=resize.size,
+            **fused_resize_args(resize),
             input_color_format=color.format.name.lower(),
         )
     ]
@@ -427,9 +425,7 @@ def opencl_resize_cc_with_to_tensor(
         std = [x / 255.0 for x in _ensure_len3([1])]
         return [
             operators.mega.OpenCLResizeColorConverToTensorAndNormalize(
-                width=resize.width,
-                height=resize.height,
-                size=resize.size,
+                **fused_resize_args(resize),
                 mean=mean,
                 std=std,
                 format=color_convert.format,
@@ -458,9 +454,7 @@ def opencl_resize_cc_with_normalize(
         std = [x / 255.0 for x in norm.std_values]
         return [
             operators.mega.OpenCLResizeColorConverToTensorAndNormalize(
-                width=resize.width,
-                height=resize.height,
-                size=resize.size,
+                **fused_resize_args(resize),
                 mean=mean,
                 std=std,
                 format=color_convert.format,
@@ -488,9 +482,7 @@ def opencl_resize_with_normalize(
         std = [x / 255.0 for x in norm.std_values]
         return [
             operators.mega.OpenCLResizeColorConverToTensorAndNormalize(
-                width=resize.width,
-                height=resize.height,
-                size=resize.size,
+                **fused_resize_args(resize),
                 mean=mean,
                 std=std,
                 format=None,
@@ -520,9 +512,7 @@ def opencl_resize_cc_with_2norms(
     ):
         return [
             operators.mega.OpenCLResizeColorConverToTensorAndNormalize(
-                width=resize.width,
-                height=resize.height,
-                size=resize.size,
+                **fused_resize_args(resize),
                 mean=norm2.mean,
                 std=norm2.std,
                 format=color_convert.format,
@@ -551,9 +541,7 @@ def opencl_resize_with_2norms(
     ):
         return [
             operators.mega.OpenCLResizeColorConverToTensorAndNormalize(
-                width=resize.width,
-                height=resize.height,
-                size=resize.size,
+                **fused_resize_args(resize),
                 mean=norm2.mean,
                 std=norm2.std,
                 format=None,
@@ -768,8 +756,7 @@ def opencl_resize_cc_with_linear_scaling(
     ):
         return [
             operators.mega.OpenCLColorConvertResizeToTensorAndLinearScaling(
-                width=resize.width,
-                height=resize.height,
+                **fused_resize_args(resize),
                 mean=norm.mean,
                 shift=norm.shift,
                 format=color_convert.format.name.lower(),
@@ -795,8 +782,7 @@ def opencl_resize_with_linear_scaling(
     ):
         return [
             operators.mega.OpenCLResizeToTensorAndLinearScaling(
-                width=resize.width,
-                height=resize.height,
+                **fused_resize_args(resize),
                 mean=norm.mean,
                 shift=norm.shift,
             )

@@ -11,7 +11,7 @@ from . import custom_preprocessing, preprocessing
 from .. import config, gst_builder
 from .context import PipelineContext
 from .custom_preprocessing import get_output_format_spec
-from .utils import inspect_resize_status, add_alpha_channel
+from .utils import inspect_resize_status, add_alpha_channel, vulkan_option
 
 
 def _get_input_color_format(format: Union[str, types.ColorFormat]) -> str:
@@ -23,6 +23,7 @@ class ResizeAndConvert(preprocessing.CompositePreprocess):
     width: int = 0
     height: int = 0
     size: int = 0
+    half_pixel_centers: bool = False
     format: str = 'rgb2bgr'
 
     def _post_init(self):
@@ -32,6 +33,7 @@ class ResizeAndConvert(preprocessing.CompositePreprocess):
                     width=self.width,
                     height=self.height,
                     size=self.size,
+                    half_pixel_centers=self.half_pixel_centers,
                 ),
                 custom_preprocessing.ConvertColor(self.format),
             ]
@@ -62,7 +64,7 @@ class OpenCLPerspectiveTransform(preprocessing.CompositePreprocess):
         out = get_output_format_spec(self.format)
         gst.axtransform(
             lib='libtransform_perspective_cl.so',
-            options=f'matrix:{matrix}{out}',
+            options=f'matrix:{matrix}{out}' + vulkan_option(gst),
         )
 
 
@@ -93,7 +95,8 @@ class OpenCLBarrelDistortionCorrection(preprocessing.CompositePreprocess):
             lib='libtransform_barrelcorrect_cl.so',
             options=f'camera_props:{self.fx},{self.fy},{self.cx},{self.cy};'
             f'normalized_properties:{int(self.normalized)};'
-            f'distort_coefs:{",".join(str(coef) for coef in self.distort_coefs)}{out}',
+            f'distort_coefs:{",".join(str(coef) for coef in self.distort_coefs)}{out}'
+            + vulkan_option(gst),
         )
 
 
@@ -108,6 +111,7 @@ class OpenCLBarrelDistortionCorrectionResize(preprocessing.CompositePreprocess):
     width: int = 0
     height: int = 0
     size: int = 0
+    half_pixel_centers: bool = False
 
     def _post_init(self) -> None:
         self._enforce_member_type('format')
@@ -116,7 +120,12 @@ class OpenCLBarrelDistortionCorrectionResize(preprocessing.CompositePreprocess):
                 custom_preprocessing.CameraUndistort(
                     self.fx, self.fy, self.cx, self.cy, self.distort_coefs
                 ),
-                preprocessing.Resize(width=self.width, height=self.height, size=self.size),
+                preprocessing.Resize(
+                    width=self.width,
+                    height=self.height,
+                    size=self.size,
+                    half_pixel_centers=self.half_pixel_centers,
+                ),
                 custom_preprocessing.ConvertColorInput(self.format),
             ]
         )
@@ -135,7 +144,8 @@ class OpenCLBarrelDistortionCorrectionResize(preprocessing.CompositePreprocess):
             lib='libtransform_barrelcorrect_cl.so',
             options=f'camera_props:{self.fx},{self.fy},{self.cx},{self.cy};'
             f'normalized_properties:{int(self.normalized)};{ss}'
-            f'distort_coefs:{",".join(str(coef) for coef in self.distort_coefs)}{out}',
+            f'distort_coefs:{",".join(str(coef) for coef in self.distort_coefs)}{out}'
+            + vulkan_option(gst),
         )
 
 
@@ -178,7 +188,8 @@ class OpenCLPolar(preprocessing.CompositePreprocess):
             lib='libtransform_polar_cl.so',
             options=f'width:{self.width};height:{self.height};max_radius:{self.max_radius};'
             f'center_x:{self.center_x};center_y:{self.center_y};inverse:{int(self.inverse)};'
-            f'linear_polar:{int(self.linear_polar)};rotate180:{int(self.rotate180)}{out}',
+            f'linear_polar:{int(self.linear_polar)};rotate180:{int(self.rotate180)}{out}'
+            + vulkan_option(gst),
         )
 
 
@@ -186,6 +197,7 @@ class CroppedResizeWithExtraCrop(preprocessing.CompositePreprocess):
     width: int = 0
     height: int = 0
     size: int = 0
+    half_pixel_centers: bool = False
     hcrop: int = 0
     vcrop: int = 0
 
@@ -193,7 +205,12 @@ class CroppedResizeWithExtraCrop(preprocessing.CompositePreprocess):
         self._w, self._h = (self.width, self.height) if self.size == 0 else (self.size, self.size)
         self._set_operators(
             [
-                preprocessing.Resize(width=self.width, height=self.height, size=self.size),
+                preprocessing.Resize(
+                    width=self.width,
+                    height=self.height,
+                    size=self.size,
+                    half_pixel_centers=self.half_pixel_centers,
+                ),
                 preprocessing.CenterCrop(self._w - self.hcrop, self._h - self.vcrop),
             ]
         )
@@ -231,6 +248,7 @@ class OpenCLResize(preprocessing.CompositePreprocess):
     width: int = 0
     height: int = 0
     size: int = 0
+    half_pixel_centers: bool = False
     input_color_format: str = 'rgb'
 
     def _post_init(self) -> None:
@@ -242,6 +260,7 @@ class OpenCLResize(preprocessing.CompositePreprocess):
                     width=self.width,
                     height=self.height,
                     size=self.size,
+                    half_pixel_centers=self.half_pixel_centers,
                 ),
             ]
         )
@@ -250,7 +269,7 @@ class OpenCLResize(preprocessing.CompositePreprocess):
     def build_gst(self, gst: gst_builder.Builder, stream_idx: str):
         options = f'size:{self.size}' if self.size else f'width:{self.width};height:{self.height}'
         options += f';format:{add_alpha_channel(self.input_color_format)}'
-        gst.axtransform(lib="libtransform_resize_cl.so", options=options)
+        gst.axtransform(lib="libtransform_resize_cl.so", options=options + vulkan_option(gst))
 
 
 class OpenCLFaceAlign(preprocessing.CompositePreprocess):
@@ -308,7 +327,7 @@ class OpenCLFaceAlign(preprocessing.CompositePreprocess):
             f'template_keypoints_x:{",".join(map(str, self.template_keypoints_x))};'
             f'template_keypoints_y:{",".join(map(str, self.template_keypoints_y))};'
             f'use_self_normalizing:{int(self.use_self_normalizing)};'
-            f'format:{fmt}',
+            f'format:{fmt}' + vulkan_option(gst),
         )
 
 
@@ -316,6 +335,7 @@ class OpenCLCroppedResizeWithExtraCrop(preprocessing.CompositePreprocess):
     width: int = 0
     height: int = 0
     size: int = 0
+    half_pixel_centers: bool = False
     hcrop: int = 0
     vcrop: int = 0
 
@@ -323,7 +343,12 @@ class OpenCLCroppedResizeWithExtraCrop(preprocessing.CompositePreprocess):
         self._w, self._h = (self.width, self.height) if self.size == 0 else (self.size, self.size)
         self._set_operators(
             [
-                preprocessing.Resize(width=self.width, height=self.height, size=self.size),
+                preprocessing.Resize(
+                    width=self.width,
+                    height=self.height,
+                    size=self.size,
+                    half_pixel_centers=self.half_pixel_centers,
+                ),
                 preprocessing.CenterCrop(self._w - self.hcrop, self._h - self.vcrop),
             ]
         )
@@ -347,7 +372,7 @@ class OpenCLCroppedResizeWithExtraCrop(preprocessing.CompositePreprocess):
         )
         gst.axtransform(
             lib='libtransform_resize_cl.so',
-            options=(f'width:{cw};height:{ch};interpolation:2'),
+            options=(f'width:{cw};height:{ch};interpolation:2') + vulkan_option(gst),
         )
 
 
@@ -355,6 +380,7 @@ class OpenCLCroppedResizeWithExtraCropWithColor(preprocessing.CompositePreproces
     width: int = 0
     height: int = 0
     size: int = 0
+    half_pixel_centers: bool = False
     hcrop: int = 0
     vcrop: int = 0
     format: str = 'rgb'
@@ -364,7 +390,12 @@ class OpenCLCroppedResizeWithExtraCropWithColor(preprocessing.CompositePreproces
         self._set_operators(
             [
                 custom_preprocessing.ConvertColorInput(self.format),
-                preprocessing.Resize(width=self.width, height=self.height, size=self.size),
+                preprocessing.Resize(
+                    width=self.width,
+                    height=self.height,
+                    size=self.size,
+                    half_pixel_centers=self.half_pixel_centers,
+                ),
                 preprocessing.CenterCrop(self._w - self.hcrop, self._h - self.vcrop),
             ]
         )
@@ -384,7 +415,7 @@ class OpenCLCroppedResizeWithExtraCropWithColor(preprocessing.CompositePreproces
             ss = ''
         gst.axtransform(
             lib='libtransform_colorconvert_cl.so',
-            options=(f'format:{input_color_format}'),
+            options=(f'format:{input_color_format}') + vulkan_option(gst),
         )
         gst.axtransform(
             lib='libtransform_centrecropextra.so',
@@ -392,7 +423,8 @@ class OpenCLCroppedResizeWithExtraCropWithColor(preprocessing.CompositePreproces
         )
         gst.axtransform(
             lib='libtransform_resize_cl.so',
-            options=(f'width:{cw};height:{ch};format:{input_color_format};interpolation:2'),
+            options=(f'width:{cw};height:{ch};format:{input_color_format};interpolation:2')
+            + vulkan_option(gst),
         )
 
 
@@ -400,6 +432,7 @@ class OpenCLColorConvertCroppedResizeWithExtraCropAndNormalize(preprocessing.Com
     width: int = 0
     height: int = 0
     size: int = 0
+    half_pixel_centers: bool = False
     hcrop: int = 0
     vcrop: int = 0
     mean: str = '0'
@@ -411,7 +444,12 @@ class OpenCLColorConvertCroppedResizeWithExtraCropAndNormalize(preprocessing.Com
         self._set_operators(
             [
                 custom_preprocessing.ConvertColorInput(self.format),
-                preprocessing.Resize(width=self.width, height=self.height, size=self.size),
+                preprocessing.Resize(
+                    width=self.width,
+                    height=self.height,
+                    size=self.size,
+                    half_pixel_centers=self.half_pixel_centers,
+                ),
                 preprocessing.CenterCrop(self._w - self.hcrop, self._h - self.vcrop),
                 preprocessing.ToTensor(),
                 preprocessing.PermuteChannels(input_layout='NHWC', output_layout='NCHW'),
@@ -464,7 +502,8 @@ class OpenCLColorConvertCroppedResizeWithExtraCropAndNormalize(preprocessing.Com
         fmt = add_alpha_channel(self.format)
         gst.axtransform(
             lib='libtransform_resize_cl.so',
-            options=f'width:{cw};height:{ch};to_tensor:1;mean:{mean};std:{std};quant_scale:{float(scale[0])};quant_zeropoint:{float(zero[0])};format:{fmt};interpolation:2',
+            options=f'width:{cw};height:{ch};to_tensor:1;mean:{mean};std:{std};quant_scale:{float(scale[0])};quant_zeropoint:{float(zero[0])};format:{fmt};interpolation:2'
+            + vulkan_option(gst),
         )
 
 
@@ -472,6 +511,7 @@ class OpenCLCroppedResizeWithExtraCropAndNormalize(preprocessing.CompositePrepro
     width: int = 0
     height: int = 0
     size: int = 0
+    half_pixel_centers: bool = False
     hcrop: int = 0
     vcrop: int = 0
     mean: str = '0'
@@ -481,7 +521,12 @@ class OpenCLCroppedResizeWithExtraCropAndNormalize(preprocessing.CompositePrepro
         self._w, self._h = (self.width, self.height) if self.size == 0 else (self.size, self.size)
         self._set_operators(
             [
-                preprocessing.Resize(width=self.width, height=self.height, size=self.size),
+                preprocessing.Resize(
+                    width=self.width,
+                    height=self.height,
+                    size=self.size,
+                    half_pixel_centers=self.half_pixel_centers,
+                ),
                 preprocessing.CenterCrop(self._w - self.hcrop, self._h - self.vcrop),
                 preprocessing.ToTensor(),
                 preprocessing.PermuteChannels(input_layout='NHWC', output_layout='NCHW'),
@@ -533,7 +578,8 @@ class OpenCLCroppedResizeWithExtraCropAndNormalize(preprocessing.CompositePrepro
         )
         gst.axtransform(
             lib='libtransform_resize_cl.so',
-            options=f'width:{cw};height:{ch};to_tensor:1;mean:{mean};std:{std};quant_scale:{float(scale[0])};quant_zeropoint:{float(zero[0])};interpolation:2',
+            options=f'width:{cw};height:{ch};to_tensor:1;mean:{mean};std:{std};quant_scale:{float(scale[0])};quant_zeropoint:{float(zero[0])};interpolation:2'
+            + vulkan_option(gst),
         )
 
 
@@ -566,6 +612,7 @@ class OpenCLetterBoxColorConvert(preprocessing.CompositePreprocess):
             lib='libtransform_resize_cl.so',
             options=(
                 f'width:{self.width};height:{self.height};format:{format};padding:{self.pad_val};letterbox:1'
+                + vulkan_option(gst)
             ),
         )
 
@@ -574,6 +621,7 @@ class OpenCLResizeColorConverToTensorAndNormalize(preprocessing.CompositePreproc
     width: int = 0
     height: int = 0
     size: int = 0
+    half_pixel_centers: bool = False
     mean: str = '0'
     std: str = '1'
     format: str = 'rgba'
@@ -582,7 +630,12 @@ class OpenCLResizeColorConverToTensorAndNormalize(preprocessing.CompositePreproc
 
     def _post_init(self) -> None:
         ops = [
-            preprocessing.Resize(width=self.width, height=self.height, size=self.size),
+            preprocessing.Resize(
+                width=self.width,
+                height=self.height,
+                size=self.size,
+                half_pixel_centers=self.half_pixel_centers,
+            ),
             preprocessing.ToTensor(),
             preprocessing.PermuteChannels(input_layout='NHWC', output_layout='NCHW'),
             preprocessing.TypeCast(datatype='float32'),
@@ -625,12 +678,14 @@ class OpenCLResizeColorConverToTensorAndNormalize(preprocessing.CompositePreproc
         out = ''
         if self.format:
             out = f';format:{add_alpha_channel(self.format)}'
+        geometry = f'size:{self.size}' if self.size else f'width:{self.width};height:{self.height}'
         gst.axtransform(
             lib='libtransform_resize_cl.so',
             options=(
-                f'width:{self.width};height:{self.height};'
+                f'{geometry};'
                 + f'to_tensor:1;mean:{mean};std:{std};quant_scale:{float(scale[0])};quant_zeropoint:{float(zero[0])}'
                 + out
+                + vulkan_option(gst)
             ),
         )
 
@@ -639,6 +694,7 @@ class OpenCLResizeToTensorAndLinearScaling(preprocessing.CompositePreprocess):
     width: int = 0
     height: int = 0
     size: int = 0
+    half_pixel_centers: bool = False
     mean: str = '0'
     shift: str = '1'
     datatype: str = 'float32'
@@ -647,7 +703,12 @@ class OpenCLResizeToTensorAndLinearScaling(preprocessing.CompositePreprocess):
     def _post_init(self) -> None:
         self._set_operators(
             [
-                preprocessing.Resize(width=self.width, height=self.height, size=self.size),
+                preprocessing.Resize(
+                    width=self.width,
+                    height=self.height,
+                    size=self.size,
+                    half_pixel_centers=self.half_pixel_centers,
+                ),
                 preprocessing.ToTensor(),
                 preprocessing.PermuteChannels(input_layout='NHWC', output_layout='NCHW'),
                 preprocessing.TypeCast(datatype='float32'),
@@ -683,12 +744,10 @@ class OpenCLResizeToTensorAndLinearScaling(preprocessing.CompositePreprocess):
 
         mean = ",".join(map(str, m))
         std = ",".join(map(str, s))
+        geometry = f'size:{self.size}' if self.size else f'width:{self.width};height:{self.height}'
         gst.axtransform(
             lib='libtransform_resize_cl.so',
-            options=(
-                f'width:{self.width};height:{self.height};'
-                + f'to_tensor:1;mean:{mean};std:{std}{quant}'
-            ),
+            options=f'{geometry};to_tensor:1;mean:{mean};std:{std}{quant}' + vulkan_option(gst),
         )
 
 
@@ -696,6 +755,7 @@ class OpenCLColorConvertResizeToTensorAndLinearScaling(preprocessing.CompositePr
     width: int = 0
     height: int = 0
     size: int = 0
+    half_pixel_centers: bool = False
     mean: str = '0'
     shift: str = '1'
     format: str = 'rgb'
@@ -706,7 +766,12 @@ class OpenCLColorConvertResizeToTensorAndLinearScaling(preprocessing.CompositePr
         self._set_operators(
             [
                 custom_preprocessing.ConvertColorInput(self.format),
-                preprocessing.Resize(width=self.width, height=self.height, size=self.size),
+                preprocessing.Resize(
+                    width=self.width,
+                    height=self.height,
+                    size=self.size,
+                    half_pixel_centers=self.half_pixel_centers,
+                ),
                 preprocessing.ToTensor(),
                 preprocessing.PermuteChannels(input_layout='NHWC', output_layout='NCHW'),
                 preprocessing.TypeCast(datatype='float32'),
@@ -743,12 +808,11 @@ class OpenCLColorConvertResizeToTensorAndLinearScaling(preprocessing.CompositePr
         mean = ",".join(map(str, m))
         std = ",".join(map(str, s))
         fmt = add_alpha_channel(self.format)
+        geometry = f'size:{self.size}' if self.size else f'width:{self.width};height:{self.height}'
         gst.axtransform(
             lib='libtransform_resize_cl.so',
-            options=(
-                f'width:{self.width};height:{self.height};'
-                + f'to_tensor:1;mean:{mean};std:{std}{quant};format:{fmt}'
-            ),
+            options=f'{geometry};to_tensor:1;mean:{mean};std:{std}{quant};format:{fmt}'
+            + vulkan_option(gst),
         )
 
 
@@ -817,6 +881,7 @@ class OpenCLetterBoxColorConvertToTensorAndNormalize(preprocessing.CompositePrep
             options=(
                 f'width:{self.width};height:{self.height};padding:{self.pad_val};letterbox:1;scale_up:{int(self.scaleup)};'
                 + f'to_tensor:1;mean:{mean};std:{std};quant_scale:{float(scale[0])};quant_zeropoint:{float(zero[0])};format:{fmt}'
+                + vulkan_option(gst)
             ),
         )
 
@@ -883,6 +948,7 @@ class OpenCLetterBoxToTensorAndNormalize(preprocessing.CompositePreprocess):
             options=(
                 f'width:{self.width};height:{self.height};padding:{self.pad_val};letterbox:1;scale_up:{int(self.scaleup)};'
                 + f'to_tensor:1;mean:{mean};std:{std};quant_scale:{float(scale[0])};quant_zeropoint:{float(zero[0])}'
+                + vulkan_option(gst)
             ),
         )
 
@@ -959,6 +1025,7 @@ class OpenCLetterBoxColorConvertToTensorAndLinearScaling(preprocessing.Composite
                 f'width:{self.width};height:{self.height};padding:{self.pad_val};letterbox:1;scale_up:{int(self.scaleup)};'
                 + f'to_tensor:1;mean:{",".join(m)};std:{",".join(s)}{quant}'
                 + out
+                + vulkan_option(gst)
             ),
         )
 
@@ -1030,6 +1097,7 @@ class OpenCLetterBoxColorConvertToTensor(preprocessing.CompositePreprocess):
                 f'width:{self.width};height:{self.height};padding:{self.pad_val};letterbox:1;scale_up:{int(self.scaleup)};'
                 + f'to_tensor:1;mean:{mean};std:{std};quant_scale:{float(scale[0])};quant_zeropoint:{float(zero[0])};format:{fmt}'
                 + out
+                + vulkan_option(gst)
             ),
         )
 
@@ -1356,7 +1424,8 @@ class OpenCLToTensorAndNormalize(preprocessing.CompositePreprocess):
         std = ",".join(map(str, s))
         gst.axtransform(
             lib='libtransform_normalize_cl.so',
-            options=f'to_tensor:1;mean:{mean};std:{std};quant_scale:{float(scale[0])};quant_zeropoint:{float(zero[0])}',
+            options=f'to_tensor:1;mean:{mean};std:{std};quant_scale:{float(scale[0])};quant_zeropoint:{float(zero[0])}'
+            + vulkan_option(gst),
         )
 
 
@@ -1377,5 +1446,6 @@ class OpenCLVideoFlipAndColorConvert(preprocessing.CompositePreprocess):
         fmt = add_alpha_channel(self.format)
         gst.axtransform(
             lib="libtransform_colorconvert_cl.so",
-            options=f"format:{add_alpha_channel(fmt)};flip_method:{self.method.name.replace('_', '-')}",
+            options=f"format:{add_alpha_channel(fmt)};flip_method:{self.method.name.replace('_', '-')}"
+            + vulkan_option(gst),
         )

@@ -195,6 +195,7 @@ def estimate_l1_footprint(
     qkv_dtype: str = "int8x64",
     pword: int = None,  # type: ignore[assignment]
     mask_dtype: str | None = None,
+    per_tile_p_scale: bool = False,
 ) -> dict:
     """Predicted L1 footprint (bytes) of the sdpa_flash_europa resident buffers.
 
@@ -225,10 +226,10 @@ def estimate_l1_footprint(
         # Seq-resident per-row state -- O(seq_tile * kv_tile):
         "qk_port1": seq_tile * (kv_tile_blocks + 2) * f16,
         "quantized_scores": seq_tile * kv_tile_blocks * qkv,
-        "scores_stats": seq_tile * (kv_tile_blocks + 3) * f16,
+        "scores_stats": seq_tile * (kv_tile_blocks + 3 + int(per_tile_p_scale)) * f16,
         "ml_carry": seq_tile * 2 * f16,
         "query": seq_tile * head_dim_blocks * qkv,
-        "out_state": seq_tile * (dv_blocks + 1) * f32,
+        "out_state": seq_tile * (dv_blocks + 1 + int(per_tile_p_scale)) * f32,
         "consts": 3 * f32,
     }
     if mask_dtype is None:
@@ -266,6 +267,7 @@ def choose_tiles(
     max_kv_tile_blocks: int = _AUTOTILE_MAX_KV_BLOCKS,
     budget: int = _L1_BYTES,
     pword: int = None,  # type: ignore[assignment]
+    per_tile_p_scale: bool = False,
 ) -> tuple:
     """Pick ``(seq_tile, kv_tile_blocks)`` that **minimises the total tile count**
     (``n_seq_tiles * n_kv_tiles``) subject to the L1 budget and the op's divisibility
@@ -310,6 +312,7 @@ def choose_tiles(
                 qkv_dtype=qkv_dtype,
                 pword=pword,
                 mask_dtype=mask_dtype,
+                per_tile_p_scale=per_tile_p_scale,
             )
             if fp["total"] > budget:
                 continue
@@ -429,15 +432,23 @@ def _flash_qk_softmax(
     attention_weights_quantizer_zero_point: tir.BufferSlice,
     scale_const: tir.BufferSlice,
     zero_const: tir.BufferSlice,
+    round_const: tir.BufferSlice = None,
+    denominator_scale: tir.BufferSlice = None,
+    quantized_denominator: bool = False,
+    per_tile_p_scale: bool = False,
 ) -> None:
     # Branch-free online-softmax update -- no tile_idx (the carry init makes the first tile
     # fall out of the general recurrence; see the update comment below + implementation()).
-    # scores_stats is (seq, kv_tile_blocks + 3): [0:kvtb] = scaled (pre-int8) weights P,
-    # [kvtb]=m, [kvtb+1]=l, [kvtb+2]=alpha; ONE ODR writes the row, a later dpu_cast
-    # quantizes the P cols. qk_port1 = (seq, kvtb+2) f32: mask[0:kvtb] then m_old, l_old.
+    # scores_stats is (seq, kv_tile_blocks + 3 [+1]): [0:kvtb] = scaled (pre-int8) weights P,
+    # [kvtb]=m, [kvtb+1]=l, [kvtb+2]=alpha, and under per_tile_p_scale [kvtb+3]=beta; ONE ODR
+    # writes the row, a later dpu_cast quantizes the P cols. qk_port1 = (seq, kvtb+2) f32:
+    # mask[0:kvtb] then m_old, l_old.
     seq_len = query.shape[0]
     kv_tile_blocks = imc_k.shape[1]
     head_dim_blocks = imc_k.shape[0]
+    # Port 0 carries the query straight from L1, so the stream is the query's own dtype.
+    # Bound here: `str` is not callable inside the parsed `A.script()` region.
+    _qdtype = str(query.dtype)
 
     dq_scale = A.alloc_buffer(
         tuple([attention_scores_dequantizer_scale.shape[-1]]),
@@ -461,7 +472,7 @@ def _flash_qk_softmax(
     with A.script():
         for m in A.serial(seq_len):
             with A.Datapath(kind=A.DP_MVMEXE, id="flash_qk"):
-                ifd_stream = A.decl_stream(_F32)  # query activations (port 0, MVM)
+                ifd_stream = A.decl_stream(_qdtype)  # query activations (port 0, MVM)
                 port1_stream = A.decl_stream(_F16)  # mask + m_old + l_old (port 1, fused, f16)
                 matmul_stream = A.decl_stream("int32x64")
                 out_stream = A.decl_stream(_F16)  # packed [P|m|l|alpha] row -> scores_stats (f16)
@@ -474,8 +485,8 @@ def _flash_qk_softmax(
                         acc = A.mvm_accumulator()
                         A.reset_accumulator(acc)
                         for r in A.serial(0, head_dim_blocks):
-                            acc[0] += A.mvm_1x1(ifd_stream.pop(), imc_k[r, n])
-                        matmul_stream.push(acc[0])
+                            acc += A.mvm_1x1(ifd_stream.pop(), imc_k[r, n])
+                        matmul_stream.push(acc)
                 for c in A.serial(kv_tile_blocks + 2):
                     with A.IFD(num=1):
                         port1_stream.push(qk_port1[m, c])
@@ -489,6 +500,7 @@ def _flash_qk_softmax(
                     m_old = A.var(_F18)
                     l_old = A.var(_F18)
                     alpha = A.var(_F18)
+                    beta = A.var(_F18)
                     s_tile = A.var(_F18)
                     l_new = A.var(_F18)
 
@@ -530,31 +542,79 @@ def _flash_qk_softmax(
                     alpha = tir_ops.dpu_unary(aux[0], op=tir_ops.DPU_UNARY_OP.EXP2)
 
                     # P_j = exp(x - m_new) = EXP2(x - m_new); x - m_new <= 0.
+                    #
+                    # per_tile_p_scale subtracts the TILE max instead of the running max, so
+                    # P_j peaks at exactly 1.0 in every tile and spans the full int8 grid.
+                    # A tile whose own max sits well below the running max otherwise gets
+                    # quantized against a scale it never approaches, and everything under
+                    # half a step is lost -- which at long context is most tiles, since only
+                    # the tile holding the global max has tile_max == m_new. The contribution
+                    # is put back on the global scale by beta = exp(tile_max - m_new) <= 0,
+                    # structurally the same per-row rescale as alpha and computed the same
+                    # way (max() keeps the argument <= 0, so EXP2 needs no negation).
+                    if per_tile_p_scale:
+                        aux[0] = tile_max - m_new
+                        beta = tir_ops.dpu_unary(aux[0], op=tir_ops.DPU_UNARY_OP.EXP2)
                     for i in A.serial(0, kv_tile_blocks):
-                        x[i] = x[i] - m_new
+                        x[i] = x[i] - (tile_max if per_tile_p_scale else m_new)
                         y[i] = tir_ops.dpu_unary(x[i], op=tir_ops.DPU_UNARY_OP.EXP2)
 
-                    # Tile denom (rowsum P_j).
+                    # Tile denom (rowsum P_j) -- the RAW sum, unchanged default path.
                     s_tile = y[0]
                     for i in A.serial(1, kv_tile_blocks):
                         s_tile = s_tile + y[i]
                     s_tile = tir_ops.dpu_reduce(s_tile, operation=tir_ops.DPU_REDUCE_OP.ADD)
 
-                    # l_new = alpha*l_old + s_tile (uniform; tile 0 has l_old=0 -> l_new=s_tile).
-                    l_new = alpha * l_old  # one op per DPU statement
-                    l_new = l_new + s_tile
-
-                    # Scale P (int8 round/clip done later by atomic.dpu_cast) and emit the
-                    # packed row [P_0..P_{kvtb-1}, m_new, l_new, alpha] in ONE ODR.
+                    # Scale P onto the quant grid (int8 clip still done later by
+                    # atomic.dpu_cast).
                     for i in A.serial(kv_tile_blocks):
                         y[i] = y[i] * A.cast(w_q_scale[0], _F18)
                         y[i] = y[i] + A.cast(w_q_zp[0], _F18)
+
+                    if quantized_denominator:
+                        # ROUND on the DPU, then re-sum: the denominator must add exactly
+                        # the integers the P@V matmul multiplies. The numerator drops every
+                        # weight under half a step, so a denominator that keeps them makes
+                        # the lost mass a systematic bias rather than noise.
+                        #
+                        # The DPU has no round -- its unary set is
+                        # COS/EXP2/LOG2/NEG/RECIP/RSQRT/SIN/SQRT -- so this uses the float
+                        # magic-constant identity: adding 1.5*2^m for an m-bit mantissa
+                        # lands the value in the binade where ULP is exactly 1, discarding
+                        # the fraction, and subtracting restores the magnitude. float18 has
+                        # 10 explicit mantissa bits, so the constant is 1.5*2^10 and it is
+                        # exact over the [0,127] range P*127 occupies. NOT a multiply by C
+                        # then 1/C: float precision is RELATIVE, so that shifts the exponent
+                        # and rounds nothing (measured: 4% of values land on integers).
+                        for i in A.serial(kv_tile_blocks):
+                            y[i] = y[i] + A.cast(round_const[0], _F18)
+                            y[i] = y[i] - A.cast(round_const[0], _F18)
+                        s_tile = y[0]
+                        for i in A.serial(1, kv_tile_blocks):
+                            s_tile = s_tile + y[i]
+                        s_tile = tir_ops.dpu_reduce(s_tile, operation=tir_ops.DPU_REDUCE_OP.ADD)
+                        # One op per ROW: the sum is of integers, so bring it back to the
+                        # units l has always carried. normalize then needs no change.
+                        s_tile = s_tile * A.cast(denominator_scale[0], _F18)
+
+                    # l_new = alpha*l_old + s_tile (uniform; tile 0 has l_old=0 -> l_new=s_tile).
+                    # Under per_tile_p_scale s_tile is in the TILE's units, so it needs the
+                    # same beta the numerator gets -- after the quantized_denominator branch,
+                    # which rebuilds s_tile from the rounded integers.
+                    if per_tile_p_scale:
+                        s_tile = s_tile * beta
+                    l_new = alpha * l_old  # one op per DPU statement
+                    l_new = l_new + s_tile
+
+                    for i in A.serial(kv_tile_blocks):
                         out_stream.push(A.cast(y[i], _F16))
                     out_stream.push(A.cast(m_new, _F16))
                     out_stream.push(A.cast(l_new, _F16))
                     out_stream.push(A.cast(alpha, _F16))
+                    if per_tile_p_scale:
+                        out_stream.push(A.cast(beta, _F16))
 
-                for n in A.serial(kv_tile_blocks + 3):
+                for n in A.serial(kv_tile_blocks + (4 if per_tile_p_scale else 3)):
                     with A.ODR():
                         scores_stats[m, n] = out_stream.pop()
 
@@ -576,6 +636,16 @@ def _flash_pv_accumulate(
     seq_len = quantized_scores.shape[0]
     kv_tile_blocks = quantized_scores.shape[1]
     head_dim_blocks = imc_v.shape[1]  # dv blocks; out_state is (seq, dv+1), alpha @ col dv
+    # out_state carries one extra column under per_tile_p_scale: [O.. | alpha | beta].
+    # Both ride the SAME contiguous port-1 run, so this stays one address-generator pass.
+    n_state = int(out_state.shape[1]) - head_dim_blocks  # 1 = alpha only, 2 = alpha+beta
+    per_tile_p_scale = n_state > 1
+    # One dequant PWORD vector per output block gives PER-CHANNEL V scales, because a
+    # vector's lanes ARE channels. A single-block operand keeps the old per-tensor
+    # behaviour, so this is backward compatible on shape alone. V is co-dominant with P
+    # once the denominator is fixed, and per-channel is worth ~48% of the residual --
+    # per-HEAD buys nothing (+0.3%), the win is specifically at channel granularity.
+    per_channel_dq = int(attention_output_dequantizer_scale.shape[-1]) > 1
     output_dq = A.alloc_buffer(
         tuple([attention_output_dequantizer_scale.shape[-1]]),
         attention_output_dequantizer_scale.dtype,
@@ -597,22 +667,27 @@ def _flash_pv_accumulate(
                         acc = A.mvm_accumulator()
                         A.reset_accumulator(acc)
                         for r in A.serial(kv_tile_blocks):
-                            acc[0] += A.mvm_1x1(ifd_stream.pop(), imc_v[r, n])
-                        matmul_stream.push(acc[0])
-                for c in A.serial(head_dim_blocks + 1):
+                            acc += A.mvm_1x1(ifd_stream.pop(), imc_v[r, n])
+                        matmul_stream.push(acc)
+                for c in A.serial(head_dim_blocks + n_state):
                     with A.IFD(num=1):
                         ovec_stream.push(out_state[m, c])
                 with A.DPU():
-                    ov = A.array(_F18, head_dim_blocks + 1)  # O_old[0:dv], then alpha
+                    ov = A.array(_F18, head_dim_blocks + n_state)  # O_old[0:dv], alpha[, beta]
                     contrib = A.var(_F18)
                     o_new = A.var(_F18)
                     a_f = A.var(_F18)
-                    for c in A.serial(head_dim_blocks + 1):
+                    b_f = A.var(_F18)
+                    for c in A.serial(head_dim_blocks + n_state):
                         ov[c] = A.cast(ovec_stream.pop(), _F18)
                     a_f = ov[head_dim_blocks]  # alpha (=0 on tile 0 -> O = contrib)
+                    if per_tile_p_scale:
+                        b_f = ov[head_dim_blocks + 1]  # beta = exp(tile_max - m_new)
                     for n in A.serial(head_dim_blocks):
                         contrib = A.cast(matmul_stream.pop(), _F18)
-                        contrib = contrib * A.cast(output_dq[0], _F18)
+                        contrib = contrib * A.cast(output_dq[n if per_channel_dq else 0], _F18)
+                        if per_tile_p_scale:
+                            contrib = contrib * b_f  # tile units -> global units
                         o_new = a_f * ov[n]  # one op per DPU statement
                         o_new = o_new + contrib
                         dpu_stream.push(A.cast(o_new, _F32))
@@ -632,10 +707,13 @@ def _flash_normalize(
     newton_const: tir.BufferSlice,
     use_newton_raphson: bool,
     output_buffer: tir.BufferSlice,
+    per_tile_p_scale: bool = False,
 ) -> None:
     seq_len = out_state.shape[0]
     dv_blocks = out_state.shape[1]
-    l_col = int(scores_stats.shape[1]) - 2  # [P | m | l | alpha]
+    # [P | m | l | alpha] or [P | m | l | alpha | beta] -- l is always 2 past the P cols,
+    # so derive it from dv/out_state-independent geometry, not from the row width.
+    l_col = int(scores_stats.shape[1]) - (3 if per_tile_p_scale else 2)
     with A.script():
         for m, n in A.grid(seq_len, dv_blocks):
             with A.Datapath(core=None, id="flash_norm"):
@@ -724,6 +802,38 @@ class SDPAFlashEuropa(ScriptOp):
     use_newton_raphson = Arg(
         bool, default=False, kw=True, description="One Newton step after the RECIP."
     )
+    denominator_scale = Arg(
+        MetisTypes[tir.Buffer, "..."] | None,
+        default=None,
+        kw=True,
+        description="1 / attention_weights_quantizer_scale; required with "
+        "quantized_denominator. The denominator then sums INTEGERS (the "
+        "rounded P the matmul multiplies), and this brings the row sum back to "
+        "the units l has always carried, so normalize needs no change.",
+    )
+    per_tile_p_scale = Arg(
+        bool,
+        default=False,
+        kw=True,
+        description=(
+            "Quantize each KV tile's P against that TILE's row max instead of the running "
+            "max, so P spans the full int8 grid in every tile, and rescale the tile's "
+            "contribution by beta = exp(tile_max - m_new). Only the tile holding the global "
+            "max has tile_max == m_new, so without this most tiles are quantized against a "
+            "scale they never reach. Costs one DPU unary + one multiply per row per tile and "
+            "one extra column in scores_stats/out_state."
+        ),
+    )
+    quantized_denominator = Arg(
+        bool,
+        default=False,
+        kw=True,
+        description="Accumulate l from the QUANTIZED P rather than the raw one. The "
+        "numerator drops every weight below half a quant step while the "
+        "denominator keeps it, so the lost mass is a systematic downward bias; "
+        "summing the same values the MVM sees renormalises it away. Measured "
+        "4.6x at 32k decode. Needs denominator_scale.",
+    )
     scale = Arg(float, default=1.0, kw=True, description="Dot-product scaling factor.")
     kv_tile_blocks = Arg(
         int,
@@ -760,7 +870,7 @@ class SDPAFlashEuropa(ScriptOp):
         MetisTypes[tir.Buffer, "..."] | None,
         default=None,
         kw=True,
-        description="(seq_q, 2) float32 per-query-row causal-mask coefficients "
+        description="(1, seq_q, 2) float32 per-query-row causal-mask coefficients "
         "[-PWORD*(querypos//PWORD), querypos%PWORD] -- i.e. the absolute query positions in the "
         "split form the in-DPU synthesis needs. Deliberately INDEPENDENT of the (seq_tile, "
         "kv_tile) choice, so a caller need not mirror the op's auto-tiling: the per-KV-tile part "
@@ -811,6 +921,14 @@ class SDPAFlashEuropa(ScriptOp):
 
     # ------------------------------------------------------------------ #
     def implementation(self) -> None:
+        quantized_denominator = bool(self.quantized_denominator)
+        per_tile_p_scale = bool(self.per_tile_p_scale)
+        if quantized_denominator and self.denominator_scale is None:
+            raise ValueError(
+                "quantized_denominator needs denominator_scale = 1 / "
+                "attention_weights_quantizer_scale: the denominator sums INTEGERS, and "
+                "this brings it back to the units l has always been in"
+            )
         query = self.query
         key = self.key
         value = self.value
@@ -861,6 +979,7 @@ class SDPAFlashEuropa(ScriptOp):
                 dv_blocks=dv_blocks,
                 qkv_dtype=str(query.dtype),
                 mask_dtype=None if synthesise_mask else str(self.attention_mask.dtype),
+                per_tile_p_scale=per_tile_p_scale,
             )
             _logger.info(
                 "sdpa_flash_europa auto-tiled: seq_tile=%d, kv_tile_blocks=%d (seq_len=%d, context_len=%d)",
@@ -980,6 +1099,7 @@ class SDPAFlashEuropa(ScriptOp):
             dv_blocks=dv_blocks,
             qkv_dtype=str(query.dtype),
             mask_dtype=None if synthesise_mask else str(self.attention_mask.dtype),
+            per_tile_p_scale=per_tile_p_scale,
         )
         _logger.info(
             "sdpa_flash_europa L1 footprint: %.2f MB / %.2f MB (seq_tile=%d, kv_tile_blocks=%d)",
@@ -1121,17 +1241,41 @@ class SDPAFlashEuropa(ScriptOp):
             quantized_scores_tile = A.alloc_buffer(
                 (seq_tile, kv_tile_blocks), "int8x64", scope=A.L1
             )
-            scores_stats_tile = A.alloc_buffer((seq_tile, kv_tile_blocks + 3), _F16, scope=A.L1)
+            _n_stats = kv_tile_blocks + 3 + int(per_tile_p_scale)  # [P|m|l|alpha[|beta]]
+            scores_stats_tile = A.alloc_buffer((seq_tile, _n_stats), _F16, scope=A.L1)
             ml_carry = A.alloc_buffer((seq_tile, 2), _F16, scope=A.L1)
             query_l1 = A.alloc_buffer((seq_tile, head_dim_blocks), dtype=query.dtype, scope=A.L1)
-            out_state = A.alloc_buffer((seq_tile, dv_blocks + 1), _F32, scope=A.L1)
+            _n_ostate = dv_blocks + 1 + int(per_tile_p_scale)  # [O..|alpha[|beta]]
+            out_state = A.alloc_buffer((seq_tile, _n_ostate), _F32, scope=A.L1)
             scale_const_l1 = A.alloc_buffer((1,), _F32, scope=A.L1)
+            # 1.5 * 2^10 for float18's 10 explicit mantissa bits -- see _flash_qk_softmax.
+            round_const_ddr = A.alloc_constant(
+                np.full((1, PWORD), 1.5 * 2.0**10, dtype="float32"), dtype=_F32
+            )
+            round_const_l1 = A.alloc_buffer((1,), _F32, scope=A.L1)
+            den_scale_l1 = A.alloc_buffer((1,), _F32, scope=A.L1)
             newton_const_l1 = A.alloc_buffer((1,), _F32, scope=A.L1)
             zero_const_l1 = A.alloc_buffer((1,), _F32, scope=A.L1)
 
             with A.serial(batch_size) as batch:
                 atomic.copy(scale_const_ddr, output=scale_const_l1)
                 atomic.copy(newton_const_ddr, output=newton_const_l1)
+                atomic.copy(round_const_ddr, output=round_const_l1)
+                # DPU constants must come from L1, not straight off a DDR operand -- and
+                # through a 1-D view of it, the way _flash_pv_accumulate reads output_dq.
+                atomic.copy(
+                    (
+                        A.alloc_buffer(
+                            tuple([self.denominator_scale.shape[-1]]),
+                            self.denominator_scale.dtype,
+                            scope=self.denominator_scale.scope(),
+                            data=self.denominator_scale.buffer.data,
+                        )
+                        if quantized_denominator
+                        else zero_const_ddr
+                    ),
+                    output=den_scale_l1,
+                )
                 atomic.copy(zero_const_ddr, output=zero_const_l1)
 
                 with A.serial(h_hi - h_lo) as head_local:
@@ -1164,7 +1308,7 @@ class SDPAFlashEuropa(ScriptOp):
                         # and alpha = exp(m_old - m_new) ~ 0 multiplies only the (zero) O_old / l_old.
                         # -BIG must be below any possible tile row-max (the mask fill is -10000), so
                         # -30000 is safe; it is exact enough in f16 (precision is irrelevant here).
-                        atomic.full((seq_tile, dv_blocks + 1), 0.0, output=out_state)
+                        atomic.full((seq_tile, _n_ostate), 0.0, output=out_state)
                         atomic.copy(ml_init_ddr, output=ml_carry)
 
                         with A.serial(n_kv_tiles) as t:
@@ -1266,6 +1410,10 @@ class SDPAFlashEuropa(ScriptOp):
                                 ),
                                 scale_const=scale_const_l1,
                                 zero_const=zero_const_l1,
+                                round_const=round_const_l1,
+                                denominator_scale=den_scale_l1,
+                                quantized_denominator=quantized_denominator,
+                                per_tile_p_scale=per_tile_p_scale,
                             )
                             # Quantize the P columns of the packed stats buffer to int8.
                             atomic.dpu_cast(
@@ -1275,8 +1423,14 @@ class SDPAFlashEuropa(ScriptOp):
                             # datapath can read O_old + alpha as a single fused port-1 stream.
                             # DPU (dpu_cast), not atomic.copy: it's a strided 1-col write.
                             atomic.dpu_cast(
-                                scores_stats_tile[:, kv_tile_blocks + 2 : kv_tile_blocks + 3],
-                                out_state[:, dv_blocks : dv_blocks + 1],
+                                scores_stats_tile[
+                                    :,
+                                    kv_tile_blocks
+                                    + 2 : kv_tile_blocks
+                                    + 2
+                                    + (2 if per_tile_p_scale else 1),
+                                ],
+                                out_state[:, dv_blocks:_n_ostate],
                             )
                             # 2: P@V matmul-accumulate -> O_new = alpha*O_old + (P@V)*output_dq.
                             atomic.load_imc(value_tile_l1, imc_v)
@@ -1310,6 +1464,7 @@ class SDPAFlashEuropa(ScriptOp):
                             newton_const=newton_const_l1,
                             use_newton_raphson=use_newton_raphson,
                             output_buffer=out_dst,
+                            per_tile_p_scale=per_tile_p_scale,
                         )
 
         if len(core_ids) > 1:
@@ -1371,6 +1526,7 @@ class SDPAFlashEuropa(ScriptOp):
                 int(key.shape[2]),
                 head_dim_blocks=int(key.shape[3]),
                 dv_blocks=int(output.shape[-1]),
+                per_tile_p_scale=bool(self.per_tile_p_scale),
                 # Lane-QUALIFIED dtype ("int8x64", not "int8"): here `query` is a numpy array
                 # whose lanes are a separate trailing axis, so a bare str(dtype) under-counts
                 # every q/k/v buffer by the lane count (64x) and can pick a kv tile the device
@@ -1404,7 +1560,7 @@ class SDPAFlashEuropa(ScriptOp):
                 _qpos = (context_len - _seq_q) + np.arange(_seq_q)
             else:
                 # [-PWORD*(pos//PWORD), pos%PWORD] per row, lanes broadcast -> recover pos.
-                _p = np.asarray(self.mask_query_positions)
+                _p = np.asarray(self.mask_query_positions).reshape(-1, 2, PWORD)
                 _qpos = (-_p[:, 0, 0] + _p[:, 1, 0]).astype(np.int64)
             _keys = np.arange(context_len)
             # -10000 unscaled: emulate applies log2(e) at the exp call (apply_exp), so its
@@ -1432,7 +1588,10 @@ class SDPAFlashEuropa(ScriptOp):
         dq_f18 = emu.rf18(_vec(self.attention_scores_dequantizer_scale)[0])
         q_scale_f18 = emu.rf18(_vec(self.attention_weights_quantizer_scale)[0])
         q_zp_f18 = emu.rf18(_vec(self.attention_weights_quantizer_zero_point)[0])
-        out_dq_f18 = emu.rf18(_vec(self.attention_output_dequantizer_scale)[0])
+        _out_dq_vec = _vec(self.attention_output_dequantizer_scale)
+        # Per-channel when the operand carries more than one PWORD block; broadcasts over
+        # the (seq, dv) contribution either way.
+        out_dq_f18 = emu.rf18(_out_dq_vec if _out_dq_vec.size > 1 else _out_dq_vec[0])
         scale_f18 = emu.rf18(scale)
 
         def apply_exp(arr):
@@ -1474,13 +1633,34 @@ class SDPAFlashEuropa(ScriptOp):
                     else:
                         m_new = np.maximum(m_run, tile_max)
                         alpha = apply_exp(emu.rf18(m_run - m_new))  # exp(m_old - m_new), (seq,1)
-                    p = apply_exp(emu.rf18(s - m_new))  # exp(s - m_new), (seq, tile)
-                    s_outer = _reduce_add_f18(p.reshape(p.shape[0:-1] + (-1, PWORD)), axis=(-2,))
-                    s_tile = _reduce_adder_tree(s_outer, axis=-1).squeeze(-1)  # (seq, 1)
+                    # per_tile_p_scale: quantize against the TILE max so P peaks at 1.0 in
+                    # every tile, then put the contribution back on the global scale with
+                    # beta = exp(tile_max - m_new). On tile 0 m_new == tile_max, so beta == 1
+                    # and the two paths coincide -- matching the device, where the branch-free
+                    # carry init makes tile 0 fall out of the same recurrence.
+                    _ptps = bool(self.per_tile_p_scale)
+                    p = apply_exp(emu.rf18(s - (tile_max if _ptps else m_new)))
+                    beta = apply_exp(emu.rf18(tile_max - m_new)) if _ptps else None
                     pq = emu.round_clip_cast(emu.rf18(emu.rf18(p * q_scale_f18) + q_zp_f18))
+                    # The denominator must sum the SAME values the MVM multiplies, or the
+                    # mass the numerator rounded away is never renormalised out and shows
+                    # up as a systematic downward bias. Mirrors the device exactly: the
+                    # adder tree reduces the ROUNDED integers, and one multiply per ROW
+                    # brings the sum back to P units.
+                    den = pq.astype(np.float32) if bool(self.quantized_denominator) else p
+                    s_outer = _reduce_add_f18(
+                        den.reshape(den.shape[0:-1] + (-1, PWORD)), axis=(-2,)
+                    )
+                    s_tile = _reduce_adder_tree(s_outer, axis=-1).squeeze(-1)  # (seq, 1)
+                    if bool(self.quantized_denominator):
+                        s_tile = emu.rf18(s_tile * emu.rf18(_vec(self.denominator_scale)[0]))
+                    if _ptps:
+                        s_tile = emu.rf18(s_tile * beta)
                     contrib = emu.rf18(
                         emu.rf18(pq.astype("int32") @ v_h[g0:g1].astype("int32")) * out_dq_f18
                     )
+                    if _ptps:  # device order: dequant first, then the tile rescale
+                        contrib = emu.rf18(contrib * beta)
                     if t == 0:
                         l_run = s_tile
                         o_run = contrib

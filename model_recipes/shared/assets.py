@@ -83,12 +83,11 @@ def _fetch_http(url: str, partial: Path, dest: Path) -> None:
 
 
 def _fetch_s3(url: str, partial: Path, dest: Path) -> None:
-    """Download an `s3://bucket/key` asset with boto3 -- the internal SoT bucket.
+    """Download an `s3://bucket/key` asset with boto3, from the bucket AXZOO_ENDPOINT names.
 
     Mirrors the zoo's own `_download.py` S3 downloader: same bucket/key parse,
-    same boto3-missing guidance, same not-published framing (a pending/validated
-    model whose weight was never pushed to SoT is a publish gap, not a
-    customer-facing 404).
+    same boto3-missing guidance, and a missing or forbidden key is reported as an
+    absent weight with the endpoint that was asked, not as a raw boto3 error.
     """
     try:
         import boto3
@@ -111,10 +110,9 @@ def _fetch_s3(url: str, partial: Path, dest: Path) -> None:
             code = str(error.response.get('Error', {}).get('Code', ''))
         if code in ('403', '404', 'NoSuchKey', 'NoSuchBucket', 'AccessDenied'):
             raise FileNotFoundError(
-                f'Weight not found in the SoT bucket at {url}; it may not be published yet.\n'
-                f'  A pending/validated model must have its source weight published to SoT.\n'
-                f'  Publish it once (engineer): axzoo export <config> --publish\n'
-                f'  Expected cache path: {dest}.'
+                f'Weight not found or not readable at {url}; it may not be published yet.\n'
+                f'  Point AXZOO_ENDPOINT at a location that holds it, or place the file\n'
+                f'  at the expected cache path: {dest}.'
             ) from None
         raise
 
@@ -179,19 +177,3 @@ def preprocessed(path: Path, preprocess):
 def preprocessed_samples(paths, preprocess):
     """Yield every image in `paths` preprocessed, one at a time."""
     return (preprocessed(path, preprocess) for path in paths)
-
-
-def torch_loader(paths, preprocess, batch_size: int):
-    """A torch DataLoader over `paths`, opening one image at a time.
-
-    Torch is imported here rather than at module scope: only the axgraph build
-    path calls this, and the axrelay path must not need torch installed.
-    """
-    import torch
-
-    def collate(batch_paths):
-        return torch.stack([torch.as_tensor(preprocessed(p, preprocess)) for p in batch_paths])
-
-    return torch.utils.data.DataLoader(
-        list(paths), batch_size=batch_size, shuffle=False, collate_fn=collate
-    )

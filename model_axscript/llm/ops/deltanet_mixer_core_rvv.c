@@ -21,12 +21,10 @@
 //
 //     q, k         (bh, dk)     f32  -- raw (NOT pre-normalized) query/key
 //     v            (bh, dv)     f32
-//     a, b         (bh, PWORD)  f32  -- in_proj_a / in_proj_b, one row per head
-//     pos_a        (bh, PWORD)  f32
-//     dt_bias      (bh, PWORD)  f32
+//     a, b, pos_a, dt_bias  (1, PWORD) f32  -- lane-packed gates: head h at lane gate_lo + h
 //     z            (bh, dv)     f32  -- gate for the gated RMSNorm tail
 //     gnorm_weight (1, dv)      f32  -- shared across heads
-//     state        (bh, dk, dv) f32  -- updated in place
+//     state        (heads, dk, dv) f32  -- heads [head, head + heads), updated in place
 //     qn, kn       (bh, dk)     f32  -- L1 scratch: normalized q/k
 //     ot           (bh, dv)     f32  -- L1 scratch: step readout, pre-gating
 //     out          (bh, dv)     f32
@@ -75,37 +73,30 @@ rvv_deltanet_mixer_core(cfunc_ctx_t *ctx)
   float k_scale = ax_bits_to_f32((uint32_t) ctx->api->get_uint64_arg(ctx, 15));
   float l2norm_eps = ax_bits_to_f32((uint32_t) ctx->api->get_uint64_arg(ctx, 16));
   float gnorm_eps = ax_bits_to_f32((uint32_t) ctx->api->get_uint64_arg(ctx, 17));
+  // a/b/pos_a/dt_bias are raw lane-packed words: head h of this band is lane gate_lo + h.
+  uint64_t gate_lo = ctx->api->get_uint64_arg(ctx, 18);
+  // state holds this call's heads only; q/k/v/z/qn/kn/ot/out rows start at `head`.
+  uint64_t head = ctx->api->get_uint64_arg(ctx, 19);
 
-  uint64_t heads = (uint64_t) q.shape[q.ndim - 2];
+  uint64_t heads = (uint64_t) state.shape[state.ndim - 3];
   uint64_t dk = (uint64_t) q.shape[q.ndim - 1];
   uint64_t dv = (uint64_t) v.shape[v.ndim - 1];
-  uint64_t gstride = (uint64_t) a.shape[a.ndim - 1];
 
-  dcache_invalidate_buffer(q.data, (size_t) (heads * dk * sizeof(float)));
-  dcache_invalidate_buffer(k.data, (size_t) (heads * dk * sizeof(float)));
-  dcache_invalidate_buffer(v.data, (size_t) (heads * dv * sizeof(float)));
-  dcache_invalidate_buffer(a.data, (size_t) (heads * gstride * sizeof(float)));
-  dcache_invalidate_buffer(b.data, (size_t) (heads * gstride * sizeof(float)));
-  dcache_invalidate_buffer(pos_a.data, (size_t) (heads * gstride * sizeof(float)));
-  dcache_invalidate_buffer(dt_bias.data, (size_t) (heads * gstride * sizeof(float)));
-  dcache_invalidate_buffer(z.data, (size_t) (heads * dv * sizeof(float)));
-  dcache_invalidate_buffer(gnorm_weight.data, (size_t) (dv * sizeof(float)));
-  dcache_invalidate_buffer(state.data, (size_t) (heads * dk * dv * sizeof(float)));
-
-  const float *qd = (const float *) q.data;
-  const float *kd = (const float *) k.data;
-  const float *vd = (const float *) v.data;
-  const float *zd = (const float *) z.data;
+  // No per-buffer invalidate: kernel_source's wrapper evicted the whole D$ on entry.
+  const float *qd = (const float *) q.data + head * dk;
+  const float *kd = (const float *) k.data + head * dk;
+  const float *vd = (const float *) v.data + head * dv;
+  const float *zd = (const float *) z.data + head * dv;
   const float *gw = (const float *) gnorm_weight.data;
   float *sd = (float *) state.data;
-  float *qnd = (float *) qn.data;
-  float *knd = (float *) kn.data;
-  float *otd = (float *) ot.data;
-  float *od = (float *) out.data;
-  const float *ag = (const float *) a.data;
-  const float *bg = (const float *) b.data;
-  const float *pg = (const float *) pos_a.data;
-  const float *dg = (const float *) dt_bias.data;
+  float *qnd = (float *) qn.data + head * dk;
+  float *knd = (float *) kn.data + head * dk;
+  float *otd = (float *) ot.data + head * dv;
+  float *od = (float *) out.data + head * dv;
+  const float *ag = (const float *) a.data + gate_lo;
+  const float *bg = (const float *) b.data + gate_lo;
+  const float *pg = (const float *) pos_a.data + gate_lo;
+  const float *dg = (const float *) dt_bias.data + gate_lo;
 
   for (uint64_t h = 0; h < heads; h++) {
     const float *qh = qd + h * dk;
@@ -131,54 +122,60 @@ rvv_deltanet_mixer_core(cfunc_ctx_t *ctx)
     }
 
     // -- gated delta step (deltanet_step_rvv.c's algebra, using qnh/knh) --
-    size_t vl1 = __riscv_vsetvl_e32m8(1);
-    float al = __riscv_vfmv_f_s_f32m8_f32(ax_vexp_f32m8(
-        __riscv_vfneg_v_f32m8(
-            __riscv_vfmul_vv_f32m8(__riscv_vle32_v_f32m8(pg + h * gstride, vl1),
-                ax_vsoftplus_f32m8(__riscv_vfadd_vv_f32m8(__riscv_vle32_v_f32m8(ag + h * gstride, vl1),
-                                       __riscv_vle32_v_f32m8(dg + h * gstride, vl1), vl1),
+    // m1: each of these is a SINGLE value, and at m8 the exp/softplus/sigmoid
+    // chains spilled eight-register groups to compute it. See _rvv_prelude.c.
+    size_t vl1 = __riscv_vsetvl_e32m1(1);
+    float al = __riscv_vfmv_f_s_f32m1_f32(ax_vexp_f32m1(
+        __riscv_vfneg_v_f32m1(
+            __riscv_vfmul_vv_f32m1(__riscv_vle32_v_f32m1(pg + h, vl1),
+                ax_vsoftplus_f32m1(__riscv_vfadd_vv_f32m1(__riscv_vle32_v_f32m1(ag + h, vl1),
+                                       __riscv_vle32_v_f32m1(dg + h, vl1), vl1),
                     vl1),
                 vl1),
             vl1),
         vl1));
-    float be = __riscv_vfmv_f_s_f32m8_f32(
-        ax_vsigmoid_f32m8(__riscv_vle32_v_f32m8(bg + h * gstride, vl1), vl1));
+    float be = __riscv_vfmv_f_s_f32m1_f32(
+        ax_vsigmoid_f32m1(__riscv_vle32_v_f32m1(bg + h, vl1), vl1));
 
     float qk = ax_dot_m1(qnh, knh, dk);
 
+    // dv = 128 is one m1 register; m8 keeps the loop dv-generic.
     for (uint64_t c = 0; c < dv;) {
-      size_t vl = __riscv_vsetvl_e32m1(dv - c);
-      vfloat32m1_t ks = __riscv_vfmv_v_f_f32m1(0.0f, vl);
-      vfloat32m1_t qs = __riscv_vfmv_v_f_f32m1(0.0f, vl);
+      size_t vl = __riscv_vsetvl_e32m8(dv - c);
+      vfloat32m8_t ks = __riscv_vfmv_v_f_f32m8(0.0f, vl);
+      vfloat32m8_t qs = __riscv_vfmv_v_f_f32m8(0.0f, vl);
       for (uint64_t i = 0; i < dk; i++) {
-        vfloat32m1_t sr = __riscv_vle32_v_f32m1(sh + i * dv + c, vl);
-        ks = __riscv_vfmacc_vf_f32m1(ks, knh[i], sr, vl);
-        qs = __riscv_vfmacc_vf_f32m1(qs, qnh[i], sr, vl);
+        vfloat32m8_t sr = __riscv_vle32_v_f32m8(sh + i * dv + c, vl);
+        ks = __riscv_vfmacc_vf_f32m8(ks, knh[i], sr, vl);
+        qs = __riscv_vfmacc_vf_f32m8(qs, qnh[i], sr, vl);
       }
-      vfloat32m1_t vn = __riscv_vfmul_vf_f32m1(
-          __riscv_vfnmsac_vf_f32m1(__riscv_vle32_v_f32m1(vh + c, vl), al, ks, vl), be, vl);
-      __riscv_vse32_v_f32m1(oth + c,
-          __riscv_vfmacc_vf_f32m1(__riscv_vfmul_vf_f32m1(qs, al, vl), qk, vn, vl), vl);
+      vfloat32m8_t vn = __riscv_vfmul_vf_f32m8(
+          __riscv_vfnmsac_vf_f32m8(__riscv_vle32_v_f32m8(vh + c, vl), al, ks, vl), be, vl);
+      __riscv_vse32_v_f32m8(oth + c,
+          __riscv_vfmacc_vf_f32m8(__riscv_vfmul_vf_f32m8(qs, al, vl), qk, vn, vl), vl);
       for (uint64_t i = 0; i < dk; i++) {
-        vfloat32m1_t sr = __riscv_vle32_v_f32m1(sh + i * dv + c, vl);
-        __riscv_vse32_v_f32m1(sh + i * dv + c,
-            __riscv_vfmacc_vf_f32m1(__riscv_vfmul_vf_f32m1(sr, al, vl), knh[i], vn, vl), vl);
+        vfloat32m8_t sr = __riscv_vle32_v_f32m8(sh + i * dv + c, vl);
+        __riscv_vse32_v_f32m8(sh + i * dv + c,
+            __riscv_vfmacc_vf_f32m8(__riscv_vfmul_vf_f32m8(sr, al, vl), knh[i], vn, vl), vl);
       }
       c += vl;
     }
 
     // -- gated RMSNorm tail (deltanet_gated_rmsnorm_rvv.c's algebra) --
     float inv_g = ax_rsqrtf(ax_dot_m1(oth, oth, dv) / (float) dv + gnorm_eps);
+    // m4, as in deltanet_gated_rmsnorm_rvv: the SiLU spills at LMUL=8.
     for (uint64_t c2 = 0; c2 < dv;) {
-      size_t vl2 = __riscv_vsetvl_e32m8(dv - c2);
-      vfloat32m8_t nv
-          = __riscv_vfmul_vf_f32m8(__riscv_vle32_v_f32m8(oth + c2, vl2), inv_g, vl2);
-      nv = __riscv_vfmul_vv_f32m8(nv, __riscv_vle32_v_f32m8(gw + c2, vl2), vl2);
-      vfloat32m8_t g = __riscv_vle32_v_f32m8(zh + c2, vl2);
-      vfloat32m8_t silu = __riscv_vfmul_vv_f32m8(g, ax_vsigmoid_f32m8(g, vl2), vl2);
-      __riscv_vse32_v_f32m8(oh + c2, __riscv_vfmul_vv_f32m8(nv, silu, vl2), vl2);
+      size_t vl2 = __riscv_vsetvl_e32m4(dv - c2);
+      vfloat32m4_t nv
+          = __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(oth + c2, vl2), inv_g, vl2);
+      nv = __riscv_vfmul_vv_f32m4(nv, __riscv_vle32_v_f32m4(gw + c2, vl2), vl2);
+      vfloat32m4_t g = __riscv_vle32_v_f32m4(zh + c2, vl2);
+      vfloat32m4_t silu = __riscv_vfmul_vv_f32m4(g, ax_vsigmoid_f32m4(g, vl2), vl2);
+      __riscv_vse32_v_f32m4(oh + c2, __riscv_vfmul_vv_f32m4(nv, silu, vl2), vl2);
       c2 += vl2;
     }
   }
+  // Publish the state/out stores before the copy-out DMAs read L1 (the D$ is write-back).
+  ax_dcache_publish();
   return 0;
 }

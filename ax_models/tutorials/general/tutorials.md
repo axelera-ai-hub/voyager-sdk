@@ -1,6 +1,12 @@
 ![](../../../docs/images/Ax_Page_Banner_2500x168_01.png)
 # Advanced model and pipeline deployment [Experimental]
 
+> [!WARNING]
+> **Deprecated:** the YAML pipeline flow (`deploy.py`, `inference.py`, YAML network files and
+> `InferenceStream`). Build new applications with the
+> [Pipeline Builder](../../../docs/reference/pipeline-builder/README.md), starting from a Model Zoo recipe.
+> [Moving from YAML pipelines](../../../docs/reference/pipeline-builder/README.md#moving-from-yaml-pipelines) gives the replacement for each step.
+
 - [Advanced model and pipeline deployment \[Experimental\]](#advanced-model-and-pipeline-deployment-experimental)
   - [What You'll Learn in the Tutorials](#what-youll-learn-in-the-tutorials)
   - [How to Use The Tutorials](#how-to-use-the-tutorials)
@@ -249,11 +255,10 @@ For your own projects, we recommend creating a dedicated folder within the `cust
 If you are a Python-only user, you can place your Python files and YAMLs anywhere. However, to use `axelera.app` to run your pipeline, you need to add the appropriate path to your script:
 
 ```python
-framework = os.environ.get("AXELERA_FRAMEWORK", '.')
-sys.path.append(framework)
+sys.path.append('/path/to/voyager-sdk')
 ```
 
-The `AXELERA_FRAMEWORK` environment variable points to the root of the Voyager SDK, where the virtual environment is activated.
+Replace `/path/to/voyager-sdk` with the root of the Voyager SDK, the directory that holds `inference.py`.
 
 
 ## Tutorial-1: Getting Started with Model Deployment
@@ -429,7 +434,7 @@ This tutorial assumes that the model you want to deploy is either not supported 
 
 The `extra_kwargs` field allows you to pass additional arguments to the model, making it useful for providing custom parameters to initialize your model or for configurations of runtime and compilation. In this example, the field is left empty. For more details on how to use this field for custom compilation, refer to the [Compiler Configuration Parameters](../../../docs/reference/compiler/compiler-configs.md) documentation. 
 
-To see how `extra_kwargs` can be used for model initialization, refer to the [/ax_models/model_cards/timm/resnet10t-imagenet.yaml](../../../ax_models/zoo/timm/resnet10t-imagenet.yaml) file, which includes the following configuration:
+To see how `extra_kwargs` can be used for model initialization, consider the `resnet10t-imagenet` model, which uses the following configuration:
 
 ```yaml
 extra_kwargs:
@@ -521,7 +526,7 @@ The following figure illustrates the three pipeline types. A pipeline is constru
 Below is a summary of how the inference operator behaves across the three pipeline types:
 
 - `--pipe=torch`:  
-The inference operator uses ONNXRuntime for ONNX models or PyTorch backends for PyTorch models. If a GPU or MPS is available, it will leverage these for inference.
+The inference operator uses ONNX Runtime for ONNX models or PyTorch backends for PyTorch models. If a GPU or MPS is available, it will leverage these for inference.
 - `--pipe=gst`:  
 When offloading to AIPU, the inference operator quantizes and pads the input tensor, invokes the AIPU for inference, and then dequantizes and crops the output tensor.
 - `--pipe=torch-aipu`:  
@@ -632,7 +637,7 @@ INFO    : Host : 54.1fps
 - `Host` includes model inference and data transfer to/from AIPU. Single-image inference is not necessarily meaningful for performance metrics; using a video input can yield more realistic results:
 
 ```bash
-./inference.py t2-learn-axoperator media/traffic1_480p.mp4 --pipe=torch-aipu --no-display --frames=2000
+./inference.py t2-learn-axoperator media/h265/traffic1_480p.mp4 --pipe=torch-aipu --no-display --frames=2000
 ```
 
 On a typical i5 machine, you might see:
@@ -888,7 +893,7 @@ Example outline:
 stream = create_inference_stream(
     InferenceConfig(
         network="t3-learn-axtaskmeta",
-        sources=["~/.cache/axelera/media/traffic1_480p.mp4"],
+        sources=["media/h265/traffic1_480p.mp4"],
         pipe_type='torch-aipu',
     )
 )
@@ -1266,7 +1271,7 @@ To deploy using your calibration data, execute the following command:
 This command disables the default representative images and utilizes the `cal_data` specified in your YAML configuration file. Ensure that the `data/fruits-360-100x100/Training` directory contains the training images; otherwise, you will encounter an error. If needed, you can download a subset of training images using:
 
 ```bash
-[ ! -d "$AXELERA_FRAMEWORK/data/fruits-360-100x100/Training" ] && wget --show-progress -P $AXELERA_FRAMEWORK/data/ https://media.axelera.ai/artifacts/tutorials/fruits-360-100x100-trainsubset.zip && unzip -q $AXELERA_FRAMEWORK/data/fruits-360-100x100-trainsubset.zip -d $AXELERA_FRAMEWORK/data/ && rm $AXELERA_FRAMEWORK/data/fruits-360-100x100-trainsubset.zip || echo "Training directory exists, skipping download"
+[ ! -d "data/fruits-360-100x100/Training" ] && wget --show-progress -P data/ https://media.axelera.ai/artifacts/tutorials/fruits-360-100x100-trainsubset.zip && unzip -q data/fruits-360-100x100-trainsubset.zip -d data/ && rm data/fruits-360-100x100-trainsubset.zip || echo "Training directory exists, skipping download"
 ```
 
 This training subset contains 282 images. The default calibration process randomly selects 200 images. If you attempt to use more images than are available:
@@ -1377,7 +1382,7 @@ INFO    : | accuracy-top-5_average | 98.87% |
 You can run again with the `--pipe=torch-aipu` to compare the accuracy with the previous measurement. For my case, it is 91.51% and 98.85%. This shows that the accuracy of the end-to-end C++ pipeline is very close to that of the AIPU model with Python-based preprocessing and postprocessing. To measure the FPS of the end-to-end pipeline using a video stream, run:
 
 ```bash
-./inference.py t5-gst-pipeline media/traffic1_4480.mp4 --no-display -v
+./inference.py t5-gst-pipeline media/h265/traffic1_480p.mp4 --no-display -v
 ```
 
 You will see the fps of the e2e pipeline:
@@ -1407,7 +1412,7 @@ To use the GST pipeline in application.py, you can simply set `pipe_type='gst'` 
 stream = create_inference_stream(
     InferenceConfig(
         network="t5-gst-pipeline",
-        sources=["~/.cache/axelera/media/traffic1_480p.mp4"],
+        sources=["media/h265/traffic1_480p.mp4"],
         pipe_type='gst',
     )
 )
@@ -1467,7 +1472,7 @@ decode_to_meta(const AxTensorsInterface &tensors,
 
 The first parameter is the output of the model.  In our case, there is only one tensor, we can get its total number of elements and then loop over all of them to find the position of the largest value, which gives us the top class ID.
 
-We would like to pass the result of the decoder to the Python code (e.g. for measurements) or to another GStreamer element. To achieve both of this, we have to **store the result** in the unordered meta map, which is the fifth parameter of `decode_to_meta`. The values inside the map are objects with the base class `AxMetaBase`. Classes to store the results already exist in the application framework for the most common network types. For those C++ classes, corresponding `AxTaskMeta` classes exist in the Python code. In our example, [AxMetaClassification](../../../operators/axstreamer/include/AxMetaClassification.hpp) is appropriate. We can use the helper function `insert_meta` to construct an instance of this class inside of the meta map.
+We would like to pass the result of the decoder to the Python code (e.g., for measurements) or to another GStreamer element. To achieve both of this, we have to **store the result** in the unordered meta map, which is the fifth parameter of `decode_to_meta`. The values inside the map are objects with the base class `AxMetaBase`. Classes to store the results already exist in the application framework for the most common network types. For those C++ classes, corresponding `AxTaskMeta` classes exist in the Python code. In our example, [AxMetaClassification](../../../operators/axstreamer/include/AxMetaClassification.hpp) is appropriate. We can use the helper function `insert_meta` to construct an instance of this class inside of the meta map.
 
 ```cpp
   ax_utils::insert_meta<AxMetaClassification>(map, "classifier", {}, 0, 1,
@@ -1489,7 +1494,7 @@ add_customer_libraries(tutorials
 )
 ```
 
-After that, run the command `make operators`. This command will compile all built-in GStreamer plugins located in the `operators` directory. Additionally, it will iterate through the `customers` folder to check for a valid CMakeLists.txt file that uses our helper functions. In this example, since the source file is named `decode_tu6a.cc`, the resulting library will be generated as `libdecode_tu6a.so`. If you encounter any errors during compilation, resolve them and rerun `make operators`. If you need to clean up all existing artifacts for a fresh build, you can use the `make clobber-libs` command. Now, let’s explore how to integrate this library into our pipeline builder.
+After that, run the command `make operators`. This command will compile all built-in GStreamer plugins located in the `operators` directory. Additionally, it will iterate through the `customers` folder to check for a valid CMakeLists.txt file that uses our helper functions. In this example, since the source file is named `decode_tu6a.cc`, the resulting library will be generated as `libdecode_tu6a.so`. If you encounter any errors during compilation, resolve them and rerun `make operators`. If you need to clean up all existing artifacts for a fresh build, you can use the `make clobber-libs` command. Now, let’s explore how to integrate this library into our pipelines.
 
 We now implement the function `build_gst` in `class TopKDecoderWithMySimplifiedGstPlugin` of the Python decoder file [ax_models/tutorials/general/tutorial_decoders.py](../../../ax_models/tutorials/general/tutorial_decoders.py). Remember that we specified this path in the YAML file. The Python code below makes sure that the GStreamer element for decoding loads the shared library resulting from the compilation above. We just have to assign the filename to the lib property.
 
@@ -1506,7 +1511,7 @@ If we have compiled our C++ decoder correctly, we can now use it in the GStreame
 
 ### Add Properties
 
-In our YAML files from previous tutorials, we specified **options** for the Python decoder, e.g. we assigned the number 3 for `k` so that the top 3 results are returned. In the following, we want to pass those options to our C++ decoder as well. As a first step, we adapt the function `build_gst` of `class TopKDecoderWithMyGstPlugin` in the Python decoder file [ax_models/tutorials/general/tutorial_decoders.py](../../../ax_models/tutorials/general/tutorial_decoders.py).
+In our YAML files from previous tutorials, we specified **options** for the Python decoder, e.g., we assigned the number 3 for `k` so that the top 3 results are returned. In the following, we want to pass those options to our C++ decoder as well. As a first step, we adapt the function `build_gst` of `class TopKDecoderWithMyGstPlugin` in the Python decoder file [ax_models/tutorials/general/tutorial_decoders.py](../../../ax_models/tutorials/general/tutorial_decoders.py).
 
 ```python
 def build_gst(self, gst: gst_builder.Builder, stream_idx: str):
@@ -1642,7 +1647,7 @@ def decode(cls, data: Dict[str, Union[bytes, bytearray]]) -> 'MyPyClassification
 
 ```
 
-The input into this function, i.e. `data`, is a dictionary with the subtypes as keys and a bytearray containing the actual data as values. You can easily see the analogy of this `decode` function to the `get_extern_meta` function of `MyCppClassificationMeta`. When we return from the `decode` function in Python, we automatically add the result into `axmeta`, the meta map of the Python code.
+The input into this function, i.e., `data`, is a dictionary with the subtypes as keys and a bytearray containing the actual data as values. You can easily see the analogy of this `decode` function to the `get_extern_meta` function of `MyCppClassificationMeta`. When we return from the `decode` function in Python, we automatically add the result into `axmeta`, the meta map of the Python code.
 
 In its `exec_torch` function, the decoder `TopKDecoderWithMySimplifiedGstPluginAndMyAxTaskMeta` in the file mentioned above creates an instance of the Python class `MyPyClassificationMeta` as well.
 
@@ -1916,7 +1921,7 @@ In cascaded pipelines, the first model usually serves as a detector and the depe
 
 #### Label Filtering
 
-Imagine a detector which finds bottles and persons, and classifiers that are applicable to only one of either bottle or person, e.g. one secondary network distinguishes between wine and beer bottles while another secondary network determines the age of a person. To solve this problem, the ROIs must be filtered before entering the secondary networks. This can be achieved by using the YAML keyword `label_filter` in the input operator.
+Imagine a detector which finds bottles and persons, and classifiers that are applicable to only one of either bottle or person, e.g., one secondary network distinguishes between wine and beer bottles while another secondary network determines the age of a person. To solve this problem, the ROIs must be filtered before entering the secondary networks. This can be achieved by using the YAML keyword `label_filter` in the input operator.
 
 In the case above, we might want to add a filter which selects only those ROIs that are labeled `bottle` to the input operator of the secondary model:
 
@@ -2179,10 +2184,8 @@ Deploy the model using the following command:
 While the model is being deployed, prepare the test images and video files:
 
 ```bash
-wget https://media.axelera.ai/artifacts/reference/face_recog/famous_faces.zip -O ./famous_faces.zip
-unzip -q ./famous_faces.zip -d ./
-
-wget https://media.axelera.ai/artifacts/reference/face_recog/famous_people.mp4 -O ./media/famous_people.mp4
+axdownloadmedia faces/famous_faces.zip faces/famous_people.mp4
+unzip -q ./media/faces/famous_faces.zip -d ./
 ```
 
 After successful model deployment, execute the following command to generate the embeddings file:
@@ -2225,8 +2228,8 @@ GST_DEBUG=ax*:4 ./inference.py face-recognition famous_faces --no-display 2>&1 |
 
 The output should display:
 ```text
-(rundev-release) ubuntu@ein0-3060-01:~/software-platform/host/application/framework$ GST_DEBUG=ax*:4 ./inference.py face-recognition famous_faces --no-display 2>&1 | grep -E "(Recognized person|facenet_recog)"
-0:00:00.357525903 3584023 0x5cf2d87b2270 INFO          axinferencenet AxDecodeFacenet.cc:264:init_and_set_static_properties: facenet_recog: Loaded 8 existing embeddings from: /home/ubuntu/software-platform/host/application/framework/famous_embeddings.json
+$ GST_DEBUG=ax*:4 ./inference.py face-recognition famous_faces --no-display 2>&1 | grep -E "(Recognized person|facenet_recog)"
+0:00:00.357525903 3584023 0x5cf2d87b2270 INFO          axinferencenet AxDecodeFacenet.cc:264:init_and_set_static_properties: facenet_recog: Loaded 8 existing embeddings from: /home/ubuntu/voyager-sdk/famous_embeddings.json
 0:00:00.500568545 3584023 0x5cf2d87b2550 INFO          axinferencenet AxDecodeFacenet.cc:207:decode_to_meta: facenet_recognition: Recognized person: 'Ed_Sheeran' with score: 1 (threshold: 0.352)
 0:00:00.503771113 3584023 0x5cf2d87b2550 INFO          axinferencenet AxDecodeFacenet.cc:207:decode_to_meta: facenet_recognition: Recognized person: 'Elon' with score: 1 (threshold: 0.352)
 0:00:00.503792531 3584023 0x5cf2d87b2550 INFO          axinferencenet AxDecodeFacenet.cc:207:decode_to_meta: facenet_recognition: Recognized person: 'Emma_Watson' with score: 0.999999 (threshold: 0.352)
@@ -2285,7 +2288,7 @@ Key configuration parameters include:
 Execute the pipeline with the test video using:
 
 ```bash
-./inference.py face-recognition media/famous_people.mp4
+./inference.py face-recognition media/faces/famous_people.mp4
 ```
 
 The results should be displayed on your screen.
@@ -2350,13 +2353,13 @@ The `bbox_task_name` property establishes the connection between the `detections
 Download the test video:
 
 ```bash
-wget https://media.axelera.ai/artifacts/test_videos/Fabrizio_talk.mp4 -O ./media/Fabrizio_talk.mp4
+axdownloadmedia h264/fabrizio_talk_1080p.mp4
 ```
 
 Execute the enhanced pipeline:
 
 ```bash
-./inference.py face-recognition-with-vote Fabrizio_talk.mp4
+./inference.py face-recognition-with-vote media/h264/fabrizio_talk_1080p.mp4
 ```
 
 You will notice higher frame rates after the initial few seconds, as individuals are recognized once and then tracked, rather than being re-identified in every frame. Note that when a person disappears and later reappears, they will be assigned a new track ID, which restarts the voting mechanism as the system treats them as a different individual. Additionally, this tracker version is not compatible with the `famous_people.mp4` video, as it rapidly switches between multiple people, making it unsuitable for tracking.

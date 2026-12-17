@@ -12,11 +12,17 @@ Everything runs on RVV here, including the matmuls, which belong on the datapath
 Keeping them here first establishes the fp32 accuracy ceiling, so the cost of moving
 each one out can be measured against it rather than guessed at.
 
-Measured at seq=512 with 16 heads and chunk 16, out of 225M cycles: KS0 and QS0 ~42M
-each, the two Grams 43.5M and 37.2M, the state update 51.1M and the readout 4.0M --
-five matmul-shaped stages for 87% of the kernel, none of which can go faster here,
-since a vector op costs ~40 cycles of issue overhead plus vl/128 of work and vl is
-capped at Dv=128 by the head dimension. The non-matmul residual is 7.9M (3.5%).
+Heads shard: each core takes a contiguous band and carries that band's states, with no
+exchange between them. Measured on device at prefill 128 with 16 heads, the op costs
+31.5 ms on one core and 4.40 ms on eight -- 7.2x, and bit-identical, since a band is
+exactly the heads that core would have run anyway.
+
+What is left is arithmetic. Ablating the stages (claude-scratch/axq_perf/ablate_chunk.py)
+against the 4.40 ms: Q@S0 and K@S0 together 53%, the state update 27%, the readout and
+the solve 8% each, the Gram rescale 1%. Those three matmuls are (T, dk) x (dk, dv) in
+fp32 and run at roughly half the RVV unit's peak, with vl pinned to dv = 128 by the head
+dimension -- the two Grams already left for the int8 IMC, and these three cannot follow
+without quantizing the state.
 """
 
 # mypy: disable-error-code="attr-defined, index, arg-type, call-overload, type-var, misc"
@@ -31,7 +37,7 @@ from axelera.config import HardwareGeneration
 import numpy as np
 from tvm import tir
 
-from ._rvv import kernel_source, to_scalar
+from ._rvv import kernel_source, shard_bands, to_scalar
 
 _INTRINSIC_NAME = "rvv_deltanet_chunk"
 
@@ -90,6 +96,17 @@ class DeltaNetChunkRvv(ScriptOp):
         MetisTypes[tir.Buffer, "..."],
         description="(bh, dk, dv/64) float32x64 recurrent state, updated IN PLACE.",
     )
+    state_scale = Arg(
+        MetisTypes[tir.Buffer, "..."] | None,
+        default=None,
+        kw=True,
+        description="Optional (1, 1, 1) broadcast-scalar gate on the ENTRY state: 1.0 "
+        "carries the recurrence, 0.0 zeros it, so a new sequence resets without the host "
+        "reloading the instance. Exactly causal_conv1d's state_scale, and for the same "
+        "reason -- the recurrent state is a sequential accumulator, not position-indexed "
+        "like the KV cache, so it is the one thing a fresh prompt must drop. Applied to "
+        "the READ; the write-back still targets the real buffer.",
+    )
     chunk = Arg(int, default=64, kw=True, description="Tokens per chunk.")
     output = Arg(
         MetisTypes[tir.Buffer, "..."] | BufferInfo,
@@ -99,6 +116,13 @@ class DeltaNetChunkRvv(ScriptOp):
         description="(bh, seq, dv/64) float32x64 readout, or None to auto-allocate.",
     )
     core = Arg(int | None, default=None, kw=True, description="Optional AI core to run on.")
+    cores = Arg(
+        int | tuple[int, ...] | None,
+        default=None,
+        kw=True,
+        description="AI cores to distribute the heads across (int -> 0..n-1, tuple -> ids, "
+        "None/<=1 -> single core). Each core owns a contiguous band of heads.",
+    )
     generation = Arg(
         HardwareGeneration | None,
         default=None,
@@ -150,11 +174,31 @@ class DeltaNetChunkRvv(ScriptOp):
         }
 
     def implementation(self) -> None:
+        # Heads are fully independent: each carries its own (dk, dv) state slice and the
+        # chunk algebra never reduces across them, so a band of heads per core needs no
+        # exchange at all. Every operand is head-major, so a band is contiguous and the
+        # DMAs stay whole.
+        #
+        # The entry gate is a whole-bh elementwise product and is identical for every
+        # core, so it is emitted ONCE here rather than redundantly inside each band.
+        state_src = (
+            self.state if self.state_scale is None else axol.core.mul(self.state, self.state_scale)
+        )
+        shard_bands(
+            self.cores,
+            int(self.q.shape[0]),
+            self.core,
+            lambda lo, hi, core: self._emit_heads(lo, hi, core, state_src),
+        )
+
+    def _emit_heads(self, lo: int, hi: int, core, state_src) -> None:
+        """Emit the chunked recurrence for heads [lo, hi) on ``core``."""
         from axelera.compiler.alto.compiler.device import PWORD
 
         bh, seq, _ = (int(s) for s in self.q.shape)
         dk, dv = self._dims()
         chunk = int(self.chunk)
+        band = hi - lo
 
         q_s = A.unpack(self.q, (bh, seq, dk))
         k_s = A.unpack(self.k, (bh, seq, dk))
@@ -164,18 +208,22 @@ class DeltaNetChunkRvv(ScriptOp):
         gw = int(self.kkm.shape[2]) * PWORD
         kkm_s = A.unpack(self.kkm, (bh, seq, gw))
         qkm_s = A.unpack(self.qkm, (bh, seq, gw))
+        # The gate rides the READ only: `state_src` is a masked view of the state, so a
+        # 0.0 scale drops the carried state without also discarding what this call
+        # computes -- the write-back below still targets the real buffer.
+        state_in = A.unpack(state_src, (bh, dk, dv))
         state_s = A.unpack(self.state, (bh, dk, dv))
         out_s = A.unpack(self.output, (bh, seq, dv))
 
-        l1_q = A.alloc_buffer((bh, seq, dk), "float32", scope=A.L1)
-        l1_k = A.alloc_buffer((bh, seq, dk), "float32", scope=A.L1)
-        l1_v = A.alloc_buffer((bh, seq, dv), "float32", scope=A.L1)
-        l1_g = A.alloc_buffer((bh, seq), "float32", scope=A.L1)
-        l1_beta = A.alloc_buffer((bh, seq), "float32", scope=A.L1)
-        l1_kkm = A.alloc_buffer((bh, seq, gw), "float32", scope=A.L1)
-        l1_qkm = A.alloc_buffer((bh, seq, gw), "float32", scope=A.L1)
-        l1_state = A.alloc_buffer((bh, dk, dv), "float32", scope=A.L1)
-        l1_out = A.alloc_buffer((bh, seq, dv), "float32", scope=A.L1)
+        l1_q = A.alloc_buffer((band, seq, dk), "float32", scope=A.L1)
+        l1_k = A.alloc_buffer((band, seq, dk), "float32", scope=A.L1)
+        l1_v = A.alloc_buffer((band, seq, dv), "float32", scope=A.L1)
+        l1_g = A.alloc_buffer((band, seq), "float32", scope=A.L1)
+        l1_beta = A.alloc_buffer((band, seq), "float32", scope=A.L1)
+        l1_kkm = A.alloc_buffer((band, seq, gw), "float32", scope=A.L1)
+        l1_qkm = A.alloc_buffer((band, seq, gw), "float32", scope=A.L1)
+        l1_state = A.alloc_buffer((band, dk, dv), "float32", scope=A.L1)
+        l1_out = A.alloc_buffer((band, seq, dv), "float32", scope=A.L1)
 
         # Shaped (rows, PWORD) rather than flat: pool offsets are byte-tight so the
         # size must be a whole lane word anyway, and a single extent past 32767
@@ -184,32 +232,43 @@ class DeltaNetChunkRvv(ScriptOp):
         rows = (_scratch_floats(dk, dv, chunk) + PWORD - 1) // PWORD
         l1_scratch = A.alloc_buffer((rows, PWORD), "float32", scope=A.L1)
 
-        # Tiled over heads and then over the token axis. The head tile makes every
-        # operand's slice contiguous (all are head-major), and the token tile keeps
-        # L1 independent of seq -- staging a whole sequence per head would be
-        # 3*seq*dk*4 bytes and would cap chunk_len the way the fp18 scan was capped.
+        # Tiled over this core's band of heads and then over the token axis. The head
+        # tile makes every operand's slice contiguous (all are head-major), and the
+        # token tile keeps L1 independent of seq -- staging a whole sequence per head
+        # would be 3*seq*dk*4 bytes and would cap chunk_len the way the fp18 scan was
+        # capped.
         #
         # The state buffer is allocated outside the token loop and is NOT indexed by
         # it, so the tiling pass leaves it whole and it stays resident across tiles,
         # carrying the recurrence. Whatever token tile the pass picks is safe: the
         # chunk algebra is exact for any chunk length, so a tile smaller than
         # `chunk` simply recurs more often rather than changing the result.
-        with A.tiles(bh) as head_tile:
+        #
+        # A.tiles(band)'s Ramp is based at loop_var * tile_size and only its EXTENT
+        # comes from the band, so tiling the full-width sources with it directly would
+        # address [0, band) on every core rather than that core's [lo, hi). The L1
+        # buffers are already band-sized, so they take the 0-based ramp and the sources
+        # take one shifted by lo -- see deltanet_step_rvv for the same correction.
+        with A.tiles(band) as head_tile:
+            src_tile = tir.Ramp(head_tile.base + lo, head_tile.stride, head_tile.lanes)
             axol.atomic.copy(
-                state_s.tile(head_tile, dim=0), output=l1_state.tile(head_tile, dim=0)
+                state_in.tile(src_tile, dim=0), output=l1_state.tile(head_tile, dim=0)
             )
             with A.tiles(seq) as tok_tile:
+
+                def tiled_src(buf, axis=1):
+                    return buf.tile(src_tile, dim=0).tile(tok_tile, dim=axis)
 
                 def tiled(buf, axis=1):
                     return buf.tile(head_tile, dim=0).tile(tok_tile, dim=axis)
 
                 for src, dst in ((q_s, l1_q), (k_s, l1_k), (v_s, l1_v)):
-                    axol.atomic.copy(tiled(src), output=tiled(dst))
+                    axol.atomic.copy(tiled_src(src), output=tiled(dst))
                 for src, dst in ((g_s, l1_g), (beta_s, l1_beta)):
-                    axol.atomic.copy(tiled(src), output=tiled(dst))
+                    axol.atomic.copy(tiled_src(src), output=tiled(dst))
                 for src, dst in ((kkm_s, l1_kkm), (qkm_s, l1_qkm)):
-                    axol.atomic.copy(tiled(src), output=tiled(dst))
-                with A.Invoke(core=self.core):
+                    axol.atomic.copy(tiled_src(src), output=tiled(dst))
+                with A.Invoke(core=core):
                     A.extern(
                         _INTRINSIC_NAME,
                         tiled(l1_q),
@@ -224,10 +283,8 @@ class DeltaNetChunkRvv(ScriptOp):
                         l1_scratch,
                         chunk,
                     )
-                axol.atomic.copy(tiled(l1_out), output=tiled(out_s))
-            axol.atomic.copy(
-                l1_state.tile(head_tile, dim=0), output=state_s.tile(head_tile, dim=0)
-            )
+                axol.atomic.copy(tiled(l1_out), output=tiled_src(out_s))
+            axol.atomic.copy(l1_state.tile(head_tile, dim=0), output=state_s.tile(src_tile, dim=0))
 
     def emulate(self) -> None:  # type: ignore[override]
         q = to_scalar(self.q).astype(np.float32)
@@ -238,6 +295,12 @@ class DeltaNetChunkRvv(ScriptOp):
         kkm_all = to_scalar(self.kkm).astype(np.float32)
         qkm_all = to_scalar(self.qkm).astype(np.float32)
         state = to_scalar(self.state)
+        if self.state_scale is not None:
+            # In place: the device mutates the state buffer, and `state = state * scale`
+            # rebinds to a copy, so every later `state[h] = s` was lost and the carried
+            # state came back unchanged. Only visible across chunks / a prefill-to-decode
+            # handoff, which no single-call test exercises.
+            state *= np.asarray(to_scalar(self.state_scale)).reshape(-1)[0]
         out = to_scalar(self.output)
         bh, seq, dv = v.shape
         chunk = int(self.chunk)

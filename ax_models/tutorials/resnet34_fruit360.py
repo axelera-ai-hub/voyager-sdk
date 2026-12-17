@@ -82,8 +82,11 @@ CACHE_DIR = os.path.join(str(Path.home()), '.cache', 'axelera')
 WEIGHTS_DIR = os.path.join(CACHE_DIR, 'weights', 'tutorials')
 WEIGHTS = os.path.join(WEIGHTS_DIR, 'resnet34_fruits360.pth')
 ONNX_PATH = os.path.join(WEIGHTS_DIR, 'resnet34_fruits360.onnx')
+# The SDK's data/ directory, where the tutorial YAMLs read the dataset from
 DATA_ROOT = os.path.join(
-    os.getenv('AXELERA_FRAMEWORK', str(Path.home())), 'data', 'fruits-360-100x100'
+    os.getenv('AXELERA_FRAMEWORK') or str(Path(__file__).resolve().parents[2]),
+    'data',
+    'fruits-360-100x100',
 )
 
 VAL_SPLIT = 0.15  # 15% for validation

@@ -1,3 +1,5 @@
+// Copyright Axelera AI, 2024
+// Derived from OC-SORT (MIT), see licenses/LICENSE-oc-sort.txt
 #ifndef OC_SORT_CPP_KALMANFILTER_HPP
 #define OC_SORT_CPP_KALMANFILTER_HPP
 #include <Eigen/Dense>

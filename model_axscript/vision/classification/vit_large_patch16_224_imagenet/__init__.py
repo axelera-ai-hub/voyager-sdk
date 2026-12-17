@@ -28,6 +28,9 @@ from ...shared.imagenet_vit import (  # noqa: F401 - the seams the vision driver
 # the timm checkpoint id would mint a second identity for one model.
 MODEL_TAG = "vit_large_patch16_224-imagenet"
 
+# The licence the checkpoint's publisher states (the card's `license`).
+LICENSE = "Apache-2.0"
+
 REPO_ID = "timm/vit_large_patch16_224.augreg_in21k_ft_in1k"
 
 
@@ -42,18 +45,14 @@ def make_config(artifact_dir, cal_device: str = ""):
     from ...shared.timm_vit import TimmViTSource
 
     return EncoderConfig(
+        # Four cores need a compiler whose axten splits fc1 over a core count that divides
+        # ViT-L's 64 MLP blocks; on an older one the build is refused before the compile
+        # (`axten_encoder._require_fc1_core_split`).
         implementation="vit-axten",
         repo_id=REPO_ID,
         source=TimmViTSource(REPO_ID),
         load_dtype="float32",
         image_size=224,
-        # TWO cores, where every other card in this family takes the default four. axten
-        # N-shards the fc1 matmul across `min(cores, 3)` cores, and ViT-L's 4096-wide MLP is 64
-        # blocks of 64: 64 is not divisible by 3, so a four-core build is refused at compile time
-        # with "split_output requires N_BLOCKS (64) divisible by cores (3)". Two cores makes the
-        # shard count divide the block count and compiles clean. The `min(cores, 3)` choice is the
-        # compiler's, so lifting this back to four is a change on that side, not here.
-        shard=2,
         artifact_dir=Path(artifact_dir),
         cal_device=cal_device,
     )

@@ -114,12 +114,40 @@ def _reset_list_devices_cache():
     device_manager._list_devices._cache = None
 
 
-def _make_device_info(board_type: int = 0, devicen: int = 0):
+def _mock_device_board_capabilities(_ctx, pinfo):
+    """What libaxldev reports per board, close enough for these tests: every
+    Metis board offers the host MVM limit; on Europa only the devboard does,
+    the PCIe board's power control loop owns it."""
+    from axelera import runtime
+
+    # The real runtime refuses a null context with INVALID_ARGUMENT; a DeviceInfo
+    # listed by a context that has since been released passes exactly that.
+    assert _ctx is not None, 'board capabilities queried through a released context'
+    caps = runtime.axruntime.BoardCapability
+    board_type = pinfo._obj.board_type
+    if board_type == getattr(runtime.axruntime.BoardType, 'EUROPA_PCIE', None):
+        return caps.BOARD_CONTROLLER_LINK | caps.POWER_SENSORS | caps.POWER_LIMIT
+    if board_type == getattr(runtime.axruntime.BoardType, 'EUROPA_DEVBOARD', None):
+        return caps.BOARD_CONTROLLER_LINK | caps.HOST_MVM_LIMIT
+    return caps.BOARD_CONTROLLER_LINK | caps.HOST_MVM_LIMIT | caps.SW_THROTTLING
+
+
+@pytest.fixture(scope="function", autouse=True)
+def _mock_board_capabilities(monkeypatch):
+    from axelera import runtime
+
+    monkeypatch.setattr(
+        runtime.axruntime, 'device_board_capabilities', _mock_device_board_capabilities
+    )
+
+
+def _make_device_info(board_type: int = 0, devicen: int = 0, context=None):
     from axelera import runtime
 
     name = f'metis-0:{devicen+1}:0'.encode('utf-8')
     device = runtime.axruntime.DeviceInfo(name, 4, 0, 0, b'', board_type, b'', 0)
-    return runtime.DeviceInfo(device)
+    # A context is what makes `board_capabilities` answer, as `list_devices` does.
+    return runtime.DeviceInfo(device, context=context)
 
 
 def mock_runtime(board_types: list[str], read_device_configuration: dict | None = None):
@@ -128,7 +156,13 @@ def mock_runtime(board_types: list[str], read_device_configuration: dict | None 
     board_types = [getattr(runtime.axruntime.BoardType, b) for b in board_types]
     ctx = MagicMock()
     ctx.__enter__.return_value = ctx
-    ctx.list_devices.return_value = [_make_device_info(b, n) for n, b in enumerate(board_types)]
+    # The runtime handle, dropped by release() as the real Context does: a
+    # DeviceInfo queried through the context afterwards passes None.
+    ctx._obj = object()
+    ctx.release.side_effect = lambda: setattr(ctx, '_obj', None)
+    ctx.list_devices.return_value = [
+        _make_device_info(b, n, context=ctx) for n, b in enumerate(board_types)
+    ]
     ctx.read_device_configuration.return_value = read_device_configuration
     return patch.object(runtime, 'Context', return_value=ctx)
 
@@ -389,6 +423,47 @@ def test_configure_board(in_env, in_clock, in_board, in_mvm, clock, mvm):
 
 
 @pytest.mark.parametrize(
+    'in_env, expected',
+    [
+        # The model card's clock and MVM are never applied on a chip-down board
+        (None, {'device_firmware': '1'}),
+        ('', {'device_firmware': '1'}),
+        ('1', {'device_firmware': '1'}),
+        # Only what AXELERA_CONFIGURE_BOARD says explicitly is applied
+        ('400', {'device_firmware': '1', 'clock_profile_core_0': 400}),
+        (
+            '400,99',
+            {'device_firmware': '1', 'clock_profile_core_0': 400, 'mvm_utilisation_core_0': 99},
+        ),
+        ('0', None),
+    ],
+)
+def test_configure_board_chipdown_keeps_board_settings(in_env, expected):
+    with contextlib.ExitStack() as c:
+        c.enter_context(patch.dict(os.environ))  # restored on exit
+        if in_env is None:
+            os.environ.pop('AXELERA_CONFIGURE_BOARD', None)
+        else:
+            os.environ['AXELERA_CONFIGURE_BOARD'] = in_env
+        cfg = {f'clock_profile_core_{n}': 600 for n in range(4)}
+        Ctx = c.enter_context(mock_runtime(['METIS_CHIPDOWN'], read_device_configuration=cfg))
+        ctx = Ctx()
+        nn = Mock()
+        nn.tasks = [Mock()]
+        nn.tasks[0].aipu_cores = 1
+        nn.model_infos.clock_profile.return_value = 800
+        nn.model_infos.mvm_limitation.return_value = 100
+        with device_manager.create_device_manager('gst') as dm:
+            dm.configure_boards_and_tracers(nn, [])
+        nn.model_infos.clock_profile.assert_not_called()
+        nn.model_infos.mvm_limitation.assert_not_called()
+        if expected is None:
+            ctx.configure_device.assert_not_called()
+        else:
+            ctx.configure_device.assert_called_once_with(ctx.list_devices()[0], **expected)
+
+
+@pytest.mark.parametrize(
     'in_env, err',
     [
         ('spam,100', 'Invalid literal for int'),
@@ -477,17 +552,59 @@ def test_get_board_type_europa(board_type, expected):
 @pytest.mark.skipif(
     not _has_europa_board_types(), reason='axruntime wheel predates EUROPA board types'
 )
-@pytest.mark.parametrize(
-    'board_type',
-    ['EUROPA_PCIE', 'EUROPA_DEVBOARD'],
-)
-def test_configure_boards_europa_returns_empty(board_type):
-    """Europa devices skip per-core configuration; _configure_boards returns {}."""
-    with mock_runtime([board_type]) as ctx_patch:
+def test_configure_boards_firmware_owned_reads_clocks_without_configuring():
+    """A board whose firmware owns the MVM limit (no host-mvm-limit capability,
+    today the Europa PCIe board) skips per-core configuration, but still returns
+    the clock of every core the network uses: the device fps tracer needs one per
+    core to turn cycles into fps."""
+    nn = Mock()
+    tasks = [Mock(), Mock(), Mock()]
+    tasks[0].is_dl_task, tasks[0].aipu_cores = True, 1
+    tasks[1].is_dl_task = False
+    tasks[2].is_dl_task, tasks[2].aipu_cores = True, 2
+    nn.tasks = tasks
+    cfg = {'clock_profile': '1000'}
+    with mock_runtime(['EUROPA_PCIE'], read_device_configuration=cfg) as ctx_patch:
         with device_manager.create_device_manager('gst') as dm:
-            result = dm._configure_boards(Mock())
-    assert result == {}
+            result = dm._configure_boards(nn)
+    assert result == {0: 1000, 1: 1000, 2: 1000}
     ctx_patch().configure_device.assert_not_called()
+
+
+@pytest.mark.skipif(
+    not _has_europa_board_types(), reason='axruntime wheel predates EUROPA board types'
+)
+def test_configure_boards_europa_devboard_is_host_configured():
+    """The Europa devboard runs no power control loop, so it keeps the host-side
+    per-core configuration: the decision is the capability, not the generation."""
+    nn = Mock()
+    task = Mock()
+    task.is_dl_task = True
+    task.aipu_cores = 1
+    task.model_info.name = 'model1'
+    nn.tasks = [task]
+    nn.model_infos.clock_profile.return_value = 1200
+    nn.model_infos.mvm_limitation.return_value = 100
+    cfg = {'clock_profile_core_0': 1200}
+    with mock_runtime(['EUROPA_DEVBOARD'], read_device_configuration=cfg) as ctx_patch:
+        ctx_patch().configure_device.return_value = True
+        with device_manager.create_device_manager('gst') as dm:
+            dm._configure_boards(nn)
+    ctx_patch().configure_device.assert_called()
+
+
+def test_cached_devices_answer_capabilities_after_their_context_is_released():
+    """detect_board_type lists the devices, caches the list for the process and releases
+    its context. The pipeline's device manager then gets those cached objects and reads
+    their board capabilities, which must not go through the released context."""
+    with mock_runtime(['OMEGA_PCIE']) as ctx_patch:
+        assert device_manager.detect_board_type() == config.Board.pcie
+        ctx_patch().release.assert_called_once()
+        with device_manager.create_device_manager('gst') as dm:
+            assert device_manager._host_can_set_mvm_limit(dm.devices[0])
+            nn = Mock()
+            nn.tasks = []
+            assert dm._configure_boards(nn) == {}
 
 
 def test_configure_boards_non_dl_task_skipped():

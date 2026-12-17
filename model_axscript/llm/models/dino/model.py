@@ -139,6 +139,7 @@ def build_encoder_graph(
     enable_buffer_promotion=True,
     cores=1,
     dpu_unroll=False,
+    generation="OMEGA",
     seg_head_w=None,
     seg_head_b=None,
     seg_feat_scale=None,
@@ -152,7 +153,9 @@ def build_encoder_graph(
     inputs_embeds -> hidden_a -> hidden_b -> ... -> output, ping-ponging the two spine slots
     (graph_descriptor.SPINE_TENSORS) so depth costs 2 live buffers rather than one per block;
     the padding mask is a single shared input to the blocks; each kernel's constants are bound
-    as its own outlined weights. One _run_graph dispatch runs everything. Device-only.
+    as its own outlined weights. One run_graph dispatch runs everything. Device-only.
+    `generation` ("OMEGA" | "EUROPA") goes to every kernel compile and to the graph, whose
+    stamp the runtime checks against the part it loads on.
 
     Returns (out_dir, specs): the graph artifact dir + {"embed","block","final_norm"} buffer
     specs (for the host pixel/mask layout).
@@ -189,6 +192,7 @@ def build_encoder_graph(
             enable_buffer_promotion=enable_buffer_promotion,
             cores=ncores,
             dpu_unroll=dpu_unroll,
+            generation=generation,
         )
         atex = sorted((out_dir / f"_{name}").rglob("model.atex"))
         if not atex:
@@ -236,15 +240,24 @@ def build_encoder_graph(
         contracts,
         layer_buffers,
         threaded_inputs=frozenset({"hidden_states"}),
+        generation=generation.lower(),
     )
     return out_dir, specs
+
+
+def _sub_devices(cores, num_sub_devices):
+    """The reservation to ask for: as axten, a 1-core build leaves it to the runtime, because its
+    memory pools can still need more than one sub-device."""
+    if num_sub_devices is None and cores > 1:
+        return cores
+    return num_sub_devices
 
 
 class DinoV2Device:
     """Full DINOv2 on device in ONE dispatch: patch-embed + N fused blocks + final LayerNorm
     authored as a single graph via the LLM graph mechanism. The host does only image-processor
     normalization, an int8 pixel quantize+pad, and a trivial output slice. `encode(pixels)`
-    runs the whole model in one `_run_graph` call. Device-only (graph executor). Buffer
+    runs the whole model in one `run_graph` call. Device-only (graph executor). Buffer
     promotion on by default; cores>1 head-shards SDPA across cores (matmuls single-core)."""
 
     def __init__(
@@ -297,7 +310,7 @@ class DinoV2Device:
         from ....shared.runtime import RuntimeModel
 
         self.runtime = RuntimeModel(
-            graph_dir / "model.json", num_sub_devices=num_sub_devices or cores
+            graph_dir / "model.json", num_sub_devices=_sub_devices(cores, num_sub_devices)
         )
 
     def _write_meta(self) -> None:
@@ -344,7 +357,7 @@ class DinoV2Device:
         self.block_spec = {"attn_mask": (tuple(meta["mask_shape"]), "int8")}
         self._mask = self._padding_mask()
         self.runtime = RuntimeModel(
-            graph_dir / "model.json", num_sub_devices=num_sub_devices or cores
+            graph_dir / "model.json", num_sub_devices=_sub_devices(cores, num_sub_devices)
         )
         return self
 

@@ -17,6 +17,10 @@ from pathlib import Path
 
 MODEL_TAG = "llama-3.1-8b"
 
+# The licence the checkpoint's publisher states (the card's `license`).
+LICENSE = "llama3.1"
+# Licence file: https://github.com/meta-llama/llama-models/blob/1f0feb795a4130697ced243fb53051670d591653/models/llama3_1/LICENSE
+
 
 def make_config(artifact_dir, cal_device: str = ""):
     """Per-model build+run config (implementation, checkpoint, context length).
@@ -37,7 +41,7 @@ def make_config(artifact_dir, cal_device: str = ""):
         # uses a 64-sample budget to keep a nightly run short, where a shipped build takes the full
         # mix.
         context_len=2048,
-        # 1024 and 4096 are both measured: MC-398 names context 1024 as the demo-priority
+        # 1024 and 4096 are both measured: the model card names context 1024 as the demo-priority
         # size, where 4096 is what external publication needs, and the committed report
         # carries an on-chip row for each. `context_len` is 2048: the size a
         # build gets when nobody passes `--seq-len`, chosen as the useful middle of the range

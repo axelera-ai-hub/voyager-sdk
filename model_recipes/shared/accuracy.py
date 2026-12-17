@@ -2,9 +2,9 @@
 """The `--eval` legs: what a model scores, and what that score is a gap from.
 
 Accuracy is the one action a recipe cannot do alone. The datasets, the ground
-truth and the per-task evaluators live in the Model Zoo, so this is the only
-module here that needs `axelera-zoo` installed, and it says which package to
-install rather than failing on an import.
+truth and the per-task evaluators live in `axelera-evalsuite`, so this is the
+only module here that needs it installed, and it says which package to install
+rather than failing on an import. The Model Zoo is not needed.
 
 Two legs, and the pair is the point:
 
@@ -30,20 +30,17 @@ AIPU = 'aipu'
 HOST = 'host'
 ENGINES = (AIPU, HOST)
 
-#: `--eval`'s fusion policy when the caller names none: the raw op sequence.
+#: `--eval`'s fusion policy when the caller names none: `auto`, what `--run` and
+#: `--benchmark` run, so a bare `--eval` scores the preprocess a deployment runs.
 #:
-#: `--run` and `--benchmark` default to `auto`, which is what a deployment runs,
-#: and the difference is deliberate. The policy selects the preprocess KERNEL
-#: (`auto` swaps a cv2 resize for an OpenCL one, `simd` for a SIMD one), so it
-#: moves pixels and can move the metric. Every accuracy number on record was
-#: taken on the raw sequence, so that is what a bare `--eval` keeps reporting;
-#: naming a policy scores the fused preprocess instead, and the result line says
-#: which was used.
-FUSION_OFF = 'none'
+#: The policy selects the preprocess KERNEL (`auto` swaps a cv2 resize for an
+#: OpenCL one, `simd` for a SIMD one, `none` keeps the raw op sequence), so it
+#: moves pixels and can move the metric. The result line says which was used.
+EVAL_FUSION_DEFAULT = 'auto'
 
-NEEDS_ZOO = (
-    '--eval scores against the Model Zoo datasets, ground truth and evaluators; '
-    'install `axelera-zoo[eval]`.'
+NEEDS_EVALSUITE = (
+    '--eval scores against the axelera-evalsuite datasets, ground truth and evaluators; '
+    'install `axelera-evalsuite`.'
 )
 
 
@@ -71,34 +68,32 @@ class Target:
 
 
 def require_support() -> None:
-    """Refuse a zoo-less `--eval` BEFORE anything expensive runs.
+    """Refuse an `--eval` without the evaluation suite BEFORE anything expensive runs.
 
     `--eval` scores the compiled leg by default, so it builds first, and a build
     is minutes. Finding out about a missing package after that wait is the same
     refusal delivered uselessly late, so this is a cheap import at the front.
 
-    What it proves is that the zoo is importable, which is the failure that stops
-    every task. The per-task dataset dependencies inside `axelera-zoo[eval]`
-    (pycocotools, motmetrics, h5py) are imported by the iterator that needs one,
-    so those still surface when the split opens: no single declaration says
-    which of them a given dataset needs, and a table here would rot.
+    What it proves is that the suite is importable, which is the failure that
+    stops every task. A dataset's optional reader (h5py, `datasets`) is imported
+    by the iterator that needs one and names its package when the split opens.
     """
     try:
-        import axelera.zoo.runner  # noqa: F401
+        import axelera.evalsuite.vision.api  # noqa: F401
     except ImportError as error:
-        raise SystemExit(NEEDS_ZOO) from error
+        raise SystemExit(NEEDS_EVALSUITE) from error
 
 
 def refusals() -> tuple[type[BaseException], ...]:
     """The exception types a caller should REPORT rather than raise: the refusals.
 
-    `model_stage` names the zoo's `EvalRequestError` for a leg that cannot start,
-    and every one of those names its own fix, so a command line prints it as one
+    `model_stage` raises `EvalRequestError` for a leg that cannot start, and
+    every one of those names its own fix, so a command line prints it as one
     line rather than a traceback. Handed out from here because this is the only
-    module in `shared/` that may name the zoo: `cli.py` is imported by every
-    verb, including the ones that run with no zoo installed.
+    module in `shared/` that may name the evaluation suite: `cli.py` is imported
+    by every verb, including the ones that run without it installed.
     """
-    from axelera.zoo.interfaces import EvalRequestError
+    from axelera.evalsuite import EvalRequestError
 
     return (EvalRequestError,)
 
@@ -110,13 +105,14 @@ def model_stage(
     source: Callable[[], Path],
     postamble=None,
     device_config=None,
+    preamble=None,
 ):
     """The one stage that differs between the two legs.
 
-    `host` runs the source weight through a runtime2 executor, which the zoo
-    builds so that this leg and `axzoo eval --engine host` are the same stage
-    rather than two that agree today. `aipu` loads the compiled artifact with
-    the recipe's own postamble and board settings, the same way its demo
+    `host` runs the source weight through a runtime2 executor, built by the
+    evaluation suite so that this leg and `axzoo eval --engine host` are the
+    same stage rather than two that agree today. `aipu` loads the compiled artifact with
+    the recipe's own preamble, postamble and board settings, the same way its demo
     pipeline does.
 
     `source` is the recipe's `load_source`, not a path: resolving it downloads
@@ -128,12 +124,11 @@ def model_stage(
     `axzoo eval` refuse identically instead of one of them printing a traceback.
     """
     require_support()
+    from axelera.evalsuite import EvalRequestError
+    from axelera.evalsuite.vision.runtime2 import host_model
     from axelera.runtime import op
-    from axelera.zoo.interfaces import EvalRequestError
 
     if engine == HOST:
-        from axelera.zoo.eval.engines import host_model
-
         try:
             return host_model(source())
         except EvalRequestError:
@@ -146,6 +141,8 @@ def model_stage(
                 f'artifact instead.'
             ) from error
     kwargs = {}
+    if preamble is not None:
+        kwargs['using_preamble'] = preamble
     if postamble is not None:
         kwargs['using_postamble'] = postamble
     if device_config is not None:
@@ -168,11 +165,11 @@ def measure(
     pipeline,
     *,
     engine: str,
-    optimize: str = FUSION_OFF,
+    optimize: str = EVAL_FUSION_DEFAULT,
     data_root=None,
     frames: int = 0,
 ):
-    """Score `pipeline` on `target` and return the zoo's `EvalResult`.
+    """Score `pipeline` on `target` and return the evaluation suite's `EvalResult`.
 
     `pipeline` is already built around the stage `model_stage` returned, so this
     function chooses nothing about WHAT runs: it applies the fusion policy,
@@ -180,25 +177,30 @@ def measure(
 
     `optimize` is the preprocess fusion policy, applied here rather than by the
     caller so a recipe and `axzoo eval` cannot end up scoring two different
-    preprocesses. See `FUSION_OFF` for why its default is not `--run`'s.
+    preprocesses. See `EVAL_FUSION_DEFAULT`.
 
     `data_root` left unset resolves the same root `axzoo eval` uses, so a recipe
     and the CLI score the same copy of a dataset on one machine.
     """
     require_support()
-    from axelera.zoo.interfaces import EvalConfig
-    from axelera.zoo.runner import eval_data_root, run_evaluation
+    import axelera.evalsuite as ev
 
-    evaluation = EvalConfig(
+    dataset = eval_dataset(target)
+    return ev.evaluate(
+        ev.runtime2(scoring_pipeline(pipeline, optimize), target.task),
         task=target.task,
-        pipeline=scoring_pipeline(pipeline, optimize),
-        dataset=eval_dataset(target),
+        dataset=dataset.name,
+        split=dataset.split,
+        data_root=data_root,
+        limit=frames,
         evaluator_kwargs=dict(target.evaluator_kwargs),
+        iterator_kwargs=dict(dataset.iterator_kwargs),
+        data_dir=dataset.data_dir,
+        label=engine,
     )
-    return run_evaluation(evaluation, data_root or eval_data_root(), frames=frames, leg=engine)
 
 
-def scoring_pipeline(pipeline, optimize: str = FUSION_OFF):
+def scoring_pipeline(pipeline, optimize: str = EVAL_FUSION_DEFAULT):
     """Apply the preprocess fusion policy `optimize` to `pipeline`.
 
     One function so the two front doors cannot drift: `measure` calls it for a
@@ -209,7 +211,7 @@ def scoring_pipeline(pipeline, optimize: str = FUSION_OFF):
 
 
 def eval_dataset(target: Target):
-    """The zoo's `EvalDataset` for `target`: one construction, both front doors.
+    """The `EvalDataset` for `target`: one construction, both front doors.
 
     `axzoo eval` scores through this recipe and builds its own `EvalConfig` around
     the same target, so this is where the two doors agree on how the split is
@@ -217,7 +219,7 @@ def eval_dataset(target: Target):
     `iterator_kwargs` and then `data_dir` on one side of the pair: a field added
     to `Target` now reaches both callers, or neither.
     """
-    from axelera.zoo.interfaces import EvalDataset
+    from axelera.evalsuite.vision.interfaces import EvalDataset
 
     return EvalDataset(
         name=target.dataset,
@@ -228,7 +230,7 @@ def eval_dataset(target: Target):
 
 
 def format_result(
-    result, target: Target, *, model_name: str, engine: str, optimize: str = FUSION_OFF
+    result, target: Target, *, model_name: str, engine: str, optimize: str = EVAL_FUSION_DEFAULT
 ) -> str:
     """Two lines: every metric, then which one is the headline.
 

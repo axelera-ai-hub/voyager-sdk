@@ -3,9 +3,15 @@ title: "Basic Application with Tracking"
 ---
 # Basic Application with Tracking
 
-This example demonstrates the simplest way to build a complete inference application with the Voyager SDK. It runs a YOLOv5 tracker on two video streams, displays the results in a window, and prints vehicle tracking information to the terminal.
+> [!WARNING]
+> **Deprecated:** the YAML pipeline flow (`deploy.py`, `inference.py`, YAML network files and
+> `InferenceStream`). Build new applications with the
+> [Pipeline Builder](../../reference/pipeline-builder/README.md), starting from a Model Zoo recipe.
+> [Moving from YAML pipelines](../../reference/pipeline-builder/README.md#moving-from-yaml-pipelines) gives the replacement for each step.
 
-Use this as your starting point for any new application that needs object detection and tracking with visual output.
+This example builds a complete inference application with `InferenceStream`. It runs a YOLOv5 tracker on two video streams, displays the results in a window, and prints vehicle tracking information to the terminal.
+
+Use this when you maintain an `InferenceStream` application that needs object detection and tracking with visual output. For a new application, start from the [Pipeline Builder examples](../../../examples/pipeline_builder/README.md).
 
 ## What you'll learn
 
@@ -26,7 +32,7 @@ Use this as your starting point for any new application that needs object detect
 > This example is included in the SDK at `examples/application.py`. From the SDK directory with your environment activated:
 >
 > ```bash
-> source venv/bin/activate
+> source venv_<version>/bin/activate   # or axelera-env/bin/activate after a pip install
 > python examples/application.py
 > ```
 
@@ -39,8 +45,8 @@ from axelera.app import config, create_inference_stream, display
 stream = create_inference_stream(
     network="yolov5m-v7-coco-tracker",
     sources=[
-        config.env.framework / "media/traffic1_1080p.mp4",
-        config.env.framework / "media/traffic2_1080p.mp4",
+        config.env.framework / "media/h265/traffic1_1080p.mp4",
+        config.env.framework / "media/h265/traffic2_1080p.mp4",
     ],
 )
 

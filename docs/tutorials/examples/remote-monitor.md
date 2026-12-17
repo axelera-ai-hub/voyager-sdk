@@ -3,6 +3,12 @@ title: "Remote Line-Cross Monitor with TCP Broadcast"
 ---
 # Remote Line-Cross Monitor with TCP Broadcast
 
+> [!WARNING]
+> **Deprecated:** the YAML pipeline flow (`deploy.py`, `inference.py`, YAML network files and
+> `InferenceStream`). Build new applications with the
+> [Pipeline Builder](../../reference/pipeline-builder/README.md), starting from a Model Zoo recipe.
+> [Moving from YAML pipelines](../../reference/pipeline-builder/README.md#moving-from-yaml-pipelines) gives the replacement for each step.
+
 This example extends the line-cross counting pattern with a TCP broadcast server that streams real-time JSON telemetry to remote clients. It counts vehicles crossing a virtual line (same as the basic line-cross example) and simultaneously broadcasts frame-by-frame statistics -- crossing counts, recent track IDs, and per-object bounding boxes -- to any connected TCP client.
 
 Use this for remote monitoring dashboards, logging infrastructure, or any deployment where inference results need to be consumed by external systems over the network.
@@ -45,14 +51,22 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import os
 import socket
 import socketserver
+import sys
 import threading
 from typing import Iterable
 
 import cv2
 
 from axelera import types
+
+
+if __name__ == '__main__':
+    # Application Framework is not a package, so add it to the path to import it
+    sys.path.append(os.path.dirname(os.path.dirname(__file__)))
+
 from axelera.app import config, logging_utils
 from axelera.app.display import App
 from axelera.app.stream import create_inference_stream
@@ -127,7 +141,7 @@ class RemoteBroadcaster:
 
 
 network = "yolov5m-v7-coco-tracker"
-source = config.env.framework / "media/traffic1_480p.mp4"
+source = config.env.framework / "media/h265/traffic1_480p.mp4"
 vehicles = {2, 5, 7}  # car, bus, truck
 
 stream = create_inference_stream(
@@ -178,7 +192,7 @@ def main(window, stream, broadcaster: RemoteBroadcaster):
     frame_count = 0
     for frame_result in stream:
         frame_count += 1
-        image = frame_result.image.asarray().copy()
+        image = frame_result.image.asarray(types.ColorFormat.BGR).copy()
 
         if mid_line_start is None:
             height, width, _ = image.shape
@@ -242,7 +256,7 @@ def main(window, stream, broadcaster: RemoteBroadcaster):
         )
 
         window.show(
-            types.Image.fromarray(image, frame_result.image.color_format),
+            types.Image.fromarray(image, types.ColorFormat.BGR),
             frame_result.meta,
             frame_result.stream_id,
         )
@@ -260,6 +274,7 @@ with App(renderer=True, opengl=stream.hardware_caps.opengl) as app:
         app.start_thread(main, (wnd, stream, broadcaster), name='InferenceThread')
         app.run()
     finally:
+        stream.stop()
         broadcaster.shutdown()
 ```
 

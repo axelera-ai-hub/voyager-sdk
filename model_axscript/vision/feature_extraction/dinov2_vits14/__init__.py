@@ -23,6 +23,9 @@ from pathlib import Path
 
 MODEL_TAG = "dinov2-vits14"
 
+# The licence the checkpoint's publisher states (the card's `license`).
+LICENSE = "Apache-2.0"
+
 _REPO_ID = "facebook/dinov2-small"
 
 

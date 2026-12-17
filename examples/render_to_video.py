@@ -1,82 +1,67 @@
 #!/usr/bin/env python
 # Copyright Axelera AI, 2025
-"""Render an inference stream using OpenGL, and
+"""Render an inference stream of two sources and save it to a video file.
 
 This demo shows how to:
   * Save a composite output video of multiple input sources
-  * Poll the latest rendered frames via Surface.latest
-  * Write 600 frames to a file at 60fps (about 10 seconds output) with cv2
+  * Read rendered frames back with Surface.render, on any renderer
+  * Write 600 frames to a file with cv2 at source 0's frame rate, or 30 fps for a source
+    that sets none (10 seconds at 60fps)
 """
 
 from __future__ import annotations
 
 import os
-import queue
 import sys
-import threading
-import time
-from axelera import types
 
 if __name__ == '__main__':
     # Application Framework is not a package, so add it to the path to import it
     sys.path.append(os.path.dirname(os.path.dirname(__file__)))
 
 from axelera.app import create_inference_stream, display, config
+from axelera.runtime2 import img
 
 framework = config.env.framework
 NETWORK = "yolov5m-v7-coco-tracker"
 SOURCES = [
-    str(framework / "media/traffic2_480p.mp4@60"),
-    str(framework / "media/traffic3_480p.mp4@60"),
+    str(framework / "media/h265/traffic2_480p.mp4@60"),
+    str(framework / "media/h265/traffic3_480p.mp4@60"),
 ]
 SURFACE_SIZE = (848 * 2, 480)
+FRAMES = 600
 
 
 import cv2
 
 
-class Writer:
-    def __init__(self, surface, filename, fps, frame_size):
-        cc = cv2.VideoWriter_fourcc(*'mp4v')
-        self._writer = cv2.VideoWriter(filename, cc, fps, frame_size)
-        self._fps = fps
-        self._q = queue.Queue()
-        self._thread = threading.Thread(target=self._worker)
-        self._stop_event = threading.Event()
-        self._surface = surface
-
-    def _worker(self):
-        last_frame = time.time()
-        n = 0
-        while not self._stop_event.is_set():
-            self._writer.write(self._surface.latest.asarray(types.ColorFormat.BGR))
-            now = time.time()
-            time.sleep(max(0, 1 / self._fps - (now - last_frame)))
-            last_frame = now
-            if n >= 600:
-                self._stop_event.set()
-            n += 1
-
-        self._writer.release()
-
-    def __enter__(self):
-        self._thread.start()
-        return self
-
-    def __exit__(self, *exc):
-        self._stop_event.set()
-        self._thread.join()
-
-
 def inference_worker(surface: display.Surface, stream):
+    '''Write one video frame per frame of source 0, showing every source as it is then.'''
     try:
-        max_fps = max(s.fps for s in stream.sources.values())
-        print(f"Source max FPS: {max_fps}")
-        with Writer(surface, "output.mp4", fps=max_fps, frame_size=SURFACE_SIZE) as writer:
+        fps = stream.sources[0].fps
+        if fps <= 0:
+            # 0 or -1 for a source whose rate the stream cannot read, such as a camera or an
+            # image directory without '@<fps>'; a video file reports its own rate
+            fps = 30
+        print(f"Source 0 FPS: {fps}")
+        cc = cv2.VideoWriter_fourcc(*'mp4v')
+        writer = cv2.VideoWriter("output.mp4", cc, fps, SURFACE_SIZE)
+        if not writer.isOpened():
+            raise RuntimeError(f"cannot open output.mp4 for writing at {fps} fps")
+        try:
+            written = 0
             for frame_result in stream:
-                surface.push(frame_result.image, frame_result.meta, frame_result.stream_id)
-                if writer._stop_event.is_set():
+                args = (frame_result.image, frame_result.meta, frame_result.stream_id)
+                if frame_result.stream_id != 0:
+                    surface.push(*args)
+                    continue
+                # The OpenGL renderer returns a different image type; from_any takes either
+                rendered = img.Image.from_any(surface.render(*args))
+                writer.write(rendered.convert('BGR').to_numpy())
+                written += 1
+                if written >= FRAMES:
                     break
+        finally:
+            writer.release()
     finally:
         stream.stop()
 
@@ -85,6 +70,8 @@ def main():
     stream = create_inference_stream(network=NETWORK, sources=SOURCES)
     with display.App(renderer=True) as app:
         surface = app.create_surface(SURFACE_SIZE)
+        # surface.render() returns once the frame is drawn, and app.run() below drives the
+        # renderer on this thread, so the stream runs on a worker thread.
         app.start_thread(inference_worker, (surface, stream), name="InferenceThread")
         app.run(interval=1 / 60)
 

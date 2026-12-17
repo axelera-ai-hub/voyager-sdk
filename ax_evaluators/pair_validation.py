@@ -145,8 +145,20 @@ def plot_roc(tprs: np.ndarray, fprs: np.ndarray, roc_file_path: str = "roc_curve
         tprs (np.ndarray): true positive rates
         fprs (np.ndarray): false positive rates
         roc_file_path (str): file path to save the ROC curve plot
+
+    The plot is an extra: without matplotlib it is skipped with a warning, and the
+    evaluator still reports every metric.
     """
-    import matplotlib.pyplot as plt
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError as e:
+        LOG.warning(
+            "Not saving the ROC curve to %s: matplotlib cannot be imported (%s). "
+            "The metrics are unaffected; install matplotlib to get the plot.",
+            roc_file_path,
+            e,
+        )
+        return
 
     mean_tpr = np.mean(tprs, axis=0)
     mean_fpr = np.mean(fprs, axis=0)

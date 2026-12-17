@@ -54,16 +54,26 @@ def _shared_bundle(
 ) -> QuantizedModel:
     """Quantize the reference model once (minimal calibration) and persist it.
 
-    Reuses a previously saved bundle at bundle_dir unless requantize is set,
-    so repeated invocations (or per-impl processes) share identical quantized weights.
+    Reuses a previously saved bundle at bundle_dir unless requantize is set or its recorded
+    quant key differs from ``config``'s, so repeated invocations (or per-impl processes) share
+    identical quantized weights and never a bundle calibrated for another recipe.
     """
+    from ..artifact_key import cache_ok, quant_key, write_cache_key
+
     bundle_dir = Path(bundle_dir)
-    if (bundle_dir / "quantized_model.json").exists() and not requantize:
+    key = quant_key(config)
+    if (
+        (bundle_dir / "quantized_model.json").exists()
+        and not requantize
+        and (bundle_dir / "cache_key.json").exists()
+        and cache_ok(bundle_dir, key)
+    ):
         logger.info("reusing saved quantized bundle at %s", bundle_dir)
         return QuantizedModel.load(bundle_dir)
     logger.info("quantizing reference model (single-forward calibration)")
     bundle = export_quantized_model(config)
     bundle.save(bundle_dir)
+    write_cache_key(bundle_dir, key)
     logger.info("saved quantized bundle to %s", bundle_dir)
     return bundle
 
@@ -141,15 +151,22 @@ def benchmark_implementations(
         num_calib_samples=1,
         generation=generation,
     )
-    bundle = _shared_bundle(base, artifact_root / "quantized_model", requantize=requantize)
-
+    from ..artifact_key import quant_key
     from ..generate import load_tokenizer
 
     tokenizer = load_tokenizer(repo_id)
 
+    # One bundle per distinct quant recipe: implementations of one architecture can still
+    # quantize differently (a recipe step only some kernels run).
+    bundles: dict[str, QuantizedModel] = {}
     results: dict[str, dict] = {}
     for impl_name in implementations:
         cfg = replace(base, implementation=impl_name, artifact_dir=artifact_root / impl_name)
+        recipe = json.dumps(quant_key(cfg), sort_keys=True, default=str)
+        if recipe not in bundles:
+            bundle_dir = artifact_root / "quantized_model" / f"recipe{len(bundles)}"
+            bundles[recipe] = _shared_bundle(cfg, bundle_dir, requantize=requantize)
+        bundle = bundles[recipe]
         try:
             results[impl_name] = _compile_and_time(
                 impl_name, bundle, cfg, tokenizer, prompt, recompile

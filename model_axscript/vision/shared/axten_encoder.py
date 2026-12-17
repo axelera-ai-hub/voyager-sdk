@@ -25,6 +25,7 @@ through its own `device_model_json` field rather than the files being moved.
 
 from __future__ import annotations
 
+import importlib
 import json
 from pathlib import Path
 import re
@@ -197,8 +198,8 @@ def check_head_fits(config, source, reference, pixels, image_size: int) -> None:
     `imported_dino.build_artifact` runs this check on its own path and this builder had none,
     so a mismatched head reached the first matmul inside the compiler and came back as
     `a and b must have same reduction dim, but got [1370, 384] X [768, 12]`, which names
-    neither the head nor the backbone. Every shipped segmentation card builds through here,
-    so that was the path a customer actually took.
+    neither the head nor the backbone. A segmentation card whose `implementation` is
+    `dinov2-axten` builds through here, so this is the path a customer takes on one.
     """
     head_spec = _head_this_builder_bakes(config)
     if not head_spec:
@@ -232,13 +233,42 @@ def axten_config(config, artifact_dir: Path) -> Any:
     DEVICE_LOST at run time.
     """
     from axelera.compiler import axten
+    from axelera.config import HardwareGeneration
 
     return axten.AxtenConfig(
         name=_model_name(config),
         output_dir=artifact_dir,
+        generation=HardwareGeneration[config.generation],
         num_cores=config.shard,
         num_sub_devices=None if config.shard == 1 else config.shard,
+        # Only when on, so a compiler whose AltoConfig lacks the field still builds the rest.
+        alto_overrides={"dpu_unroll": True} if config.dpu_unroll else {},
     )
+
+
+def _require_fc1_core_split(source, reference, pixels, image_size: int, shard: int) -> None:
+    """Refuse, before the compile, a shard this axten cannot split the MLP's fc1 across.
+
+    An axten without `fc1_shard_cores` N-shards fc1 over `min(shard, 3)` cores, and its compile
+    fails late when that does not divide fc1's block count (ViT-L: 64 blocks on 4 cores).
+    """
+    if shard < 2:
+        return
+    vit_kernels = importlib.import_module("axelera.compiler.axten.models.vit.optimized_impl")
+    if hasattr(vit_kernels, "fc1_shard_cores"):
+        return
+    seq_real = int(source.seq_len(reference, pixels))
+    padded = -(-seq_real // _RECIPE_SEQ_GRANULARITY) * _RECIPE_SEQ_GRANULARITY
+    block = source.block_config(reference, padded, image_size)
+    fc1_blocks = int(block.padded_intermediate) // 64  # one block is one 64-lane PWORD
+    cores = min(int(shard), 3)
+    if fc1_blocks % cores:
+        raise RuntimeError(
+            f"shard={shard} needs an axten that splits fc1 over a core count dividing its "
+            f"{fc1_blocks} blocks (`fc1_shard_cores`); this one splits it over {cores} cores, "
+            f"and the compile would fail with 'split_output requires N_BLOCKS ({fc1_blocks}) "
+            f"divisible by cores ({cores})'"
+        )
 
 
 #: The sequence granularity `DinoBlockConfig.validate` demands, because the IN-TREE recipe packs
@@ -359,7 +389,8 @@ def write_runtime_artifact(config, compiled, reference, pixels, image_size: int)
         "seg_head": seg_num_classes is not None,
         "seg_num_classes": seg_num_classes,
         "final_norm": bool(config.final_norm),
-        **build_provenance(config),
+        # axten never places the calibration on `config.cal_device`, so it records none.
+        **build_provenance(config, cal_device=None),
         "compiler": _compiler_versions(),
     }
     (artifact_dir / "meta.json").write_text(json.dumps(meta, indent=2))
@@ -377,9 +408,12 @@ def write_runtime_artifact(config, compiled, reference, pixels, image_size: int)
     write_pipeline_json(
         artifact_dir,
         implementation=config.implementation,
+        dpu_unroll=config.dpu_unroll,
         device_model_json=str(model_json),
         image_size=image_size,
         graphs=graphs,
+        generation=config.generation,
+        shard=config.shard,
     )
 
 
@@ -389,7 +423,12 @@ def write_runtime_artifact(config, compiled, reference, pixels, image_size: int)
 #: which the compiler's own suite says not to do (a bare instance prepended to "all" claims the
 #: internals of the block patterns behind it). The DEFAULTS happen to agree today, so a card
 #: leaving them alone is unaffected; a card that changed one would be ignored without a word.
-_COMPILER_OWNED_CALIBRATION = ("smooth_alpha", "calib_method", "percentile")
+_COMPILER_OWNED_CALIBRATION = (
+    "smooth_alpha",
+    "calib_method",
+    "percentile",
+    "sdpa_weights_zero_point",
+)
 
 
 def _refuse_unhonoured_knobs(config) -> None:
@@ -466,6 +505,7 @@ def build_artifact(config):
     # Before the compile, so a head that does not fit the backbone costs seconds rather than
     # surfacing minutes in as a shape error naming neither side.
     check_head_fits(config, source, reference, calibration[0], image_size)
+    _require_fc1_core_split(source, reference, calibration[0], image_size, config.shard)
     compiled = axten.compile(
         exportable_module(config, source, reference),
         calibration[0],

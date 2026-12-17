@@ -17,6 +17,9 @@ from .base import AxTaskMeta  # noqa : E402 not at top of file. But we must igno
 from .gst_decode_utils import (  # noqa : E402 not at top of file. But we must ignore the warnings
     decode_bbox,
 )
+from .tracker import (  # noqa : E402 not at top of file. But we must ignore the warnings
+    APPEARANCE_KEY,
+)
 
 try:
     from gi.repository import Gst
@@ -165,6 +168,8 @@ class GstMetaAssembler:
             getattr(tracker_meta, 'object_meta', {}) or {},
         ):
             for task_name, track_map in source.items():
+                if task_name == APPEARANCE_KEY:
+                    continue  # per-track data, read through TrackedObject.appearance_embedding
                 if isinstance(track_map, dict):
                     cascades_by_task.setdefault(task_name, {}).update(track_map)
 

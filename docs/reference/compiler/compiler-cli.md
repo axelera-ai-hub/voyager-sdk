@@ -3,12 +3,12 @@ title: "Compiler CLI"
 ---
 # Compiler CLI
 
-The `axcompile` command converts an ONNX model into a compiled `.axm` binary ready to run on Metis hardware. It handles quantization (FP32 → int8) and hardware-specific optimization in one step.
+The `axcompile` command converts an ONNX model into a compiled `.axm` binary ready to run on an Axelera AI device. It handles quantization (FP32 → int8) and hardware-specific optimization in one step.
 
 See [Model Formats](../pipeline/model-formats.md) for an explanation of what compilation produces and where the output files land.
 
 ---
- 
+
 ## Basic usage
 
 ```bash
@@ -26,11 +26,11 @@ This compiles the ONNX model using default settings and writes all artifacts to 
 Generate a default configuration file, edit it, then pass it to the compiler:
 
 ```bash
-# Write default_conf.json to the output directory
-axcompile --generate-config /path/to/output/
+# Write default_conf.toml to the output directory (--config-format json writes default_conf.json)
+axcompile --generate-config -o /path/to/output/
 
-# Compile using the modified config
-axcompile -i model.onnx --conf /path/to/output/default_conf.json -o /path/to/output/
+# Compile using the modified config; --overwrite lets axcompile write into the existing directory
+axcompile -i model.onnx --config /path/to/output/default_conf.toml -o /path/to/output/ --overwrite
 ```
 
 ### Quantize only
@@ -73,25 +73,25 @@ axcompile -i model.onnx \
 The `--transform` argument accepts a path to a Python file, optionally followed by `:function_name` to select a specific function:
 
 ```bash
---transform preprocess.py                # loads ‘get_preprocess_transform’ (default)
---transform preprocess.py:my_func        # loads ‘my_func’
+--transform preprocess.py                # loads 'get_preprocess_transform' (default)
+--transform preprocess.py:my_func        # loads 'my_func'
 ```
 
 The transform file must define a function with the signature:
- 
- ```python
+
+```python
 def my_func(image: PIL.Image.Image | np.ndarray) -> torch.Tensor:
-     ...
-     return tensor
- ```
- 
+    ...
+    return tensor
+```
+
 If no `:function_name` is given, the function `get_preprocess_transform` is loaded by default.
 
 | Option | Values | Description |
 |--------|--------|-------------|
 | `--color-format` | `RGB` (default), `BGR`, `GRAY` | Color format of input images |
 | `--imreader-backend` | `PIL` (default), `OPENCV` | Library used to load images |
-| `--input-data-layout` | `NCHW`, `NHWC` | Tensor layout |
+| `--input-data-layout` | `NCHW` (default), `NHWC` | Tensor layout |
 
 ### Reusing CLI arguments
 
@@ -102,6 +102,16 @@ axcompile -i new_model.onnx --cli-args /path/to/previous/cli_args.json -o /new/o
 ```
 
 Any flags passed explicitly in the current invocation override values in `cli_args.json`.
+
+### Other options
+
+| Option | Description |
+|--------|-------------|
+| `--overwrite` | Allow writing into an existing output directory. Without it, `axcompile` stops with an error when the `-o` directory already exists. |
+| `--dataset-len N`, `-n N` | Number of images to take from `--imageset` for calibration (default: 100) |
+| `--seed N` | Random seed for deterministic calibration |
+| `--log-level LEVEL` | Compiler log verbosity: `DEBUG`, `INFO` (default), `WARNING`, `ERROR` or `CRITICAL` |
+| `--config-format FORMAT` | Format written by `--generate-config`: `toml` (default) or `json` |
 
 ### All options
 

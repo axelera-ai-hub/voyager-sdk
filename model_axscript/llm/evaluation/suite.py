@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import warnings
 
+from ...shared.cli import prompt_token_sizes
 from ..generate import GenerationConfig
 from .metrics import (
     DeviceDecodeConsistencyMetric,
@@ -108,7 +109,7 @@ def run_evaluation(
     metrics still run.
     """
     ctx = EvalContext(config, **context_kwargs)
-    if getattr(config, "parallel", False):
+    if config.parallel:
         # No serial fallback: a parallel-build failure should surface (it usually signals a real
         # parallel-specific bug), not be masked by a silent, slower sequential re-run.
         return EvalReport(
@@ -175,7 +176,7 @@ def _parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="total calibration samples (forwards), split across the source mix by "
-        "weight; default uses the full production mix (~4232)",
+        "weight; default uses the full production mix (~3.2k)",
     )
     # The quantized bundle and the compiled artifact are cached under --artifact-dir and
     # auto-reused when their inputs are unchanged (bundle key = repo/calib/smoothing/device_lm_head;
@@ -214,9 +215,11 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--prompt", default=None, help="prompt (seed text) for the performance run")
     p.add_argument(
         "--prompt-tokens",
-        type=int,
+        type=prompt_token_sizes,
         default=None,
-        help="benchmark a synthesized prompt of this many tokens (TTFT vs prompt length)",
+        metavar="N",
+        help="benchmark a prompt of exactly N tokens, the seed tiled (TTFT vs prompt length). "
+        "Read as the model door reads it; one size here",
     )
     p.add_argument(
         "--eval-max-tokens", type=int, default=None, help="cap on the perplexity corpus tokens"
@@ -275,8 +278,26 @@ def _quiet_huggingface() -> None:
         pass
 
 
+def _refuse_the_prompt_size(args) -> None:
+    """Refuse a `--prompt-tokens` the performance metric could not time, before anything loads."""
+    if args.prompt_tokens is None:
+        return
+    sizes = ",".join(map(str, args.prompt_tokens))
+    if len(args.prompt_tokens) > 1:
+        raise SystemExit(
+            f"error: --prompt-tokens {sizes}: the performance metric times one prompt length, "
+            f"so it takes one size"
+        )
+    if args.prompt_tokens[0] >= args.context_len:
+        raise SystemExit(
+            f"error: --prompt-tokens {sizes} leaves no room for an answer in the "
+            f"{args.context_len}-token context; at most {args.context_len - 1}"
+        )
+
+
 def main(argv=None) -> EvalReport:
     args = _parser().parse_args(argv)
+    _refuse_the_prompt_size(args)
     _quiet_huggingface()
     logging.basicConfig(level=args.log_level, format="%(asctime)s %(levelname)s %(message)s")
     logging.getLogger().setLevel(args.log_level)  # in case logging was already configured
@@ -311,7 +332,7 @@ def main(argv=None) -> EvalReport:
     if args.prompt is not None:
         context_kwargs["prompt"] = args.prompt
     if args.prompt_tokens is not None:
-        context_kwargs["prompt_tokens"] = args.prompt_tokens
+        context_kwargs["prompt_tokens"] = args.prompt_tokens[0]
     if args.eval_max_tokens is not None:
         context_kwargs["eval_max_tokens"] = args.eval_max_tokens
     report = run_evaluation(

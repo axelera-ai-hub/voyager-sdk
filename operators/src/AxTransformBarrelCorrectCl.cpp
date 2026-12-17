@@ -1,14 +1,21 @@
 // Copyright Axelera AI, 2024
 #include <array>
+#include <filesystem>
+#include <fstream>
+#include <set>
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
+#include "AxClKernels.hpp"
 #include "AxDataInterface.h"
 #include "AxLog.hpp"
 #include "AxMeta.hpp"
 #include "AxOpUtils.hpp"
 #include "AxOpenCl.hpp"
+
+#include <optional>
 #include "AxUtils.hpp"
+#include "AxVulkanFrame.hpp"
 
 
 class CLBarrelCorrect;
@@ -24,56 +31,31 @@ struct barrelcorrect_properties {
   std::unique_ptr<CLBarrelCorrect> barrelcorrect;
 };
 
-const char *const barrel_correct = R"##(
-float2 barrel_distortion_correction(
-    float x, float y, const float2 focal, const float2 centre,
-    float4 new_camera_props, __constant const float *coeffs)
+//  The same kernel in GLSL, for the Vulkan compute path. Barrel correct
+//  samples bilinear at a radially distorted coordinate.
+std::string
+build_glsl_kernel_source(AxVideoFormat in_format, AxVideoFormat out_format,
+    int num_planes, bool has_fp16)
 {
-    const float k1 = coeffs[0];
-    const float k2 = coeffs[1];
-    const float p1 = coeffs[2];
-    const float p2 = coeffs[3];
-    const float k3 = coeffs[4];
-    const float fx_new = new_camera_props.x;
-    const float fy_new = new_camera_props.y;
-    const float cx_new = new_camera_props.z;
-    const float cy_new = new_camera_props.w;
-    // Convert pixel coordinates to normalized coordinates (x_n, y_n)
-    const float2 new_xy = (float2)(x - cx_new, y - cy_new) / (float2)(fx_new, fy_new);
-    const float x_n = new_xy.x;
-    const float y_n = new_xy.y;
-    const float r2 = x_n * x_n + y_n * y_n;
-    const float r4 = r2 * r2;
-    const float r6 = r4 * r2;
+  const auto input = ax_utils::get_glsl_input_details(
+      in_format, ax_utils::Interpolation::bilinear, num_planes);
+  const auto output = ax_utils::get_glsl_output_details(in_format, out_format,
+      /*normalized=*/false);
 
-    // Radial and tangential distortion
-    const float radial = 1.0f + k1 * r2 + k2 * r4 + k3 * r6;
-    const float2 tangential = (float2)(2.0f * p1 * x_n * y_n + p2 * (r2 + 2.0f * x_n * x_n),
-                                            p1 * (r2 + 2.0f * y_n * y_n) + 2.0f * p2 * x_n * y_n);
-
-    const float2 distorted = mad(radial, new_xy, tangential);
-    // Map back to pixel coordinates in the original image
-    return  mad(focal, distorted, centre);
+  std::string src = ax_utils::get_glsl_kernel_utils(has_fp16);
+  src += ax_utils::get_glsl_buffer_declarations(in_format, num_planes);
+  src += ax_utils::get_glsl_params_block(in_format, num_planes, ax_cl_kernels::barrel_glsl_params);
+  //  The OpenCL leaves the image description's crop at zero and passes fill 0.
+  src += ax_utils::get_glsl_image_description({ "p.image_dims.x", "p.image_dims.y" });
+  src += ax_utils::get_glsl_common_utils();
+  src += input.input_params;
+  src += output.input_params;
+  src += ax_cl_kernels::barrel_glsl;
+  src += input.sampler;
+  src += output.sampler;
+  src += "}\n";
+  return src;
 }
-
-__kernel void barrel_correct(%s__global %s *out, int4 image_dims,
-                        int4 strides, int4 offsets, const float x_scale, const float y_scale, const float4 camera_props,
-                        float4 new_camera_props, __constant const float *coeffs, float16 color_matrix) {
-
-    const int col = get_global_id(0);
-    const int row = get_global_id(1);
-    if (row >= image_dims.w || col >= image_dims.z) {
-      return;
-    }
-    float x = (col + 0.5F) * x_scale;
-    float y = (row + 0.5F) * y_scale;
-    float2 focal = camera_props.xy;
-    float2 centre = camera_props.zw;
-    float2 corrected = barrel_distortion_correction(x, y, focal, centre, new_camera_props, coeffs);
-    image_description img = { .image_dims = image_dims, .strides = strides, .offsets = offsets };
-    uchar fill = 0;
-)##";
-
 
 using ax_utils::buffer_details;
 using ax_utils::CLProgram;
@@ -84,8 +66,6 @@ build_kernel(ax_utils::CLProgram &program, AxVideoFormat in_format,
     AxVideoFormat out_format, int num_planes)
 {
   bool fp16 = program.has_fp16();
-  std::string kernel_code = barrel_correct;
-
   auto input_details = ax_utils::get_input_details(
       in_format, ax_utils::Interpolation::bilinear, num_planes);
   auto output_details = ax_utils::get_output_details(in_format, out_format);
@@ -94,16 +74,16 @@ build_kernel(ax_utils::CLProgram &program, AxVideoFormat in_format,
   const auto &output_code = output_details.sampler;
   const auto &sampler_code = input_details.sampler;
 
-  auto n = snprintf(nullptr, 0, kernel_code.c_str(),
+  auto n = snprintf(nullptr, 0, ax_cl_kernels::barrel,
       input_details.input_params.c_str(), out_type.c_str());
   std::vector<char> buffer(n + 1);
-  snprintf(buffer.data(), buffer.size(), kernel_code.c_str(),
+  snprintf(buffer.data(), buffer.size(), ax_cl_kernels::barrel,
       input_details.input_params.c_str(), out_type.c_str());
   auto final_kernel = std::string(buffer.data());
   final_kernel += sampler_code;
   final_kernel += output_code;
   final_kernel = ax_utils::get_kernel_utils(0, fp16) + final_kernel;
-  return program.build_kernel_from_source(final_kernel, "barrel_correct");
+  return program.build_kernel_from_source(final_kernel, ax_cl_kernels::barrel_name);
 }
 
 cv::Mat
@@ -134,7 +114,9 @@ class CLBarrelCorrect
 
   public:
   CLBarrelCorrect(opencl_details *context, Ax::Logger &logger)
-      : program("", context, logger)
+      : cl_context(context ? std::optional<ax_utils::opencl_details>(*context) : std::nullopt),
+        cl_logger(logger),
+        vk_frames(logger, "barrelcorrect_cl")
   {
   }
 
@@ -149,9 +131,7 @@ class CLBarrelCorrect
       const barrelcorrect_properties &prop)
   {
     auto num_planes = ax_utils::get_num_planes(in);
-    auto converter = get_converter(program, in.format, out.format, num_planes);
     bool start_flush = !prop.downstream_supports_opencl;
-    auto outbuf = program.create_buffer(out, CL_MEM_WRITE_ONLY | CL_MEM_USE_HOST_PTR);
     auto width = prop.normalised ? static_cast<float>(in.width) : 1.0F;
     auto height = prop.normalised ? static_cast<float>(in.height) : 1.0F;
     auto original_camera_props = std::array<cl_float, 4>{
@@ -162,12 +142,6 @@ class CLBarrelCorrect
     };
     auto x_scale = static_cast<float>(in.width) / static_cast<float>(out.width);
     auto y_scale = static_cast<float>(in.height) / static_cast<float>(out.height);
-    if (!distort_coeffs) {
-      distort_coeffs = program.create_buffer(1,
-          prop.distort_coefs.size() * sizeof(prop.distort_coefs[0]),
-          CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
-          const_cast<float *>(prop.distort_coefs.data()), 1);
-    }
     if (camera_props.empty()) {
       auto new_matrix
           = determine_optimal_matrix(prop.distort_coefs, original_camera_props, in);
@@ -179,21 +153,82 @@ class CLBarrelCorrect
       };
     }
     cl_int4 image_dims = { in.width, in.height, out.width, out.height };
-    auto ri = ax_utils::prepare_run_inputs(program, in, out, num_planes);
-    program.set_kernel_args(converter, 0, ri.in_bufs, *outbuf, image_dims,
+    //  init_and_set_static_properties_with_context checks there are five.
+    const cl_float8 coefs{ { prop.distort_coefs[0], prop.distort_coefs[1],
+        prop.distort_coefs[2], prop.distort_coefs[3], prop.distort_coefs[4] } };
+
+    if (auto frame = vk_frames.frame(in, out)) {
+      auto &vk_kernel = frame->program->build_kernel_from_source(
+          build_glsl_kernel_source(
+              in.format, out.format, num_planes, frame->program->has_fp16()),
+          "main");
+      //  The float8 split in two, as the GLSL block declares it.
+      const cl_float4 coefs_lo{ { coefs.s[0], coefs.s[1], coefs.s[2], coefs.s[3] } };
+      const cl_float4 coefs_hi{ { coefs.s[4], coefs.s[5], coefs.s[6], coefs.s[7] } };
+      const cl_float4 original{ { original_camera_props[0], original_camera_props[1],
+          original_camera_props[2], original_camera_props[3] } };
+      const cl_float4 optimal{ { camera_props[0], camera_props[1],
+          camera_props[2], camera_props[3] } };
+      const auto color_matrix
+          = ax_utils::get_color_conversion_matrix(in.format, out.format);
+      frame->program->set_kernel_args(vk_kernel, 0, frame->in, frame->out,
+          image_dims, ax_utils::build_strides(in, out),
+          ax_utils::build_offsets(in, out, num_planes), x_scale, y_scale, original, optimal,
+          coefs_lo, coefs_hi, ax_utils::VkProgram::Mat34Rows{ color_matrix.s });
+      ax_utils::dispatch_vulkan(*frame->program, vk_kernel, out.width, out.height, in, out);
+      return 0;
+    }
+
+    //  Everything below builds or touches OpenCL, so it all sits after the
+    //  Vulkan decision: that path must not create a cl_mem it never uses, and
+    //  on a machine with no OpenCL device it must not ask for one at all.
+    auto converter = get_converter(cl(), in.format, out.format, num_planes);
+    auto outbuf = cl().create_buffer(out, CL_MEM_WRITE_ONLY | CL_MEM_USE_HOST_PTR);
+    auto ri = ax_utils::prepare_run_inputs(cl(), in, out, num_planes);
+    cl().set_kernel_args(converter, 0, ri.in_bufs, *outbuf, image_dims,
         ri.strides, ri.offsets, x_scale, y_scale, original_camera_props,
-        camera_props, *distort_coeffs, ri.color_matrix);
-    return run_kernel(program, converter, in, out, ri.in_bufs[0], outbuf, start_flush);
+        camera_props, coefs, ri.color_matrix);
+    return run_kernel(cl(), converter, in, out, ri.in_bufs[0], outbuf, start_flush);
+  }
+
+  //  The `vulkan` property: how a pipeline asks this operator to run its
+  //  kernel on Vulkan rather than OpenCL.
+  void request_vulkan(bool requested)
+  {
+    vk_frames.request(requested);
+  }
+
+  bool can_use_dmabuf() const
+  {
+    //  Asked during caps negotiation, before any frame. With Vulkan requested
+    //  it must not build an OpenCL device to answer; the Vulkan device does.
+    return vk_frames.requested() ? ax_utils::vulkan_compute_can_import_dmabuf() :
+                                   cl().can_use_dmabuf();
+  }
+
+  //  Built on first OpenCL use, never at construction: a run whose every frame
+  //  goes to Vulkan must work on a box that has no OpenCL device at all, and
+  //  CLProgram's constructor needs one.
+  ax_utils::CLProgram &cl() const
+  {
+    if (!cl_program) {
+      cl_program.emplace("", cl_context ? &*cl_context : nullptr, cl_logger);
+    }
+    return *cl_program;
   }
 
   private:
-  CLProgram program;
+  //  A copy, not the caller's pointer: the handle behind it is destroyed when
+  //  initialisation returns, while the device may not be built until the
+  //  first frame that needs one.
+  mutable std::optional<ax_utils::opencl_details> cl_context;
+  Ax::Logger &cl_logger;
+  mutable std::optional<ax_utils::CLProgram> cl_program;
+  ax_utils::VulkanFrames vk_frames;
   int error{};
   ax_utils::KernelCache kernel_cache;
   std::vector<cl_float> camera_props{};
-  CLProgram::ax_buffer distort_coeffs{ nullptr };
 };
-
 
 extern "C" const std::unordered_set<std::string> &
 allowed_properties()
@@ -207,6 +242,7 @@ allowed_properties()
     "width",
     "height",
     "size",
+    "vulkan",
   };
   return allowed_properties;
 }
@@ -244,6 +280,8 @@ init_and_set_static_properties_with_context(
   }
   prop->barrelcorrect = std::make_unique<CLBarrelCorrect>(
       static_cast<opencl_details *>(context), logger);
+  prop->barrelcorrect->request_vulkan(
+      Ax::get_property(input, "vulkan", "barrelcorrect_static_properties", false));
   if (prop->size > 0 && (prop->width > 0 || prop->height > 0)) {
     throw std::runtime_error("You must provide only one of width/height or size");
   }
@@ -336,6 +374,9 @@ query_supports(Ax::PluginFeature feature, const barrelcorrect_properties *prop,
 {
   if (feature == Ax::PluginFeature::opencl_buffers) {
     return 1;
+  }
+  if (feature == Ax::PluginFeature::dmabuf_buffers) {
+    return prop->barrelcorrect->can_use_dmabuf();
   }
   return Ax::PluginFeatureDefaults(feature);
 }

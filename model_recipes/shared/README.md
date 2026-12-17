@@ -66,7 +66,7 @@ config) sets the cached copy aside for each import, with
 This directory travels with a recipe. `axzoo fork --script` and `axzoo build`
 copy it next to the script they emit, and the wheel carries a copy for an
 install with no source checkout. So a fork of yours is yours to change: nothing
-regenerates it, and `axzoo drift-check` does not touch it.
+regenerates it.
 
-In the SDK's own tree it is hand-written and shared by all 54 recipes, so a
-change here changes every one of them.
+In the SDK's own tree it is hand-written and shared by every recipe under
+`model_recipes/`, so a change here changes all of them.

@@ -32,11 +32,14 @@ def _fmt(seconds: float) -> str:
     return f"{h}h {m:02d}m {s:02d}s"
 
 
-def resolve_device_lm_head(flag: bool | None, impl) -> bool:
-    """This CLI's default is the implementation's device head where it provides one. The shipped
-    cards and ``GenerationConfig`` default to the host head (their goldens were measured with
-    it), so a front-door build of the same model differs from this one exactly here."""
-    return impl.provides_device_head if flag is None else flag
+def resolve_device_lm_head(flag: bool | None, impl, phases=("prefill", "decode")) -> bool:
+    """This CLI's default is the implementation's device head where it provides one and the build
+    compiles the decode graph it runs in. The shipped cards and ``GenerationConfig`` default to
+    the host head (their goldens were measured with it), so a front-door build of the same model
+    differs from this one exactly here."""
+    if flag is not None:
+        return flag
+    return impl.provides_device_head and "decode" in phases
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -85,6 +88,14 @@ def _parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--num-cores", type=int, default=1)
     p.add_argument(
+        "--batch-size",
+        type=int,
+        default=1,
+        help="sequences per device call; >1 compiles a batched graph (needs an "
+        "implementation whose kernels carry a batch axis -- the attention ones do, the "
+        "recurrent ones do not; see Implementation.supports_batching)",
+    )
+    p.add_argument(
         "--generation",
         default="OMEGA",
         choices=("OMEGA", "EUROPA"),
@@ -103,6 +114,85 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--calib-budget", type=int, default=None)
     p.add_argument("--smooth-alpha", type=float, default=0.8)
     p.add_argument("--qk-alpha", type=float, default=0.5)
+    clip = p.add_mutually_exclusive_group()
+    clip.add_argument(
+        "--clip-down-proj",
+        dest="clip_down_proj",
+        action="store_const",
+        const=True,
+        default=None,
+        help="clip the down_proj input ranges even where the architecture does not by default",
+    )
+    clip.add_argument(
+        "--no-clip-down-proj",
+        dest="clip_down_proj",
+        action="store_const",
+        const=False,
+        help="keep every down_proj input range at min/max, even where the architecture clips",
+    )
+    two_plane = p.add_mutually_exclusive_group()
+    two_plane.add_argument(
+        "--two-plane-softmax",
+        dest="two_plane_softmax",
+        action="store_const",
+        const=True,
+        default=None,
+        help="softmax weights as two int8 planes, even where the checkpoint does not by default "
+        "(Metis qwen3 only)",
+    )
+    two_plane.add_argument(
+        "--no-two-plane-softmax",
+        dest="two_plane_softmax",
+        action="store_const",
+        const=False,
+        help="keep the int8 softmax weights, even where the checkpoint runs two planes",
+    )
+    per_token = p.add_mutually_exclusive_group()
+    per_token.add_argument(
+        "--per-token-down-proj",
+        dest="per_token_down_proj",
+        action="store_const",
+        const=True,
+        default=None,
+        help="quantize the down_proj input per token, even where the checkpoint does not by "
+        "default (Metis qwen3 only)",
+    )
+    per_token.add_argument(
+        "--no-per-token-down-proj",
+        dest="per_token_down_proj",
+        action="store_const",
+        const=False,
+        help="keep the static down_proj input scale, even where the checkpoint quantizes it "
+        "per token",
+    )
+    p.add_argument(
+        "--hessian-device",
+        default=None,
+        help="where GPTQ accumulates its per-layer X^T X (e.g. cpu). Defaults to the "
+        "calibration device, which on Qwen3.5-0.8B means 2.07 GB of GPU held for the "
+        "whole pass, on top of the reference and ~0.5 GB per --calib-batch unit.",
+    )
+    p.add_argument(
+        "--hessian-dtype",
+        default="float32",
+        choices=("float32", "bfloat16", "float16"),
+        help="what those sums are PARKED in (the product is always formed in fp32). "
+        "bfloat16 halves their residency -- 31.6 GiB of fp32 Hessians on the 9B, 12.0 "
+        "bf16 with the input grouping -- and keeps fp32's range. float16 overflows: a "
+        "summed X^T X diagonal passes 65504.",
+    )
+    p.add_argument(
+        "--hessian-dir",
+        default=None,
+        help="park the fp32 GPTQ Hessians in memory-mapped files under DIR instead of RAM "
+        "(~101 GB on the 27B)",
+    )
+    p.add_argument(
+        "--no-gptq",
+        dest="gptq",
+        action="store_false",
+        help="round-to-nearest AxQ weights instead of GPTQ (control build)",
+    )
     p.add_argument(
         "--parallel", action="store_true", help="overlap device codegen with calibration"
     )
@@ -141,6 +231,7 @@ def main(argv=None) -> int:
     logging.basicConfig(level=args.log_level, format="%(asctime)s %(levelname)s %(message)s")
     logging.getLogger().setLevel(args.log_level)
 
+    from .artifact_key import artifact_key, cache_ok, write_cache_key
     from .evaluation.metrics import EvalContext
     from .generate import GenerationConfig
     from .implementation import get_implementation
@@ -157,8 +248,13 @@ def main(argv=None) -> int:
         artifact_dir=Path(args.artifact_dir),
         context_len=args.context_len,
         chunk_len=args.chunk_len,
-        device_lm_head=resolve_device_lm_head(args.device_lm_head, impl),
+        device_lm_head=resolve_device_lm_head(args.device_lm_head, impl, tuple(args.phases)),
+        gptq=args.gptq,
+        hessian_device=args.hessian_device,
+        hessian_dtype=args.hessian_dtype,
+        hessian_dir=args.hessian_dir,
         num_cores=args.num_cores,
+        decode_batch_size=args.batch_size,
         generation=args.generation,
         phases=tuple(args.phases),
         target=args.target,
@@ -171,6 +267,9 @@ def main(argv=None) -> int:
         calib_dtype=args.calib_dtype,
         smooth_alpha=args.smooth_alpha,
         qk_alpha=args.qk_alpha,
+        clip_down_proj=args.clip_down_proj,
+        two_plane_softmax=args.two_plane_softmax,
+        per_token_down_proj=args.per_token_down_proj,
         parallel=args.parallel,
         codegen_jobs=args.codegen_jobs,
     )
@@ -192,13 +291,9 @@ def main(argv=None) -> int:
     if not args.reuse_build:
         rebuild.add("artifact")
     ctx = EvalContext(config=config, rebuild=frozenset(rebuild))
-    artifact_key = ctx._artifact_key()
+    key = artifact_key(config)
 
-    if (
-        args.reuse_build
-        and (out / "model.json").exists()
-        and EvalContext._cache_ok(out, artifact_key)
-    ):
+    if args.reuse_build and (out / "model.json").exists() and cache_ok(out, key):
         print(f"reusing build: {out}  (artifact matches config; --reuse-build)")
         return 0
 
@@ -236,7 +331,7 @@ def main(argv=None) -> int:
         t1 = time.perf_counter()
         out = get_implementation(config.implementation).compile(bundle, config)
         t_compile = time.perf_counter() - t1
-        EvalContext._write_cache_key(out, artifact_key)
+        write_cache_key(out, key)
         total = time.perf_counter() - t_start
         stages += [
             ("calibrate + quantize", t_quant),

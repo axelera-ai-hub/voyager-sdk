@@ -21,9 +21,9 @@ import collections
 import functools
 import logging
 from logging import getLogger
-import os
 from pathlib import Path
 import queue
+import sys
 import threading
 import time
 
@@ -50,10 +50,7 @@ parser.add_argument(
     "input_paths", type=Path, nargs='+', help="Path(s) to images or directories containing images"
 )
 parser.add_argument("--aipu-cores", type=int, default=4, help="Number of AIPU cores to use")
-_DEFAULT_LABELS = os.path.expandvars(
-    "$AXELERA_FRAMEWORK/ax_datasets/labels/imagenet1000_clsidx_to_labels.txt"
-)
-_DEFAULT_LABELS = os.path.relpath(_DEFAULT_LABELS)
+_DEFAULT_LABELS = Path(__file__).resolve().parent.parent / "imagenet-labels.txt"
 parser.add_argument(
     "--labels",
     type=Path,
@@ -120,7 +117,8 @@ def _postproc(
     '''Top-1 classification postprocessing for ImageNet models.'''
     # Depad then dequantize: int8 → float32
     out = output[tuple(slice(b, -e if e else None) for b, e in info.padding)]
-    out = out.squeeze()
+    # A submission repeats one frame across the batch, so read the first.
+    out = out[0].reshape(-1)
     out = (out.astype(np.float32) - info.zero_point) * info.scale
 
     cls = np.argmax(out)
@@ -220,8 +218,17 @@ def run_model(
             for c in connections
         ]
 
-        inputs = [[np.zeros(t.shape, np.int8) for t in input_infos] for _ in instances]
-        outputs = [[np.zeros(t.shape, np.int8) for t in output_infos] for _ in instances]
+        # Each worker has two frames in flight (frame n is queued before frame n-N is
+        # collected), so it alternates between two buffer sets to keep frame n from
+        # overwriting a frame that has not run or been read yet.
+        inputs = [
+            [[np.zeros(t.shape, np.int8) for t in input_infos] for _ in range(2)]
+            for _ in instances
+        ]
+        outputs = [
+            [[np.zeros(t.shape, np.int8) for t in output_infos] for _ in range(2)]
+            for _ in instances
+        ]
         workers = [Worker(instance) for instance in instances]
 
         count = len(input_paths)
@@ -254,15 +261,16 @@ def run_model(
 
             for in_frameno, image_path in enumerate(input_paths):
                 next_available = in_frameno % len(workers)
+                slot = in_frameno // len(workers) % 2
+                frame_inputs = inputs[next_available][slot]
                 if image_path is None:
                     # Dummy frame to flush the pipeline. Zeros are easier to debug
                     # than garbage data if the last few results look wrong.
-                    inputs[next_available][0][:] = np.zeros_like(inputs[next_available][0])
+                    frame_inputs[0][:] = 0
                 else:
-                    input = _preproc(image_path, input_infos[0])
-                    inputs[next_available][0][:] = input
+                    frame_inputs[0][:] = _preproc(image_path, input_infos[0])
                 workers[next_available].push(
-                    image_path, inputs[next_available], outputs[next_available]
+                    image_path, frame_inputs, outputs[next_available][slot]
                 )
 
                 if in_frameno >= prefill:
@@ -342,8 +350,7 @@ def main(args: argparse.Namespace):
 def entrypoint_main():
     args = parser.parse_args()
     try:
-        main(args)
-        return 0
+        return main(args)
     except RuntimeError as e:
         if args.verbose:
             raise
@@ -351,4 +358,4 @@ def entrypoint_main():
 
 
 if __name__ == '__main__':
-    entrypoint_main()
+    sys.exit(entrypoint_main())

@@ -103,7 +103,7 @@ class RemoteBroadcaster:
 
 
 network = "yolov5m-v7-coco-tracker"
-source = config.env.framework / "media/traffic1_480p.mp4"
+source = config.env.framework / "media/h265/traffic1_480p.mp4"
 vehicles = {2, 5, 7}  # car, bus, truck
 
 stream = create_inference_stream(

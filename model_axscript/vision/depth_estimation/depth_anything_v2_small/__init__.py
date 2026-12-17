@@ -28,9 +28,13 @@ from ...shared.depth import (  # noqa: F401 - the seams the vision driver calls
     load_reference,
     prepare,
     report_run,
+    undo_prepare,
 )
 
 MODEL_TAG = "depth_anything_v2_small"
+
+# The licence the checkpoint's publisher states (the card's `license`).
+LICENSE = "Apache-2.0"
 
 _REPO_ID = "depth-anything/Depth-Anything-V2-Small-hf"
 

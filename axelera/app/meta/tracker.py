@@ -12,8 +12,12 @@ from axelera.app.meta.classification import ClassificationMeta
 from axelera.app.meta.keypoint import CocoBodyKeypointsMeta
 
 from .. import display, eval_interfaces, plot_utils
-from .base import AxTaskMeta, MetaObject, class_as_label
+from .base import _OBJECTS_LOCK, AxTaskMeta, MetaObject, claimant, claiming, class_as_label
 from .gst_decode_utils import decode_bbox
+
+# Frame-object key the tracker element (AxInPlaceTracker.cpp) puts each track's appearance
+# embedding under. Reserved: it is per-track data, not a cascaded task.
+APPEARANCE_KEY = '_tracker_appearance'
 
 
 class TrackedObject(MetaObject):
@@ -32,6 +36,28 @@ class TrackedObject(MetaObject):
     @property
     def class_id(self):
         return self._meta.class_ids[self._index]
+
+    @property
+    def appearance_embedding(self) -> np.ndarray | None:
+        """The track's running average of its re-ID embeddings (unit-norm unless re-ID gave zeros).
+
+        This is the vector the tracker itself uses for association, so it is steadier than
+        a single detection's embedding and suits deciding whether a track id seen later is
+        the same object. None unless the tracker step sets `report_embedding: true` (oc-sort
+        with `embeddings_task_name`).
+        """
+        meta = self.get_object_meta(APPEARANCE_KEY)
+        if meta is None or not meta.embedding:
+            return None
+        return np.asarray(meta.embedding[0], dtype=np.float32)
+
+    @property
+    def merged_from(self) -> list[int]:
+        """Track ids this track replaced in this frame, when OC-SORT ID recovery found they
+        were the same object as this one: anything keyed by one of them now belongs to
+        `track_id`. Each is reported once, and can be an id no frame has shown. Empty otherwise.
+        """
+        return self._meta.merged_from.get(self.track_id, [])
 
     def get_object_meta(
         self, task_name: str, include_frame_meta: bool = True
@@ -79,6 +105,8 @@ class TrackerMeta(AxTaskMeta):
     labels: list | None = field(default_factory=lambda: None, repr=False)
     labels_dict: dict[str, list] = field(default_factory=dict)
     extra_info: dict[str, Any] = field(default_factory=dict)
+    # key is a track id, value the ids it replaced in this frame (see TrackedObject.merged_from)
+    merged_from: dict[int, list[int]] = field(default_factory=dict)
 
     def __post_init__(self):
         assert len(self.tracking_history) == len(
@@ -86,6 +114,7 @@ class TrackerMeta(AxTaskMeta):
         ), f"Number of track ids {len(self.tracking_history)} does not match number of class ids {len(self.class_ids)}"
 
     def draw(self, draw: display.Draw):
+        objects = self.objects
         for idx, (track_id, bboxes) in enumerate(self.tracking_history.items()):
             cmap = draw.options.bbox_class_colors
             color = cmap.get(track_id, plot_utils.get_color(track_id))
@@ -125,16 +154,17 @@ class TrackerMeta(AxTaskMeta):
             bbox = bboxes[-1]
             if np.all(bbox == 0):
                 continue
-            if self.task_render_config.show_annotations and draw.options.show_bounding_boxes:
-                # Show box with label at left-top
-                draw.labelled_box((bbox[0], bbox[1]), (bbox[2], bbox[3]), tag, color)
-            elif tag and draw.options.show_bounding_boxes:
-                # Label only at left-top (zero-sized box)
-                draw.labelled_box((bbox[0], bbox[1]), (bbox[0], bbox[1]), tag, color)
-            elif tag and draw.options.tracker_label_format:
-                # No box shown but tracking enabled: show ID at center-top (floating label)
-                mid_x = (bbox[0] + bbox[2]) // 2
-                draw.labelled_box((mid_x, bbox[1]), (mid_x, bbox[1]), tag, color)
+            with claiming(draw, claimant(self, objects, idx)):
+                if self.task_render_config.show_annotations and draw.options.show_bounding_boxes:
+                    # Show box with label at left-top
+                    draw.labelled_box((bbox[0], bbox[1]), (bbox[2], bbox[3]), tag, color)
+                elif tag and draw.options.show_bounding_boxes:
+                    # Label only at left-top (zero-sized box)
+                    draw.labelled_box((bbox[0], bbox[1]), (bbox[0], bbox[1]), tag, color)
+                elif tag and draw.options.tracker_label_format:
+                    # No box shown but tracking enabled: show ID at center-top (floating label)
+                    mid_x = (bbox[0] + bbox[2]) // 2
+                    draw.labelled_box((mid_x, bbox[1]), (mid_x, bbox[1]), tag, color)
             # Draw trajectory independently of bounding boxes
             if draw.options.show_trajectory:
                 draw.trajectory(bboxes, color)
@@ -166,6 +196,11 @@ class TrackerMeta(AxTaskMeta):
             objmeta_key_to_string[objmeta_key] = objmeta_string
             key_data = key_data[end:]
             key_data_size = len(key_data)
+
+        merged_from: dict[int, list[int]] = {}
+        pairs = np.frombuffer(data.get('merged_from', b'') or b'', dtype=np.int32).reshape(-1, 2)
+        for track_id, replaced_id in pairs.tolist():
+            merged_from.setdefault(track_id, []).append(replaced_id)
 
         for key, track_data in data.items():
             if not key.startswith('track_'):
@@ -201,7 +236,17 @@ class TrackerMeta(AxTaskMeta):
             class_ids=class_ids,
             object_meta=object_meta,
             frame_object_meta=frame_object_meta,
+            merged_from=merged_from,
         )
+
+    @property
+    def merge_events(self) -> list[tuple[int, int]]:
+        """(replaced id, surviving id) for each identity merge reported in this frame."""
+        return [
+            (replaced_id, track_id)
+            for track_id, replaced_ids in self.merged_from.items()
+            for replaced_id in replaced_ids
+        ]
 
     @property
     def boxes(self) -> dict[int, np.ndarray]:
@@ -210,11 +255,12 @@ class TrackerMeta(AxTaskMeta):
 
     @property
     def objects(self) -> list[TrackedObject]:
-        if not self._objects:
-            self._objects.extend(
-                self.Object(self, idx, track_id)
-                for idx, track_id in enumerate(self.tracking_history.keys())
-            )
+        with _OBJECTS_LOCK:
+            if not self._objects:
+                self._objects.extend(
+                    self.Object(self, idx, track_id)
+                    for idx, track_id in enumerate(self.tracking_history.keys())
+                )
         return self._objects
 
     def to_evaluation(self):

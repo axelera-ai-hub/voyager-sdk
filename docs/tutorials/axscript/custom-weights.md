@@ -1,6 +1,6 @@
 ---
 title: "Build an AxScript Model from Your Own Weights"
-description: Compile a supported AxScript architecture for Metis from weights you trained yourself, across the vision, text and vision-language families, including a head with a different number of classes.
+description: Compile a supported AxScript architecture for an Axelera AI device from weights you trained yourself, across the vision, text and vision-language families, including a head with a different number of classes.
 ---
 # Build an AxScript Model from Your Own Weights
 
@@ -8,7 +8,7 @@ description: Compile a supported AxScript architecture for Metis from weights yo
 > **Experimental.**
 > AxScript is in early access. The set of supported architectures will change.
 
-AxScript is a set of hand-authored recipes that compile a model straight to a Metis artifact.
+AxScript is a set of hand-authored recipes that compile a model straight to an artifact for the AIPU.
 Each recipe is addressed by a tag, and each one ships pointing at a public checkpoint. This
 page covers pointing one at your weights instead.
 
@@ -29,11 +29,12 @@ a page of its own.
 
 ## Before you start
 
-There are two doors, one per family, and each answers for its own tags:
+There are three doors, one per family, and each answers for its own tags:
 
 ```bash
 python -m model_axscript.vision list    # picture models
-python -m model_axscript.llm list       # text models and vision-language models
+python -m model_axscript.llm list       # text models
+python -m model_axscript.vlm list       # vision-language models
 ```
 
 `list` is the source of truth for which tags your install carries. The tags below are
@@ -43,8 +44,12 @@ stand-ins; substitute one that `list` prints.
 runtime. Building is a toolkit, not part of the minimal runtime install:
 
 ```bash
-pip install "torch>=2.8" "transformers>=4.57,<4.58" safetensors
+pip install "torch>=2.8" "transformers>=5.7,<5.8" safetensors
 ```
+
+`transformers` 5.7 is the floor the generation adapter checks for and the version the
+published numbers were measured at; the reasons are under
+[Compile and Run an AxScript Model](quickstart.md#before-you-start).
 
 **Vision** compiles through the compiler's own vision transformer offload,
 `axelera.compiler.axten`. Not every compiler build carries it. If yours does not, the first
@@ -72,7 +77,7 @@ model uses what it ships with, so a plain `build` always reproduces the publishe
 | `--calibration` | Your own calibration data: images or text, as a directory or a hub id | The model's own calibration set |
 
 Not every family has all three, because not every family has the thing the flag replaces. A
-door refuses a flag it does not honour by name, before anything is downloaded or compiled:
+door refuses a flag it does not honor by name, before anything is downloaded or compiled:
 
 | Family | `--weights` | `--head` | `--calibration` |
 |---|---|---|---|
@@ -80,7 +85,8 @@ door refuses a flag it does not honour by name, before anything is downloaded or
 | Text | yes | no head to replace | yes |
 | Vision-language | yes, both towers | no head to replace | no: see [Vision-language calibration](#vision-language-calibration) |
 
-All three are BUILD parameters. `eval`, which never builds, refuses them by name.
+All three are BUILD parameters. `eval`, which never builds, refuses `--head` and `--calibration`
+by name, and takes `--weights` only to find the artifact built from it.
 
 ---
 
@@ -119,12 +125,15 @@ a fine-tune that was never pushed to the hub needs no push and no hub account.
 python -m model_axscript.vision build vit_small_patch16_224-imagenet --weights /path/to/my-finetune
 python -m model_axscript.llm    build qwen3-0.6b   --weights ./my-qwen3-finetune
 python -m model_axscript.llm    build qwen3-0.6b   --weights my-org/qwen3-0.6b-my-domain
-python -m model_axscript.llm    build qwen3-vl-2b-instruct --weights ./my-vlm-finetune   # both towers
+python -m model_axscript.vlm    build qwen3-vl-2b-instruct --weights ./my-vlm-finetune   # both towers
 ```
 
-The card still decides the architecture, the kernels and the compiled context or input size.
-Only the weights come from you, and quantization runs on your weights, so the int8 scales are
-fitted to them and not to ours.
+The card still decides the architecture, the kernels and the compiled context or input size,
+and the build targets Metis unless it passes `--generation EUROPA`, which every family accepts:
+the generation is compiled into the artifact, and a device of the other generation refuses to
+load it. A vision card keys its build directory by the generation, so its `run` and `benchmark`
+must name the same `--generation` as its `build`. Only the weights come from you, and
+quantization runs on your weights, so the int8 scales are fitted to them and not to ours.
 
 What the flag takes is a Hugging Face checkpoint LAYOUT: `config.json`, the weight files and,
 for a text model, the tokenizer files. A bare `state_dict` (`.pt` / `.pth`) is not a
@@ -201,7 +210,7 @@ one is 384 wide. Pair the head with the backbone it was trained on.
 The topology belongs to the recipe, so each of these is refused before anything is downloaded or
 compiled, rather than supported in a degraded form:
 
-| | |
+| Head | Why it is refused |
 |---|---|
 | A multi-layer or multi-scale decoder | DPT, UPerNet, FPN, PSP, and anything else that stacks layers behind the final convolution. The refusal lists the layers this model has no device graph for. |
 | A convolution wider than 1x1 | A 3x3 final convolution is refused. Read as-is it would report nine times your real class count. |
@@ -212,7 +221,7 @@ If your head is one of those, what you need is a model that compiles it, not a f
 
 > [!WARNING]
 > **A depth head has a fixed output range.** The depth model reduces its bins against distances
-> of 0.001 to 10 metres, the indoor range the published head was trained for. A head trained on
+> of 0.001 to 10 meters, the indoor range the published head was trained for. A head trained on
 > another range has the same layer names and the same width, so it is accepted and compiled, and
 > every distance it returns comes back linearly remapped onto that range. Nothing detects this.
 > If your depth data is not indoor-scale, the numbers will be wrong and will look plausible.
@@ -339,24 +348,25 @@ pairing your images with one invented question would fit the scales to a prompt 
 nobody runs.
 
 Build the samples yourself and hand them to the builder, which is one call per model. That is
-a Python API rather than a flag, and it is written up with the rest of the HuggingFace API in
-[Serve an AxScript LLM through HuggingFace, or Your Own Front End](llm-huggingface.md#your-own-calibration-data).
+a Python API rather than a flag, and it is written up with the rest of the Hugging Face API in
+[Serve an AxScript LLM through Hugging Face, or Your Own Front End](llm-huggingface.md#your-own-calibration-data).
 
 ---
 
 ## Where the artifact lands, and how to tell it is yours
 
-A plain build goes to `build/<tag>/axscript`. Both families keep your build off the shipped
-build, and they do it differently, because a vision override changes the compiled graph while
-a text checkpoint is read back at run time:
+A plain build goes to `build/<tag>/axscript`. A build from your own weights goes to a
+directory of its own, so it never overwrites the shipped build, and a later command without
+`--weights` still loads the model as it ships. The two families key that directory on
+different inputs:
 
 | | Vision | Text and vision-language |
 |---|---|---|
-| Default directory | keyed to what you overrode: `build/<tag>/axscript-07cd8358` | `build/<tag>/axscript`, unkeyed |
+| Default directory | keyed to what you overrode: `build/<tag>/axscript-07cd8358` | keyed to the checkpoint: `build/<tag>/axscript-<8 hex digits>` |
 | What records the inputs | `meta.json` | `metadata.json` |
-| A `run` naming a different checkpoint | loads the artifact keyed to it, and builds it if absent | refused by name |
+| A `run` naming a different checkpoint | loads the artifact keyed to it, and builds it if absent | loads the artifact keyed to it, and refuses if nothing is built there |
 
-The vision suffix comes from the settings themselves, so it is not a value to memorise: change
+The vision suffix comes from the settings themselves, so it is not a value to memorize: change
 the checkpoint, the head, the calibration set or the sample count and you get a different one.
 
 ```
@@ -379,20 +389,21 @@ cat build/vit_small_patch16_224-imagenet/axscript-*/meta.json
 | `seg_num_classes` | For a model whose head runs on the device, how many classes it predicts. |
 | `image_size` | The input size the artifact was compiled for. |
 
-For a text or vision-language model the checkpoint is a property of the artifact rather than
-of the command: a later `run`, `benchmark` or `eval` reads it back and tokenizes with it, so
-you do not repeat `--weights` and cannot decode your model with our tokenizer. Naming a
-different one against a built directory is refused rather than silently honoured, because
-running the artifact that is there and labelling it with the checkpoint that was asked for is
-how a number gets attributed to weights nobody measured:
+For a text or vision-language model, pass the same `--weights` to `run`, `benchmark` and
+`eval`: it is what finds your directory. The artifact also records its checkpoint in
+`metadata.json`, and a run tokenizes with that one, so your model never decodes with our
+tokenizer. In a directory you named with `--output-dir`, a `--weights` that differs from the
+recorded one is refused rather than silently honored, because running the artifact that is
+there and labeling it with the checkpoint that was asked for is how a number gets attributed
+to weights nobody measured:
 
 ```
-build/qwen3-0.6b/axscript was built from Qwen/Qwen3-0.6B, not ./my-qwen3-finetune. Run
+my-build was built from ./my-qwen3-finetune, not my-org/qwen3-0.6b-my-domain. Run
 `build` to compile it from your checkpoint, or pass --output-dir to keep both.
 ```
 
-`--output-dir` chooses the directory yourself, in either family, and turns the vision keying
-off: a caller who named a directory asked for that one.
+`--output-dir` chooses the directory yourself, in either family, and turns the keying off: a
+caller who named a directory asked for that one.
 
 ---
 
@@ -426,11 +437,11 @@ my-photo.jpg: top-5 of 7 classes
 Classes are named by index rather than by a word, because your label set is yours: the SDK has
 no file that maps your class 5 to a name.
 
-For a text model the prompt is positional and the checkpoint is already recorded, so there is
-nothing to repeat:
+For a text model the prompt is positional. Pass the same `--weights` you built with:
 
 ```bash
-python -m model_axscript.llm run qwen3-0.6b "The capital of France is"
+python -m model_axscript.llm run qwen3-0.6b "The capital of France is" \
+    --weights ./my-qwen3-finetune
 ```
 
 `benchmark` times the model, with the host-side decoding lifted out of the timed loop:
@@ -444,11 +455,11 @@ python -m model_axscript.vision benchmark vit_small_patch16_224-imagenet my-phot
 {'ms': 8.29615248949267, 'fps': 120.53780367062087}
 ```
 
-Add `--device` to either verb to choose which Metis device to run on. It does not recompile.
+Add `--device` to either verb to choose which Axelera AI device to run on. It does not recompile.
 
 Scoring differs by family, because the metric belongs to whoever owns the task. A text model
 has an `eval` verb (`python -m model_axscript.llm eval qwen3-0.6b --tasks wikitext`, which
-needs `axelera-zoo[llm-eval]`). A vision card does not: score it with
+needs `axelera-zoo[llm]`). A vision card does not: score it with
 `axzoo eval vit_small_patch16_224-imagenet --backend axscript`.
 
 ---
@@ -457,7 +468,7 @@ needs `axelera-zoo[llm-eval]`). A vision card does not: score it with
 
 * [Compile and Run an AxScript Model](quickstart.md) is the step before this one: build
   a card as it ships, run it, and read what it prints.
-* [Serve an AxScript LLM through HuggingFace, or Your Own Front End](llm-huggingface.md)
+* [Serve an AxScript LLM through Hugging Face, or Your Own Front End](llm-huggingface.md)
   loads a built text or vision-language artifact with the Auto classes, and carries the Python
   calibration API a vision-language card needs.
 * [Deploy Custom Weights](../custom-weights.md) is the same goal on the YAML pipeline path, with

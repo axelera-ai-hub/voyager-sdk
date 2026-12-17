@@ -19,7 +19,7 @@ try:
     gi.require_version('GstVideo', '1.0')
     from gi.repository import Gst
 
-    Gst.init(None)
+    Gst.init([])
     HAS_GST = True
 except (ImportError, ValueError):
     HAS_GST = False

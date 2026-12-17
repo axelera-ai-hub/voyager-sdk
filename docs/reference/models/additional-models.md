@@ -3,13 +3,13 @@ title: "Additional Models"
 ---
 # Additional Models
 
-Models that have been verified on Metis but are not yet listed in the Model Zoo with dedicated YAML configurations. You can deploy them by adapting an existing template.
+Models that have been verified on Axelera AI hardware but are not yet listed in the Model Zoo with dedicated YAML configurations. You can deploy them by adapting an existing template.
 
 ---
 
 ## Image Classification
 
-These classification models have been compiled and accuracy-verified on Metis. To use one, copy the `mobilenetv4_small-imagenet.yaml` template and update the `timm_model_args.name` field and preprocessing configuration to match your target model.
+These classification models have been compiled and accuracy-verified on Metis; the same template deploys them on Europa. To use one, copy the `mobilenetv4_small-imagenet.yaml` template and update the `timm_model_args.name` field and preprocessing configuration to match your target model.
 
 | Model | Accuracy drop vs FP32 |
 |-------|-----------------------|
@@ -53,11 +53,11 @@ These classification models have been compiled and accuracy-verified on Metis. T
 | `tf_mobilenetv3_large_minimal_100.in1k` | 1.68 |
 | `wide_resnet101_2.tv2_in1k` | 0.26 |
 
-Accuracy drop is measured as FP32 top-1 accuracy minus quantized (int8 on AIPU) top-1 accuracy.
+Accuracy drop is measured as FP32 top-1 accuracy minus quantized (int8 on AIPU) top-1 accuracy, in percentage points.
 
 ---
 
 ## See also
 
-- [Model Zoo](model-zoo.md) — fully integrated models with ready-to-use YAML configs
+- [Model Zoo](https://docs.axelera.ai/sdk/reference/models/model-zoo/) — fully integrated models with ready-to-use YAML configs
 - [Deploy Custom Weights](../../tutorials/custom-weights.md) — how to use a YAML template for any model

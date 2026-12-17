@@ -5,8 +5,26 @@
 from __future__ import annotations
 
 import contextlib
+from pathlib import Path
 
-import torch
+
+def own_file(repo_id: str, filename: str, revision: str | None = None) -> str | None:
+    """`filename` from this one directory or hub repo, or None when it does not carry it.
+
+    The one resolver of a checkpoint file, kept free of torch so a run path can use it too.
+    """
+    local = Path(repo_id)
+    if local.is_dir():
+        path = local / filename
+        return str(path) if path.exists() else None
+
+    from huggingface_hub import hf_hub_download
+    from huggingface_hub.utils import EntryNotFoundError
+
+    try:
+        return hf_hub_download(repo_id, filename, revision=revision)
+    except EntryNotFoundError:
+        return None
 
 
 def load_prefixed_state_dict(module, ckpt_path, prefix: str, *, strict: bool = False) -> bool:
@@ -23,6 +41,9 @@ def load_prefixed_state_dict(module, ckpt_path, prefix: str, *, strict: bool = F
     """
     from pathlib import Path
 
+    # Here, not at module level: `hf_access` below must not pull in torch.
+    import torch
+
     if ckpt_path is None or not Path(ckpt_path).is_file():
         return False
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
@@ -34,6 +55,18 @@ def load_prefixed_state_dict(module, ckpt_path, prefix: str, *, strict: bool = F
     return True
 
 
+def _hub_errors() -> tuple[tuple[type, ...], tuple[type, ...]]:
+    """The hub's gated and HTTP error classes; none when the hub is not installed."""
+    try:
+        from huggingface_hub.utils import GatedRepoError, HfHubHTTPError
+    except ModuleNotFoundError as e:
+        # Only an absent hub is no hub; a hub that moved these names must fail loudly.
+        if e.name != "huggingface_hub":
+            raise
+        return (), ()
+    return (GatedRepoError,), (HfHubHTTPError,)
+
+
 @contextlib.contextmanager
 def hf_access(repo_id: str):
     """Turn a gated / 401-403 Hugging Face load into an actionable message.
@@ -42,14 +75,18 @@ def hf_access(repo_id: str):
     raw error does not say what to do. Re-raise it as a login instruction. Wrap any
     HF ``from_pretrained`` / download so every family (LLM + vision) gives the same
     guidance for a user's own gated checkpoint.
-    """
-    from huggingface_hub.utils import GatedRepoError, HfHubHTTPError
 
+    ``huggingface_hub`` is imported only once something has failed: a caller whose load never
+    reaches the hub (a test fake, an env without the hub) does not need it installed.
+    """
     try:
         yield
-    except (GatedRepoError, HfHubHTTPError) as e:
+    except Exception as e:
+        gated, http = _hub_errors()
+        if not isinstance(e, (gated, http)):
+            raise
         status = getattr(getattr(e, "response", None), "status_code", None)
-        if isinstance(e, GatedRepoError) or status in (401, 403):
+        if isinstance(e, gated) or status in (401, 403):
             raise RuntimeError(
                 f"{repo_id} is a gated Hugging Face repo. Run `huggingface-cli login` with a "
                 f"token from an account that has accepted the model's license on "

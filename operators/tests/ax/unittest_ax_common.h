@@ -3,6 +3,7 @@
 
 #include <gmodule.h>
 
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -21,6 +22,7 @@
 #include "AxMetaClassification.hpp"
 #include "AxOpenClExtensions.hpp"
 #include "AxStreamerUtils.hpp"
+#include "AxVulkanCompute.hpp"
 
 
 namespace fs = std::filesystem;
@@ -92,6 +94,27 @@ struct FormatParam {
   int out_format;
 };
 
+extern bool has_opencl_platform();
+
+inline bool
+vulkan_sweep_requested()
+{
+  const auto *sweep = std::getenv("AX_TEST_VULKAN");
+  return sweep != nullptr && std::string(sweep) == "1";
+}
+
+//  Whether a CL operator test can run here at all. Normally that means an
+//  OpenCL device; under the sweep the kernel runs on Vulkan and no OpenCL
+//  device is built, so requiring one would skip the whole suite on exactly
+//  the machine the Vulkan path exists for -- and a skipped suite reports
+//  the same "passed" as a suite that ran.
+inline bool
+have_backend_for_cl_operators()
+{
+  return vulkan_sweep_requested() ? ax_utils::vulkan_compute_available() :
+                                    has_opencl_platform();
+}
+
 namespace Ax
 {
 inline std::string
@@ -121,9 +144,18 @@ LoadInPlace(const std::string &name, const StringMap &input)
   return LoadPlugin<Ax::InPlace>("inplace_" + name, input);
 }
 
+//  AX_TEST_VULKAN=1 sweeps the whole CL suite onto Vulkan compute. It sets the
+//  operator's `vulkan` property, which is how a pipeline asks, so the sweep
+//  exercises the real path rather than a second way in that only tests have.
 inline auto
 LoadTransform(const std::string &name, const StringMap &input)
 {
+  const bool is_cl = name.size() > 3 && name.compare(name.size() - 3, 3, "_cl") == 0;
+  if (is_cl && vulkan_sweep_requested()) {
+    auto asked = input;
+    asked["vulkan"] = "1";
+    return LoadPlugin<Ax::Transform>("transform_" + name, asked);
+  }
   return LoadPlugin<Ax::Transform>("transform_" + name, input);
 }
 

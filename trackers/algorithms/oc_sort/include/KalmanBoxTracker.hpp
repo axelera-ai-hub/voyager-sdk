@@ -50,6 +50,7 @@ class KalmanBoxTracker
   int hits;
   int hit_streak;
   int age = 0;
+  bool confirmed = false; // reported in the output at least once
   float conf;
   int cls;
   Eigen::RowVectorXf last_observation = Eigen::RowVectorXf::Zero(5);
@@ -58,6 +59,8 @@ class KalmanBoxTracker
   Eigen::RowVectorXf velocity = Eigen::RowVectorXf::Zero(2); // [2,1]
   int delta_t;
   int latest_detection_id;
+  // Ids this track replaced in the latest update()'s ID-recovery merge, reported with its row.
+  std::vector<int> merged_from;
 };
 } // namespace ocsort
 

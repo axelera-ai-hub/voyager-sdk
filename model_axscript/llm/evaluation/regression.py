@@ -53,8 +53,14 @@ import re
 import sys
 import time
 
+from ..host_inputs import BatchLayout
+
 HERE = Path(__file__).parent
 CORPUS_PATH = HERE / "regression_corpus.txt"
+
+# Below this many confident positions the decode top-1 floor judges every position instead
+# (self_consistency): too few to stand for the window.
+_MIN_CONFIDENT_POSITIONS = 32
 
 # Golden tolerances. Numerical signals are tight (device is deterministic); perf is looser (timing noise).
 DEFAULT_TOL = {
@@ -131,17 +137,19 @@ def perf_numbers(shim, n_decode: int = 16) -> list[dict]:
         n_decode = 0
 
     warm = [tid] * min(chunk or 1024, ctx)  # warmup: 1 chunk prefill + a few decode (discard)
-    h = impl.prefill_hidden(rt, hp, warm, ctx, chunk)
+    layout = BatchLayout.from_prompts([warm], shim._gen_config.decode_batch_size)
+    h = impl.prefill_hidden(rt, hp, layout, ctx, chunk)
     impl.compute_logits(h, hp, position=len(warm) - 1, runtime=rt)
     if has_decode:
         for p in range(len(warm), min(len(warm) + 3, ctx)):
-            impl.decode_step(rt, hp, tid, p, ctx)
+            impl.decode_step(rt, hp, [[tid]] * layout.batch_size, p, layout, ctx)
 
     out = []
     for L in _perf_sizes(ctx):
         prompt = [tid] * L
+        layout = BatchLayout.from_prompts([prompt], shim._gen_config.decode_batch_size)
         t0 = time.perf_counter()
-        h = impl.prefill_hidden(rt, hp, prompt, ctx, chunk)
+        h = impl.prefill_hidden(rt, hp, layout, ctx, chunk)
         # real TTFT = device prefill + 1-position lm_head (on device when the artifact has one)
         impl.compute_logits(h, hp, position=L - 1, runtime=rt)
         ttft = time.perf_counter() - t0
@@ -149,7 +157,7 @@ def perf_numbers(shim, n_decode: int = 16) -> list[dict]:
         if n_decode and L + n_decode <= ctx:
             t1 = time.perf_counter()
             for j in range(n_decode):
-                impl.decode_step(rt, hp, tid, L + j, ctx)
+                impl.decode_step(rt, hp, [[tid]] * layout.batch_size, L + j, layout, ctx)
             rec["decode_tok_s"] = n_decode / (time.perf_counter() - t1)
         out.append(rec)
     return out
@@ -171,11 +179,15 @@ def build_fp(repo_id, device, dtype, architecture: str | None = None):
     """The fp reference for `repo_id`, as (tokenizer, ids -> logits).
 
     `AutoModelForCausalLM` is the normal path. It RAISES for a checkpoint whose `model_type`
-    the pinned transformers does not carry (`qwen3_5` is the current case), and supporting
+    the pinned transformers does not carry (`qwen3_5` is the current case), or one served only
+    by the checkpoint's own modeling code (Domyn Edge), which is never run; and supporting
     architectures ahead of that pin is the point of this tree - so fall back to the tree's
     own reference wrapper, which loads the same weights through the model tree instead of
     the HF registry. Without this the regression gate cannot establish a golden for such a
     model at all: it dies before reaching the device, on the leg that needs no device.
+
+    A LoRA adapter repo takes the tree's wrapper directly: it is not a checkpoint transformers
+    can load, and only the tree's loader merges the adapter into its base.
 
     `architecture` names the model tree's architecture (the artifact's
     `pipeline.json['architecture']`); the fallback needs it and cannot infer it from a
@@ -188,22 +200,50 @@ def build_fp(repo_id, device, dtype, architecture: str | None = None):
     import torch
     from transformers import AutoModelForCausalLM
 
+    from ..checkpoint import lora_adapter
     from ..generate import load_tokenizer
 
     dt = {"float32": torch.float32, "bfloat16": torch.bfloat16, "float16": torch.float16}[dtype]
     tok = load_tokenizer(repo_id)
-    try:
-        model = AutoModelForCausalLM.from_pretrained(repo_id, dtype=dt).to(device).eval()
-    except (ValueError, KeyError) as e:
-        from ..huggingface import _UNKNOWN_ARCH
+    model = None
+    if lora_adapter(repo_id) is None:
+        try:
+            model = (
+                AutoModelForCausalLM.from_pretrained(repo_id, dtype=dt, trust_remote_code=False)
+                .to(device)
+                .eval()
+            )
+        except (ValueError, KeyError) as e:
+            from ..huggingface import _UNREADABLE
+
+            if not any(m in str(e) for m in _UNREADABLE):
+                raise
+    if model is None:
         from .hf_model import ReferenceForCausalLM
 
-        if _UNKNOWN_ARCH not in str(e) or architecture is None or ReferenceForCausalLM is None:
-            raise
+        if architecture is None:
+            raise ValueError(f"{repo_id} loads only through the model tree, and no architecture")
+        if ReferenceForCausalLM is None:
+            raise ImportError(f"{repo_id} needs the model tree's reference, which needs torch")
         # The reference leg is fp32 by definition; `dtype` is not honoured here because
         # `from_architecture` pins float32 deliberately (a bf16 "reference" is not one).
         model = ReferenceForCausalLM.from_architecture(architecture, repo_id, device=device)
     return tok, (lambda ids: model(input_ids=ids.to(device)).logits.float().cpu())
+
+
+def _architecture_for(repo_id: str) -> str:
+    """The registered architecture name for a checkpoint, from its config's model_type.
+
+    An adapter repo carries no config.json; `repo_file` reads its base's.
+    """
+    import json
+
+    from ..checkpoint import repo_file
+    from ..models.architecture import architecture_for_model_type
+
+    with open(repo_file(repo_id, "config.json")) as f:
+        model_type = json.load(f).get("model_type", "")
+    return architecture_for_model_type(model_type)
 
 
 def decode_consistency_device(shim, artifact_dir, max_positions):
@@ -298,10 +338,22 @@ def self_consistency(dc, tol, deterministic: bool) -> tuple[list[tuple[str, str,
         else:
             detail = "none (exact at every position)"
         chk("decode drift", not onset, detail)
+        # Floored on the CONFIDENT agreement: only positions where prefill's top-1 leads by
+        # >= generate.CONF_MARGIN logits. At a near-tie two device paths with independent
+        # rounding may each pick either token (qwen3.5-0.8b: unconditional 0.88-0.91 between
+        # builds, every flip at an fp32 margin < 0.5, none above); a decode fault flips
+        # confident positions too. Too few confident positions to judge, or a golden recorded
+        # before the metric existed, is floored on the unconditional agreement as before.
+        n_conf = dc.get("cross_top1_confident_positions", 0.0)
+        if n_conf >= _MIN_CONFIDENT_POSITIONS:
+            top1, which = dc["cross_top1_agreement_confident"], f"confident, n={n_conf:.0f}"
+        else:
+            top1, which = dc["cross_top1_agreement"], "all positions"
         chk(
             "decode top-1",
-            dc["cross_top1_agreement"] >= tol["decode_top1"],
-            f"{dc['cross_top1_agreement']:.3f}   (floor {tol['decode_top1']})",
+            top1 >= tol["decode_top1"],
+            f"{top1:.3f} {which}; all {dc['cross_top1_agreement']:.3f}   "
+            f"(floor {tol['decode_top1']})",
         )
         if "head_top1_agreement" in dc:
             chk(
@@ -361,25 +413,27 @@ def _read_baseline_metadata(path: str) -> dict:
     return d.get("metadata", {}) if isinstance(d.get("metadata"), dict) else {}
 
 
+def _artifact_field(artifact_dir, name: str):
+    """`name` from the artifact's own pipeline.json, or None when it records none.
+
+    A VLM keeps one artifact per tower, and the decoder's is the one these numbers describe.
+    """
+    from model_axscript.shared.artifact_contract import decoder_tower
+
+    try:
+        return json.loads((decoder_tower(artifact_dir) / "pipeline.json").read_text()).get(name)
+    except (OSError, ValueError):
+        return None
+
+
 def _artifact_num_cores(artifact_dir) -> int | None:
     """The core count the artifact was built for, from its own pipeline.json.
 
     None for an artifact built before the field existed, which is not the same as 1: a golden
     taken then cannot say what it spanned, and `_cores_gate` treats the two differently.
-
-    A VLM keeps one artifact per tower, and the decoder's is the one these numbers describe.
     """
-    for candidate in (
-        Path(artifact_dir) / "pipeline.json",
-        Path(artifact_dir) / "text" / "pipeline.json",
-    ):
-        try:
-            recorded = json.loads(candidate.read_text()).get("num_cores")
-        except (OSError, ValueError):
-            continue
-        if recorded is not None:
-            return int(recorded)
-    return None
+    recorded = _artifact_field(artifact_dir, "num_cores")
+    return None if recorded is None else int(recorded)
 
 
 def _cores_gate(now: int | None, baseline: int | None) -> tuple[bool, str]:
@@ -429,10 +483,16 @@ def _metadata(artifact_dir, repo_id, context_len) -> dict:
     try:
         from axelera.runtime import Context
 
+        from model_axscript.shared.runtime import _select_device
+
         devs = Context().list_devices()
-        if devs:
-            dev_full = str(devs[0])
-            dev = getattr(devs[0], "name", None) or dev_full
+        # The device the run opens, picked by the runtime's own rule (the session pin first,
+        # then the artifact's generation).
+        generation = _artifact_field(artifact_dir, "generation")
+        picked = _select_device(devs, None, generation) if devs else None
+        if picked is not None:
+            dev_full = str(picked)
+            dev = getattr(picked, "name", None) or dev_full
     except Exception:
         pass
     return {
@@ -516,9 +576,9 @@ def _sym(status):
 
 def _print_header(meta, mode_label):
     bits = [meta["repo_id"], f"ctx {meta['context_len']}"]
-    if meta.get("device"):
+    if meta.get("device") not in (None, ""):
         bits.append(meta["device"])
-    if meta.get("git_commit"):
+    if meta.get("git_commit") not in (None, ""):
         bits.append(f"@{meta['git_commit']}")
     _table(
         [],
@@ -580,7 +640,13 @@ def _print_device(dc, deterministic):
             [
                 "decode↔prefill",
                 f"rel_l2 {dc['decode_rel_l2_mean']:.4f}   "
-                f"top-1 {dc['cross_top1_agreement']:.3f}",
+                f"top-1 {dc['cross_top1_agreement']:.3f}"
+                + (
+                    f" (confident {dc['cross_top1_agreement_confident']:.3f}, "
+                    f"n={dc['cross_top1_confident_positions']:.0f})"
+                    if "cross_top1_agreement_confident" in dc
+                    else ""
+                ),
             ]
         )
         if "head_top1_agreement" in dc:

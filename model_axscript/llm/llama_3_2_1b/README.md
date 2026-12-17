@@ -1,19 +1,7 @@
 # Llama-3.2-1B
 
 This folder is the AxScript (ALTO-direct) port of Llama-3.2-1B. Its zoo card is
-`llama-3.2-1b`, and the artifact is compiled locally, not downloaded. That card also carries
-an `axgraph` backend built through the graph compiler; this directory is the ALTO-direct
-path, a second backend on one card, not a second model.
-
-**The two backends do NOT ship the same weights, so their accuracy numbers are not
-comparable.** This AxScript path builds the BASE checkpoint `unsloth/Llama-3.2-1B`,
-deliberately, because this backend's reference measurements were taken on base;
-the `axgraph` path builds `meta-llama/Llama-3.2-1B-Instruct`, which is also what the
-card is named after. Differencing an axscript score
-against an axgraph one therefore measures base-vs-Instruct, not the compile path, and
-is the wrong conclusion waiting to be drawn. Compare a backend only against its own
-fp32 reference. (The sibling `llama-3.2-3b` ships Instruct on both, so this divergence
-is specific to the 1B card.)
+`llama-3.2-1b`, and the artifact is compiled locally, not downloaded.
 
 ## How it is compiled (AxScript, ALTO-direct)
 
@@ -53,17 +41,15 @@ the run device never recompiles:
 python -m model_axscript.llm build llama-3.2-1b                    # compile the artifact
 python -m model_axscript.llm run llama-3.2-1b "The capital of France is" # build if needed, then run
 python -m model_axscript.llm benchmark llama-3.2-1b "The capital of France is"
-python -m model_axscript.llm run llama-3.2-1b "..." --device metis-0:2d:0 # run on a specific device (no recompile)
+python -m model_axscript.llm run llama-3.2-1b "..." --device metis-0-2d-0 # run on a specific device (no recompile)
 
-# --backend axscript is REQUIRED on the zoo verbs: this model also declares a codegen
-# `build`, so a bare `axzoo build llama-3.2-1b` resolves to axgraph and compiles the
-# OTHER backend (a different checkpoint - see below), not this directory.
-axzoo build llama-3.2-1b --backend axscript                    # compile by zoo tag (runs --build)
-axzoo eval llama-3.2-1b --backend axscript                     # score accuracy (lm-eval)
+# axscript is this card's only backend, so the zoo verbs need no --backend.
+axzoo build llama-3.2-1b                                       # compile by zoo tag (runs --build)
+axzoo eval llama-3.2-1b                                        # score accuracy (lm-eval)
 ```
 
 Calibration uses the GPU automatically (`--cal-device cpu` to force CPU).
-This path builds `unsloth/Llama-3.2-1B`, an UNGATED mirror of the base weights, so no
+This path builds `unsloth/Llama-3.2-1B-Instruct`, an UNGATED mirror of the Instruct weights, so no
 Hugging Face login is needed. `--device` picks one Metis device by name or index - a model runs on one
 device (its 4 cores), and device 0 is not always healthy, so pick another when it
 is faulty. Because the artifact is device-agnostic, `run ... --device <other>` reuses
@@ -81,12 +67,10 @@ prints it, so the number above is a copy and that field is the source of truth.
 A build with no `--seq-len` compiles **2048**, the useful middle of that range rather than
 its top: the prefill attention mask grows with the SQUARE of the context.
 
-On-chip measurements exist for 1024, 2048 and 4096. 128, 256 and 512 build, and are strictly
-below the smallest measured size, so they do not approach the DRAM ceiling, but they have no
-measurement on the part yet.
+All six sizes have been built and measured on the chip.
 
 Each size prefills at its own chunk width, `chunk_lens` beside the set above: 64 / 128 / 256
-at 128 / 256 / 512, and 1024 at the three measured sizes. The prefill graph is compiled for
+at 128 / 256 / 512, and 1024 at 1024 / 2048 / 4096. The prefill graph is compiled for
 `chunk_len` query positions, so one width cannot serve a set this wide - 1024 is not merely
 slow at a 128-token context, it is wider than the whole KV cache.
 
@@ -107,6 +91,6 @@ same shared harness (`../shared/`). See *A different architecture* in the top-le
 same without editing `make_config`.
 
 Match the calibration data to YOUR domain. `calib_sources` defaults to a general mix
-(wikitext, gsm8k, humaneval, alpaca, mmlu), and the int8 scales and activation LUT ranges
+(wikitext, gsm8k, humaneval, mmlu), and the int8 scales and activation LUT ranges
 are fitted from whatever you supply. Out-of-domain calibration does not error - it produces
 a model that quantizes badly, so change `calib_sources` when your deployment text differs.

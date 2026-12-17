@@ -1,0 +1,6 @@
+build
+operators/Release/
+operators/bin/
+operators/lib/
+operators/onnxruntime/
+venv_*/

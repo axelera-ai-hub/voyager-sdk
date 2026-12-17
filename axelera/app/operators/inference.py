@@ -912,9 +912,30 @@ class Inference:
             gst.axtransform(lib='libtransform_yolopreproc.so', options=f'padding:{padding}')
         else:
             _, zero = zip(*self._quant)
-            gst.axtransform(
-                lib='libtransform_padding.so', options=f'padding:{padding};fill:{zero[0]}'
-            )
+            n0, n1, top, bottom, left, right, c0, c1 = map(int, padding.split(','))
+            preops = gst.axinf_preops if getattr(gst, 'building_axinference', False) else []
+            # A resize that already writes the model's tensor can add a spatial border itself, so
+            # the padding op's copy goes. tomodelinput then hands the tensor on, or copies it into
+            # the model's dma_buf when the resize could not write one. The border holds the
+            # zero point's int8 byte, as the padding op writes it.
+            if (
+                preops
+                and preops[-1][0] == 'libtransform_resize_cl.so'
+                and 'to_tensor:1' in preops[-1][1]
+                and ('mean:' in preops[-1][1] or 'std:' in preops[-1][1])
+                and n0 == n1 == c0 == c1 == 0
+                and min(top, bottom, left, right) >= 0
+            ):
+                lib, options, mode, batch = preops[-1]
+                options += (
+                    f';aipu_padding:{top},{bottom},{left},{right};aipu_fill:{int(zero[0]) & 0xFF}'
+                )
+                preops[-1] = (lib, options, mode, batch)
+                gst.axtransform(lib='libtransform_tomodelinput.so')
+            else:
+                gst.axtransform(
+                    lib='libtransform_padding.so', options=f'padding:{padding};fill:{zero[0]}'
+                )
 
     def build_inference_gst(self, gst: gst_builder.Builder, num_cores: int):
         self._do_pads_or_preproc(gst)

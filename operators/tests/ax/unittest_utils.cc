@@ -4,6 +4,7 @@
 #include "AxMetaObjectDetection.hpp"
 #include "AxMetaTracker.hpp"
 #include "AxOpUtils.hpp"
+#include "AxThreadPool.hpp"
 #include "AxUtils.hpp"
 
 const std::unordered_map<std::string, std::string> input = {
@@ -339,4 +340,55 @@ TEST(ax_oputils_tests, test_insert_and_associate_meta)
   EXPECT_EQ(submetas[3]->get_box_xyxy(0).y1, 77);
   EXPECT_EQ(submetas[3]->get_box_xyxy(0).x2, 79);
   EXPECT_EQ(submetas[3]->get_box_xyxy(0).y2, 79);
+}
+
+TEST(threaded_runner, destroying_a_fresh_pool_does_not_hang)
+{
+  // Destruction right after construction catches workers mid-way into their
+  // first wait, which is where a stop request could be lost.
+  for (int i = 0; i != 2000; ++i) {
+    Ax::threaded_runner<int> runner(4);
+  }
+}
+
+namespace
+{
+template <typename T>
+int
+single_label_class(const std::vector<T> &logits)
+{
+  const std::vector<float> lookups(256, 1.0F);
+  const std::vector<uint8_t> filter(logits.size(), 0xFF);
+  ax_utils::inferences outputs(1);
+  ax_utils::decode_scores(logits.data(), lookups.data(), filter, 0.0F, false, outputs);
+  EXPECT_EQ(outputs.class_ids.size(), 1U);
+  return outputs.class_ids.empty() ? -2 : outputs.class_ids.front();
+}
+} // namespace
+
+TEST(decode_scores, single_label_reports_a_class_past_127)
+{
+  auto logits = std::vector<int8_t>(200, -10);
+  logits[140] = 5;
+  EXPECT_EQ(single_label_class(logits), 140);
+}
+
+TEST(decode_scores, single_label_tie_goes_to_the_lowest_class)
+{
+  auto logits = std::vector<int8_t>(64, -10);
+  logits[2] = 5;
+  logits[33] = 5;
+  EXPECT_EQ(single_label_class(logits), 2);
+
+  auto float_logits = std::vector<float>(16, -10.0F);
+  float_logits[2] = 5.0F;
+  float_logits[9] = 5.0F;
+  EXPECT_EQ(single_label_class(float_logits), 2);
+}
+
+TEST(decode_scores, single_label_finds_the_top_class_among_negative_float_logits)
+{
+  auto logits = std::vector<float>(200, -10.0F);
+  logits[150] = -1.0F;
+  EXPECT_EQ(single_label_class(logits), 150);
 }

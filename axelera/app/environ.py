@@ -134,11 +134,6 @@ class Environment:
         return '$AXELERA_FRAMEWORK/exported'
 
     @_var
-    def llm_root(self) -> Path:
-        '''Location of LLM directory.'''
-        return '$AXELERA_FRAMEWORK/llm'
-
-    @_var
     def max_compiler_cores(self) -> int:
         '''Determine fall back batch size
 
@@ -405,6 +400,10 @@ class Environment:
         In loading mode, the inference pipeline will read frames from the file specified by the
         path.  Matching checksums will be used to select specific output tensors.  If no matching
         checksum is found an all zeros tensor will be used.
+
+        Note: for a batched model the last batch of a stream is usually partial. Its unused slots
+              hold whatever the pooled input buffer last held, so its checksum can differ between
+              runs and that batch can miss.
 
         It is also possible to 'load' mock inference data without saving it, but in this case you
         must specify the shapes of the input and output tensors by creating a file <dir>/shapes.txt.

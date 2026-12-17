@@ -85,8 +85,16 @@ clobber-libs:
 	$(Q)$(MAKE) -C trackers clobber
 	$(Q)$(MAKE) -C examples clobber
 
-# Builds operators, clearing a stale cmake cache (typical after switching
-# venvs). Used by containerless.sh.
+.PHONY: operators-docker
+operators-docker:
+	$(Q)if ! $(MAKE) -sq operators; then \
+		echo building operators...; \
+		($(MAKE) -C operators clear-cmake-cache &> _operators.log && $(MAKE) operators &>> _operators.log) || \
+		echo "Failed to build operators, see _operators.log"; \
+	fi
+
+# Variant of operators-docker that clears a stale cmake cache (typical after
+# switching venvs). Used by containerless.sh; do not call from install.sh.
 .PHONY: operators-containerless
 operators-containerless:
 	$(Q)for build in operators/Release operators/Debug; do \
@@ -105,9 +113,7 @@ REQUIREMENT_SPECS := \
 	requirements.axelera.in:requirements.axelera.txt:requirements \
 	requirements.runtime.in:requirements.runtime.txt:requirements \
 	requirements.unittests.in:requirements.unittests.txt:requirements \
-	requirements.CI.in:requirements.CI.txt:requirements \
-	axelera_llm/requirements.build.ci.in:requirements.build.ci.txt:axelera_llm/requirements \
-	axelera_llm/requirements.tests.in:requirements.tests.txt:axelera_llm/requirements
+	requirements.CI.in:requirements.CI.txt:requirements
 REQUIREMENT_INPUTS := requirements.application.txt requirements.operators.txt $(foreach spec,$(REQUIREMENT_SPECS),$(word 1,$(subst :, ,$(spec))))
 REQUIREMENT_OUTPUTS := $(foreach py,$(PYTHON_VERSIONS),$(foreach spec,$(REQUIREMENT_SPECS),$(word 3,$(subst :, ,$(spec)))/py$(py)/$(word 2,$(subst :, ,$(spec)))))
 REQUIREMENT_MANIFEST := requirements/requirements.sha256
@@ -169,4 +175,4 @@ check-requirement-ranges:
 	echo "Requirement range checks passed."
 
 clean-requirements:
-	rm -rf .venvs/req-* requirements/py* axelera_llm/requirements/py* $(REQUIREMENT_MANIFEST)
+	rm -rf .venvs/req-* requirements/py* $(REQUIREMENT_MANIFEST)

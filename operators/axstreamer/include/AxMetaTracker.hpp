@@ -108,6 +108,22 @@ template <typename Plugin, typename Ret, typename... Args> class TrackerCallback
 
   Ret operator()(Args... args) const
   {
+    // [tracy] The FOURTH and FIFTH subplugin ABIs. These are loaded through a
+    // different overload than Ax::load_plugin, so they never reach the three
+    // Loaded* wrappers. Without this zone their cost is billed to the enclosing
+    // inplace_tracker and never attributed. A YOLO cascade-with-tracker pipeline
+    // uses both. The name is selected at COMPILE time, so it is still a literal.
+    //
+    // This is instantiated in inplace_tracker, not in axstreamer, so that library
+    // takes AX_ENABLE_TRACY too (operators/CMakeLists.txt). [[maybe_unused]] is
+    // REQUIRED, not defensive: the other subplugin .so targets that include this
+    // header are NOT Tracy-gated, so there AX_ZONE expands to nothing and this
+    // constant would be an unused variable under the tree's -Wall -Werror.
+    [[maybe_unused]] constexpr const char *ax_zone_name
+        = std::is_same_v<Plugin, Ax::V1Plugin::DetermineObjectAttribute> ?
+              "[gst][post] tracker attribute" :
+              "[gst][post] tracker filter";
+    AX_ZONE(PIPELINE, ax_zone_name);
     return callback(subplugin_data.get(), std::forward<Args>(args)..., logger);
   }
 
@@ -316,6 +332,9 @@ class AxMetaTracker : public AxMetaBase
   std::unordered_map<int, TrackingDescriptor> track_id_to_tracking_descriptor;
   int history_length;
   mutable std::unordered_map<int, std::vector<char>> extern_meta_storage;
+  // Flattened (track id, id it replaced) pairs: tracks that ID recovery found, this frame,
+  // to be the same object as an earlier track. Read in Python as TrackedObject.merged_from.
+  std::vector<int> merged_from;
 
   explicit AxMetaTracker(int history_length = 1)
       : history_length{ history_length }
@@ -398,6 +417,11 @@ class AxMetaTracker : public AxMetaBase
     metas.push_back({ "tracking_meta", "objmeta_keys",
         static_cast<int>(TrackerMetaFrameDataKeys::strings().size()),
         TrackerMetaFrameDataKeys::strings().data() });
+    if (!merged_from.empty()) {
+      metas.push_back({ "tracking_meta", "merged_from",
+          static_cast<int>(merged_from.size() * sizeof(int)),
+          reinterpret_cast<const char *>(merged_from.data()) });
+    }
     return metas;
   }
 };

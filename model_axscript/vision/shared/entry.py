@@ -40,8 +40,15 @@ import os
 from pathlib import Path
 
 from model_axscript import registry
+from model_axscript.shared.artifact_contract import built_generation, checkpoint_conflict
+from model_axscript.shared.hardware import (
+    DEFAULT_CAL_THREADS,
+    calibration_threads,
+    supported_generation,
+)
 
-from .config import artifact_fields
+from .builder import artifact_exists, as_built
+from .config import artifact_fields, for_generation
 from .source import SourceOverrideError
 
 VERBS = ("build", "run", "benchmark")
@@ -54,12 +61,14 @@ OPTIONS = frozenset(
         "output_dir",
         "device",
         "cal_device",
+        "cal_threads",
         "num_cal",
         "weights",
         # `--head` is not paired with `--weights` on purpose: a customer's head over the
         # shipped backbone is a real and common case.
         "head",
         "calibration",
+        "generation",
     }
 )
 # The input shape per verb, which the front door binds and refuses against. `run` reports
@@ -140,11 +149,38 @@ def _output_dir_for(base: Path, config, shipped) -> Path:
     yours. Keyed on the whole configuration rather than on the flag list, so the two cannot
     drift apart: any override that changes what is compiled moves the directory, and a
     configuration equal to the one the card ships lands exactly where it always did.
+
+    A configuration that differs from the shipped one only by its generation lands in
+    `<base>-<generation>`, the directory `axzoo build --generation` writes, so the two doors
+    find each other's build.
     """
     mine = artifact_fields(config)
     if mine == artifact_fields(shipped):
         return base
+    if mine == artifact_fields(for_generation(shipped, config.generation)):
+        return base.with_name(f"{base.name}-{config.generation.lower()}")
     return base.with_name(f"{base.name}-{hashlib.sha1(repr(mine).encode()).hexdigest()[:8]}")
+
+
+def _refuse_another_generation(output_dir: Path, config) -> None:
+    """Refuse to build into a directory that holds a build for the other generation.
+
+    Rebuilding it in place would destroy one generation's build to make the other's, in a named
+    directory and in the default one alike: the default is keyed by the configuration, but a
+    build made there before (or by `axzoo build` into it) is still the caller's.
+    """
+    if not artifact_exists(output_dir):
+        return
+    try:
+        built = built_generation(output_dir)
+    except (OSError, ValueError):
+        return  # unreadable, so it holds no build to protect: `is_built` rebuilds it
+    if built != config.generation:
+        raise SystemExit(
+            f"{output_dir} holds a build for {built} and this asks for {config.generation}, so "
+            f"it is not rebuilt in place. Name another directory for the {config.generation} "
+            f"build: --output-dir at this door, --output for `axzoo build`."
+        )
 
 
 def _head_override(shipped, source, head: str, tag: str, package) -> dict:
@@ -196,6 +232,9 @@ def run(tag: str, verb: str, args) -> int:
     if args.num_cal is not None:
         _require_field(config, "n_calib", "--num-cal", tag)
         overrides["n_calib"] = args.num_cal
+    if getattr(args, "cal_threads", None) is not None:
+        _require_field(config, "cal_threads", "--cal-threads", tag)
+        overrides["cal_threads"] = args.cal_threads
     if args.calibration is not None:
         # A HuggingFace dataset id or a local image directory, read recursively and sorted, so
         # two builds of the same folder observe the same scales.
@@ -212,19 +251,43 @@ def run(tag: str, verb: str, args) -> int:
     if args.head is not None:
         source = overrides.get("source", getattr(config, "source", None))
         overrides.update(_head_override(shipped, source, args.head, tag, package))
+    if args.generation is not None:
+        _require_field(config, "generation", "--generation", tag)
+        try:
+            supported_generation(args.generation)
+        except ValueError as exc:
+            raise SystemExit(f"--generation: {exc}") from None
     # Applied here, not passed into make_config, so an override means the same thing for every
     # model in the family however each one builds its configuration.
     if overrides:
         config = dataclasses.replace(config, **overrides)
+    if args.generation is not None:
+        config = for_generation(config, args.generation)
     if args.output_dir is None:
         # Only the DEFAULT directory is keyed. A caller who named one asked for that one.
         output_dir = _output_dir_for(output_dir, config, shipped)
         config = dataclasses.replace(config, artifact_dir=output_dir)
 
+    if verb == "build" or args.generation is not None:
+        _refuse_another_generation(Path(output_dir), config)
+
     if verb == "build":
         print(f"[build] {tag} -> {output_dir}")
-        package.build(config)
+        # At a fixed thread count, because the count changes the calibrated weights: see
+        # shared.hardware.DEFAULT_CAL_THREADS.
+        with calibration_threads(getattr(config, "cal_threads", DEFAULT_CAL_THREADS)):
+            package.build(config)
         return 0
+    # A run loads what its directory holds, at the generation and shard it was built for. A
+    # named --generation has already been held to the build's by `_refuse_another_generation`,
+    # and a load at the card's default shard would rebuild a narrower build in place.
+    config = as_built(config)
+
+    # Weights are compiled in, so running another checkpoint's artifact under `--weights`
+    # would attribute its numbers to weights nobody measured.
+    conflict = checkpoint_conflict(output_dir, args.weights)
+    if conflict:
+        raise SystemExit(conflict)
 
     if args.device is not None:  # RuntimeModel._select_device reads this; no recompile
         os.environ["AXELERA_METIS_DEVICE"] = str(args.device)

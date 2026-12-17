@@ -1,13 +1,11 @@
 // Copyright Axelera AI, 2024
 #include "unittest_ax_common.h"
 
-extern bool has_opencl_platform();
-
 namespace
 {
 TEST(normalize_cl, no_mean_or_scale)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -37,7 +35,7 @@ TEST(normalize_cl, no_mean_or_scale)
 
 TEST(normalize_cl, no_mean_or_scale_rgb)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -67,7 +65,7 @@ TEST(normalize_cl, no_mean_or_scale_rgb)
 
 TEST(normalize_cl, no_mean_or_scale_grey)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -97,7 +95,7 @@ TEST(normalize_cl, no_mean_or_scale_grey)
 
 TEST(normalize_cl, no_mean_or_scale_4x4)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -129,7 +127,7 @@ TEST(normalize_cl, no_mean_or_scale_4x4)
 
 TEST(normalize_cl, no_mean_or_scale_4x4_grey)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -159,7 +157,7 @@ TEST(normalize_cl, no_mean_or_scale_4x4_grey)
 
 TEST(normalize_cl, no_mean_or_scale_4x4_x)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -191,7 +189,7 @@ TEST(normalize_cl, no_mean_or_scale_4x4_x)
 
 TEST(normalize_cl, no_mean_or_scale_4x4_x_grey)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {

@@ -11,9 +11,10 @@ pairwise sampling, ParamDict, assert_close_in_aggregate, closest_multiple,
 flatten_pwords, sample_int_space) is unused here and was left out rather than
 carried over unread.
 
-One local deviation: ``run`` connects to the generation-matched device and pins
+Two local deviations: ``run`` connects to the generation-matched device and pins
 ``TritonTrace._DEVICE_HANDLE`` to it, since axtrace enumerates devices on its own and
-would otherwise trace a multi-device host's default device.
+would otherwise trace a multi-device host's default device; and ``$AXELERA_METIS_DEVICE``,
+when set, chooses that device (``_device_for_generation``).
 """
 
 import os
@@ -175,8 +176,26 @@ def _device_for_generation(devices: list, generation: Any) -> Any | None:
     rather than here. None (nothing attached matches, or an unmapped generation)
     leaves device_connect's own default-device behaviour untouched, so a normal
     single-generation test host is unaffected.
+
+    ``$AXELERA_METIS_DEVICE``, when set, names the device instead (by name or index, as every
+    other framework runner takes it): on a host with several boards the first one to enumerate
+    is not always a healthy one. The pin applies only to a kernel of its own generation: a
+    kernel run on another generation's board hangs on that board's barriers, so a pin that
+    picks another generation's device is refused. A Europa kernel ignores a pin that names a
+    Metis board, which is how a Metis run pins its board.
     """
     hw_name = {"omega": "metis", "europa": "europa"}.get(generation.value)
+    pin = os.environ.get("AXELERA_METIS_DEVICE")
+    if hw_name and pin and not (hw_name == "europa" and pin.startswith("metis")):
+        from model_axscript.shared.runtime import _select_device
+
+        pinned = _select_device(devices, None)
+        if pinned.hw_generation.name != hw_name:
+            raise RuntimeError(
+                f"$AXELERA_METIS_DEVICE picks {pinned.name}, a "
+                f"{pinned.hw_generation.name} device, for a {hw_name.capitalize()} kernel."
+            )
+        return pinned
     return next((d for d in devices if d.hw_generation.name == hw_name), None)
 
 

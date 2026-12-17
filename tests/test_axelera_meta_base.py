@@ -1,11 +1,13 @@
 # Copyright Axelera AI, 2025
 import os
-from unittest.mock import Mock, call
+import threading
+from unittest.mock import MagicMock, Mock, call
 
+import numpy as np
 import pytest
 
 from axelera.app import config, display
-from axelera.app.meta import AxMeta, AxTaskMeta, base
+from axelera.app.meta import AxMeta, AxTaskMeta, ObjectDetectionMeta, TrackerMeta, base
 
 base.safe_label_format.cache_clear()
 
@@ -20,6 +22,7 @@ GOOSE_COLOR = (132, 185, 255, 255)
 
 def _make_meta(box, score, cls):
     meta = Mock()
+    meta.Object = None
     meta.boxes = [box]
     meta.scores = [score]
     meta.class_ids = [cls]
@@ -42,7 +45,7 @@ _add_meta(BIRDS, (50, 60, 70, 80), 0.8, GOOST)
 def _make_draw_with_options(**kwargs):
     if not display.HAVE_RUNTIME2:
         pytest.skip('axelera.runtime2 is not installed')
-    draw = Mock()
+    draw = MagicMock()
     draw.options = display.Options(**kwargs)
     return draw
 
@@ -265,3 +268,34 @@ def test_task_render_config_in_secondary_meta():
     assert secondary_meta.master_meta_name == "master_task"
     assert secondary_meta.container_meta is container
     assert secondary_meta.get_master_meta() is master_meta
+
+
+@pytest.mark.parametrize(
+    'make',
+    [
+        lambda: ObjectDetectionMeta(
+            np.zeros((3, 4), np.float32), np.zeros(3), np.zeros(3, np.int32)
+        ),
+        lambda: TrackerMeta(
+            tracking_history={t: np.zeros((1, 4)) for t in (5, 9, 11)}, class_ids=[0, 1, 2]
+        ),
+    ],
+    ids=['detections', 'tracks'],
+)
+def test_a_reader_waits_while_another_thread_makes_the_objects(monkeypatch, make):
+    meta = make()
+    reads = []
+    reader = threading.Thread(target=lambda: reads.append(len(meta.objects)))
+
+    class _ReadMidway(type(meta).Object):
+        def __init__(self, owner, index, *args):
+            super().__init__(owner, index, *args)
+            if index == 1:
+                reader.start()
+                reader.join(0.05)
+                reads.append('reader blocked' if reader.is_alive() else 'reader returned')
+
+    monkeypatch.setattr(type(meta), 'Object', _ReadMidway)
+    assert len(meta.objects) == 3
+    reader.join()
+    assert reads == ['reader blocked', 3]

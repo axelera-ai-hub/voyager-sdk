@@ -26,12 +26,6 @@ rvv_silu(cfunc_ctx_t *ctx)
   const float *x_data = (const float *) x.data;
   float *y_data = (float *) y.data;
 
-  for (uint64_t i = 0; i < n;) {
-    size_t vl = __riscv_vsetvl_e32m8(n - i);
-    vfloat32m8_t vx = __riscv_vle32_v_f32m8(x_data + i, vl);
-    __riscv_vse32_v_f32m8(y_data + i,
-        __riscv_vfmul_vv_f32m8(vx, ax_vsigmoid_f32m8(vx, vl), vl), vl);
-    i += vl;
-  }
+  ax_silu_f32(x_data, y_data, n);
   return 0;
 }

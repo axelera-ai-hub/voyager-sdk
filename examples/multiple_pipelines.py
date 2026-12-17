@@ -97,7 +97,7 @@ if __name__ == '__main__':
         add_new_pipeline(stream, next(_networks), s)
 
     with display.App(
-        render=args.display,
+        renderer=args.display,
         opengl=stream.hardware_caps.opengl,
         buffering=not stream.is_single_image(),
     ) as app:

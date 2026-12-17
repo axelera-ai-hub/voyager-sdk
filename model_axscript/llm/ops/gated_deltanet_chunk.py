@@ -64,6 +64,9 @@ def _qmm(a: np.ndarray, b: np.ndarray, quant: bool) -> np.ndarray:
     return (aq @ bq) * sa * sb
 
 
+# Follows torch_chunk_gated_delta_rule in Hugging Face transformers
+# (src/transformers/models/qwen3_5/modeling_qwen3_5.py), Copyright 2025 The Qwen Team and
+# The HuggingFace Inc. team, Apache License 2.0. See licenses/LICENSE-transformers.txt.
 def _chunk_gated_delta_rule(
     q: np.ndarray,
     k: np.ndarray,

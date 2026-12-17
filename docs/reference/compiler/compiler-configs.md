@@ -76,7 +76,7 @@ resources_used = 0.25
 
 Or convert an existing inline config:
 ```bash
-python tools/json_to_toml_config.py --from-yaml ax_models/model_cards/my-model.yaml
+python tools/json_to_toml_config.py --from-yaml my-model.yaml
 ```
 
 ### Configuration precedence
@@ -100,7 +100,7 @@ extra_kwargs:
 
 ## Multi-core modes
 
-By default, a model is compiled for a single core. To use more cores, choose one of two approaches:
+By default, a model is compiled for a single core (`aipu_cores_used: 1`). To use more cores, choose one of two approaches:
 
 ### Batch-1 mode (multiple instances)
 
@@ -109,48 +109,60 @@ Compile for one core with constrained resources, then the runtime instantiates t
 ```yaml
 compilation_config:
   aipu_cores_used: 1
-  resources_used: 0.25    # = 1/4 of memory for 4-core execution
+  resources_used: 0.25    # one core's share: 1/4 of memory on Metis, 1/8 (0.125) on Europa
 ```
 
-The runtime (axinferencenet or InferenceStream) automatically instantiates 4 copies and dispatches frames across them.
+The runtime (axinferencenet or InferenceStream) automatically instantiates one copy per core (4 on Metis, 8 on Europa) and dispatches frames across them.
 
-### Batch-4 mode (shared memory)
+### Batch-N mode (shared memory)
 
-Compile for 4 cores sharing all available on-chip memory. The compiler can optimize memory allocation across all cores jointly, which gives **higher throughput** on some models — but each inference step requires all 4 cores simultaneously, so latency is higher.
+Compile for every core on the device (4 on Metis, 8 on Europa) sharing all available on-chip memory. The compiler can optimize memory allocation across all cores jointly, which gives **higher throughput** on some models — but each inference step requires all cores simultaneously, so latency is higher.
 
 ```yaml
 compilation_config:
-  aipu_cores_used: 4
+  aipu_cores_used: 4      # 8 on Europa
   resources_used: 1.0
 ```
 
 ### Choosing between modes
 
-| | Batch-1 | Batch-4 |
+| | Batch-1 | Batch-N |
 |--|---------|---------|
 | Latency | Lower | Higher |
 | Throughput | Good | Potentially higher |
-| Flexibility | Can split cores across models | All 4 cores tied to one model |
+| Flexibility | Can split cores across models | All cores tied to one model |
 
-When in doubt, start with Batch-1. Batch-4 is worth trying on compute-heavy models where memory bandwidth is the bottleneck.
+When in doubt, start with Batch-1. Batch-N is worth trying on compute-heavy models where memory bandwidth is the bottleneck.
 
 ### Splitting cores across models in a cascade
 
-When a pipeline has multiple models, allocate cores so that `resources_used` values sum to ≤ 1.0:
+When a pipeline has multiple models, allocate cores so that `resources_used` values sum to ≤ 1.0. On Metis one core is `0.25` of the device, on Europa `0.125`:
 
 ```yaml
-# Model A: 3 cores
+# Model A: 3 cores (on Metis)
 compilation_config:
   aipu_cores_used: 3
   resources_used: 0.75
 
-# Model B: 1 core
+# Model B: 1 core (on Metis)
 compilation_config:
   aipu_cores_used: 1
   resources_used: 0.25
 ```
 
-Each `resources_used` value must be a multiple of 0.25.
+Each `resources_used` value must be a multiple of one core's share: 0.25 on Metis, 0.125 on Europa.
+
+### multicore_mode
+
+Both modes above leave `multicore_mode` unset, and a deployment then compiles with `batch`: `deploy.py` builds its `CompilerConfig` with `multicore_mode=batch` before it applies the YAML or TOML values, so another mode is used only when the configuration sets one. (`CompilerConfig` itself defaults to `multiprocess` when you construct it directly through the [Python API](compiler-api.md).) The property selects how the cores a model is compiled for share the work:
+
+| `multicore_mode` | Meaning |
+|------------------|---------|
+| `multiprocess` | Each core runs a separate OS process (the `CompilerConfig` default). |
+| `multithread` | Cores share a process with multiple threads. |
+| `batch` | Different items in a batch run on different cores simultaneously (what `deploy.py` uses unless the configuration sets another mode). |
+| `cooperative` | Cores cooperate on a single inference. |
+| `pipeline` | The model is split across cores as pipeline stages. |
 
 ---
 
@@ -160,27 +172,32 @@ When using the [Compiler Python API](compiler-api.md), pass the same settings vi
 
 ```python
 from axelera.compiler import CompilerConfig
+from axelera.compiler.config import HardwareGeneration
 
-# Batch-1, 4 cores
-config = CompilerConfig(aipu_cores=1, resources=0.25)
+# Batch-1 on one core of a Metis device
+config = CompilerConfig(aipu_cores_used=1, resources_used=0.25, generation=HardwareGeneration.OMEGA)
 
-# Batch-4, 4 cores
-config = CompilerConfig(aipu_cores=4, resources=1.0)
+# Batch-1 on one core of a Europa device
+config = CompilerConfig(aipu_cores_used=1, resources_used=0.125, generation=HardwareGeneration.EUROPA)
+
+# Batch-N: all cores of a Metis device (aipu_cores_used=8 on Europa)
+config = CompilerConfig(aipu_cores_used=4, resources_used=1.0, generation=HardwareGeneration.OMEGA)
 ```
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `aipu_cores` | int | all available | Number of AIPU cores targeted |
-| `resources` | float | `1.0` | Fraction of on-chip memory to use (must be multiple of 0.25) |
-| `ptq_scheme` | string | `"per_tensor_histogram"` | Quantization scheme: `per_tensor_min_max` or `per_tensor_histogram` |
+| `aipu_cores_used` | int | `1` | Number of AIPU cores targeted |
+| `generation` | `HardwareGeneration` | `OMEGA` | AIPU generation to compile for: `OMEGA` (Metis) or `EUROPA`. Set it explicitly: the compiled model runs only on this generation. |
+| `resources_used` | float | `0.25` | Fraction of on-chip memory to use (a multiple of one core's share: 0.25 on Metis, 0.125 on Europa) |
+| `quantization_scheme` | string | `"per_tensor_histogram"` | Quantization scheme: `per_tensor_histogram`, `per_tensor_min_max` or `hybrid_per_tensor_per_channel` |
 | `save_error_artifact` | bool | `False` | Keep intermediate files when compilation fails |
 
-Full list of all `CompilerConfig` properties: see `compiler_configs_full.md` in the SDK reference (`docs/reference/`).
+`CompilerConfig` also accepts `aipu_cores`, `resources` and `ptq_scheme` as aliases of `aipu_cores_used`, `resources_used` and `quantization_scheme`. The [CompilerConfig Reference](compiler-config-ref.md) lists every property with its type and default.
 
 ---
 
 ## See also
 
 - [Compiler Python API](compiler-api.md) — programmatic compilation with `CompilerConfig`
-- [Compiler CLI](compiler-cli.md) — command-line compilation with `--aipu-cores`
+- [Compiler CLI](compiler-cli.md) — command-line compilation; the core count comes from the configuration file passed with `--config`
 - [axrunmodel](../tools/axrunmodel.md) — verify multi-core performance after compilation

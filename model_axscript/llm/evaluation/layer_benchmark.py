@@ -32,9 +32,8 @@ the harness itself, and the framework checkout mirrors the package path with a v
 subset of it.
 
 Run directly (script, not pytest-collected, see bench_ddr_l1_bandwidth.py). In the
-compiler checkout:
+compiler checkout, with its build environment active:
 
-    source build-Release/workspace/chroot/bin/axelera-activate.sh
     cd host/tvm/axelera_compiler
     PYTHONPATH="$PWD:$PYTHONPATH" python -m tests.integration.alto.llm.evaluation.layer_benchmark \\
         --impl qwen3-metis-opt --phases prefill decode --ctx-len 1024
@@ -60,7 +59,7 @@ import numpy as np
 import torch as _torch
 
 # --- avoid the (unused) qtoolsv2 native ext, which axelera.compiler imports eagerly ---
-# The prebuilt .so in this chroot is ABI-mismatched against the active torch and nothing
+# The prebuilt .so there is ABI-mismatched against the active torch and nothing
 # on the compile/run path here calls a qtools op; make *only* that load non-fatal. See
 # the qtoolsv2-abi-mismatch note. A real qtools op would still raise if ever invoked.
 # axelera.compiler is imported lazily (inside the functions below), so this shim is
@@ -190,7 +189,13 @@ def build_layer_inputs(
     ``position`` (decode only) is the KV write index / query position; default is
     the last context slot so decode reads a representative cache depth.
     """
-    from ..implementation import make_causal_mask, make_rope_cos_sin, make_seq_pos
+    from ..host_inputs import (
+        make_causal_mask,
+        make_pad_mask,
+        make_rope_cos_sin,
+        make_seq_pos,
+        make_valid_len,
+    )
 
     kernel = _layer_kernel(impl, model_config)
     spec = _spec_from_kernel(mod)
@@ -236,6 +241,10 @@ def build_layer_inputs(
         # instead of the 4 separate sin/cos (q and k share it -- same positions).
         "rope_trig": np.ascontiguousarray(np.concatenate([sin, cos], axis=2)),
         "seq_pos": make_seq_pos(chunk_start if phase == "prefill" else pos),
+        # A prefill that takes which rows are real (the Metis DeltaNet): all of them, as the
+        # host sends a full chunk. Zero-filled, every row would be pad.
+        "pad_mask": make_pad_mask(np.ones((1, seq_len), bool)),
+        "valid_len": make_valid_len(seq_len),
         "hidden_states": hidden,
         "residual_in": hidden,  # the layer input feeds both threaded slots
     }
@@ -284,7 +293,6 @@ def _device_alto_config(out_dir: Path, kernel, generation=None, num_cores=None):
         generation=generation or HardwareGeneration.OMEGA,
         target=Target.DEVICE,
         num_cores=num_cores or 1,
-        enable_tiling_injection=True,
         enable_buffer_promotion=getattr(kernel, "enable_buffer_promotion", False),
         enable_datapath_fusion=getattr(kernel, "enable_datapath_fusion", False),
         enable_llm_support=True,

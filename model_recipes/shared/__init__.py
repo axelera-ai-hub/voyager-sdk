@@ -10,11 +10,11 @@ The split is by what carries information about the model:
 
     assets.py     download and checksum a weight, walk calibration images
     cli.py        the command line every recipe offers, and its dispatch
-    accuracy.py   the `--eval` legs, over the Model Zoo's datasets
+    accuracy.py   the `--eval` legs, over the axelera-evalsuite datasets
 
-`assets` and `cli` import no zoo, because a recipe must build, run and
-benchmark with `axelera-zoo` uninstalled. `accuracy` is the exception the
-recipe contract allows, and it imports the zoo inside its functions so this
+No module here imports the zoo, because a recipe must build, run, benchmark
+and score with `axelera-zoo` uninstalled. `accuracy` needs `axelera-evalsuite`
+(`pip install axelera-evalsuite`) and imports it inside its functions, so this
 package stays importable without it.
 
 This directory travels with a recipe: `axzoo fork --script` and `axzoo build`

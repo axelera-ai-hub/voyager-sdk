@@ -1,16 +1,21 @@
 // Copyright Axelera AI, 2024
 #include "AxOpenCl.hpp"
 
+#include <algorithm>
+#include <cctype>
+#include <fstream>
+#include <functional>
 #include <iostream>
 #include <string_view>
 #include <vector>
+#include "AxClKernels.hpp"
 #include "AxStreamerUtils.hpp"
 
 namespace ax_utils
 {
 
 std::string_view build_options
-    = "-cl-strict-aliasing -cl-mad-enable -cl-no-signed-zeros -cl-denorms-are-zero -cl-fast-relaxed-math -cl-finite-math-only";
+    = "-cl-mad-enable -cl-no-signed-zeros -cl-denorms-are-zero -cl-fast-relaxed-math -cl-finite-math-only";
 
 struct local_size {
   size_t width;
@@ -22,7 +27,7 @@ struct opencl_error {
   std::string_view message;
 };
 
-constexpr std::array<opencl_error, 59> opencl_error_tab = { {
+constexpr std::array<opencl_error, 60> opencl_error_tab = { {
     { 0, "Success" },
     { -1, "Device not found" },
     { -2, "Device not available" },
@@ -82,6 +87,7 @@ constexpr std::array<opencl_error, 59> opencl_error_tab = { {
     { -66, "Invalid compiler options" },
     { -67, "Invalid linker options" },
     { -68, "Invalid device partition count" },
+    { -1001, "No OpenCL driver installed" },
 } };
 
 std::string
@@ -98,8 +104,13 @@ cl_error_to_string(cl_int code)
 local_size
 determine_local_work_size(size_t max_work_size)
 {
-  auto width = max_work_size;
-  auto height = max_work_size;
+  //  Powers of two, because execute_kernel rounds the global size up with a
+  //  mask, and a kernel's limit need not be one.
+  size_t limit = 1;
+  while (limit * 2 <= max_work_size)
+    limit *= 2;
+  auto width = limit;
+  auto height = limit;
   while (width * height > max_work_size) {
     if (width > height)
       width /= 2;
@@ -111,26 +122,57 @@ determine_local_work_size(size_t max_work_size)
 
 std::mutex CLProgram::cl_mutex;
 
-// Test platform functionality
+// A device is only usable if a context can be created on it; a platform can
+// enumerate devices it cannot actually drive.
 bool
-platform_is_functional(cl_platform_id platform)
+device_is_functional(cl_device_id device)
 {
-  cl_uint num_devices{};
-  cl_device_id test_device{};
-  cl_int test_error
-      = clGetDeviceIDs(platform, CL_DEVICE_TYPE_ALL, 1, &test_device, &num_devices);
-  if (test_error != CL_SUCCESS || num_devices == 0) {
-    return false;
-  }
-
-  // Try to create a context to verify the platform works
-  cl_context test_context
-      = clCreateContext(nullptr, 1, &test_device, nullptr, nullptr, &test_error);
-  if (test_error != CL_SUCCESS) {
+  cl_int error{};
+  cl_context test_context = clCreateContext(nullptr, 1, &device, nullptr, nullptr, &error);
+  if (error != CL_SUCCESS) {
     return false;
   }
   clReleaseContext(test_context);
   return true;
+}
+
+std::string
+to_lower(std::string value)
+{
+  std::transform(value.begin(), value.end(), value.begin(),
+      [](unsigned char c) { return std::tolower(c); });
+  return value;
+}
+
+std::string
+get_platform_name(cl_platform_id platform)
+{
+  char name[256]{};
+  clGetPlatformInfo(platform, CL_PLATFORM_NAME, sizeof(name), name, nullptr);
+  return std::string(name);
+}
+
+std::string
+get_device_name(cl_device_id device)
+{
+  char name[256]{};
+  clGetDeviceInfo(device, CL_DEVICE_NAME, sizeof(name), name, nullptr);
+  return std::string(name);
+}
+
+std::vector<cl_device_id>
+get_devices(cl_platform_id platform, cl_device_type type)
+{
+  cl_uint num_devices{};
+  if (clGetDeviceIDs(platform, type, 0, nullptr, &num_devices) != CL_SUCCESS
+      || num_devices == 0) {
+    return {};
+  }
+  std::vector<cl_device_id> devices(num_devices);
+  if (clGetDeviceIDs(platform, type, num_devices, devices.data(), nullptr) != CL_SUCCESS) {
+    return {};
+  }
+  return devices;
 }
 
 std::vector<cl_platform_id>
@@ -152,58 +194,86 @@ get_platform_ids(Ax::Logger &logger)
   return platforms;
 }
 
-std::vector<std::string>
-get_order_preference(std::string_view preference, Ax::Logger &logger)
-{
-  using namespace std::string_literals;
-  if (preference == "intel") {
-    return { "Intel"s };
-  } else if (preference == "arm") {
-    return { "ARM"s, "rusticl"s };
-  } else if (preference == "cpu") {
-    return { "Portable Computing Language"s };
-  } else if (preference == "gpu") {
-    return { "NVIDIA"s, "Intel"s, "ARM"s };
-  } else if (preference == "nvidia") {
-    return { "NVIDIA"s };
-  } else if (preference == "amd") {
-    return { "AMD"s };
-  } else if (preference != "auto" && !preference.empty()) { // AUTO or any other value
-    logger(AX_WARN) << "Unknown OpenCL preference: " << preference
-                    << ", using auto" << std::endl;
-  }
-  return std::vector<std::string>{
-    "Intel",
-    "ARM",
-    "AMD",
-    "rusticl",
-    "NVIDIA",
-    "Portable Computing Language",
-  };
-}
-
-struct platform_info {
-  cl_platform_id id;
-  std::string name;
+struct selection {
+  cl_platform_id platform{};
+  cl_device_id device{};
 };
 
-// Find a preferred platform based on the given preference and available platforms
-// Returns an empty platform_info if no suitable platform is found
-// If preferred is empty, it will return the first functional platform
-platform_info
-find_preferred_platform(std::string_view preferred, const std::vector<cl_platform_id> &platforms)
+std::string_view
+device_type_name(cl_device_type type)
 {
-  for (cl_platform_id platform : platforms) {
-    char platform_name[256];
-    clGetPlatformInfo(platform, CL_PLATFORM_NAME, sizeof(platform_name),
-        platform_name, nullptr);
-    std::string platform_str(platform_name);
+  if (type & CL_DEVICE_TYPE_GPU) {
+    return "GPU";
+  } else if (type & CL_DEVICE_TYPE_CPU) {
+    return "CPU";
+  } else if (type & CL_DEVICE_TYPE_ACCELERATOR) {
+    return "ACCELERATOR";
+  } else if (type & CL_DEVICE_TYPE_CUSTOM) {
+    return "CUSTOM";
+  }
+  return "unknown";
+}
 
-    if ((preferred.empty() || platform_str.find(preferred) != std::string::npos)
-        && platform_is_functional(platform)) {
-      return { platform, platform_str };
+// Every platform with its devices and their types, so a failure says why
+// nothing was selected rather than only what was looked at.
+std::string
+describe_platforms(const std::vector<cl_platform_id> &platforms)
+{
+  std::vector<std::string> described;
+  for (cl_platform_id platform : platforms) {
+    std::vector<std::string> devices;
+    for (cl_device_id device : get_devices(platform, CL_DEVICE_TYPE_ALL)) {
+      cl_device_type type{};
+      clGetDeviceInfo(device, CL_DEVICE_TYPE, sizeof(type), &type, nullptr);
+      devices.push_back(get_device_name(device) + " ("
+                        + std::string(device_type_name(type)) + ")");
+    }
+    described.push_back(get_platform_name(platform) + ": ["
+                        + Ax::Internal::join(devices, ", ") + "]");
+  }
+  return "Available platforms: " + Ax::Internal::join(described, ", ") + ".";
+}
+
+// 'auto' (the default) and 'gpu' take the first usable GPU device; 'cpu' the
+// first usable CPU device. Any other value names a platform: the first usable
+// GPU device on any platform whose name contains it, ignoring case. A CPU
+// device is only ever selected by an explicit 'cpu'. Platforms and devices are
+// considered in the order the ICD loader reports them.
+selection
+select_device(Ax::Logger &logger, const std::vector<cl_platform_id> &platforms,
+    const std::string &which_cl)
+{
+  const bool want_cpu = which_cl == "cpu";
+  const bool by_name = !want_cpu && which_cl != "auto" && which_cl != "gpu";
+  const cl_device_type wanted = want_cpu ? CL_DEVICE_TYPE_CPU : CL_DEVICE_TYPE_GPU;
+
+  bool matched_a_platform = false;
+  for (cl_platform_id platform : platforms) {
+    auto name = get_platform_name(platform);
+    if (by_name && to_lower(name).find(which_cl) == std::string::npos) {
+      continue;
+    }
+    matched_a_platform = true;
+    for (cl_device_id device : get_devices(platform, wanted)) {
+      if (device_is_functional(device)) {
+        logger(AX_INFO) << "Selected OpenCL device: " << get_device_name(device)
+                        << " on platform " << name
+                        << " (preference: " << which_cl << ")" << std::endl;
+        return { platform, device };
+      }
     }
   }
+
+  auto available = describe_platforms(platforms);
+  if (by_name && !matched_a_platform) {
+    logger.throw_error("No OpenCL platform name contains '" + which_cl + "'. " + available);
+  }
+  if (by_name) {
+    logger.throw_error("No usable OpenCL GPU device on any platform matching '"
+                       + which_cl + "'. " + available);
+  }
+  logger.throw_error(std::string("No usable OpenCL ") + (want_cpu ? "CPU" : "GPU")
+                     + " device found. " + available);
   return {};
 }
 
@@ -225,72 +295,31 @@ build_cl_details(Ax::Logger &logger, const char *cl_choice, void *display)
       logger.throw_error("OpenCL not functional: No platforms found!");
     }
 
-    cl_platform_id selected_platform{};
-
-    // Get OpenCL preference from environment variable
-    // AX_OPENCL_PREFERENCE can be: "INTEL", "CPU", "GPU", "AUTO" (default)
-    std::string preference = which_cl.empty() ? "auto" : which_cl;
-    // Define preference order for each setting
-    auto preference_order = get_order_preference(preference, logger);
-
-    // Try platforms in preference order
-    for (auto preferred_platform : preference_order) {
-      auto preferred = find_preferred_platform(preferred_platform, platforms);
-      if (preferred.id) {
-        selected_platform = preferred.id;
-        logger(AX_INFO) << "Selected OpenCL platform: " << preferred.name
-                        << " (preference: " << preference << ")" << std::endl;
-        break; // Found a functional platform
-      }
-    }
-
-    // If no preferred platform works, handle based on preference type
-    if (!selected_platform) {
-      if (preference == "auto") {
-        // For AUTO mode, try any functional platform in remaining order
-        logger(AX_DEBUG) << "No preferred platform functional in AUTO mode, trying remaining platforms"
-                         << std::endl;
-        auto preferred = find_preferred_platform("", platforms);
-        if (preferred.id) {
-          selected_platform = preferred.id;
-          logger(AX_INFO) << "Selected OpenCL platform: " << preferred.name
-                          << " (preference: " << preference << ")" << std::endl;
-
-        } else {
-          // For explicit preferences (INTEL, GPU, CPU), fail with clear error
-          std::vector<std::string> available_platforms{};
-          for (cl_platform_id platform : platforms) {
-            char platform_name[256];
-            clGetPlatformInfo(platform, CL_PLATFORM_NAME, sizeof(platform_name),
-                platform_name, nullptr);
-            available_platforms.push_back(std::string(platform_name));
-          }
-
-          logger.throw_error("Requested OpenCL platform '" + preference
-                             + "' is not available or functional. " + "Available platforms: ["
-                             + Ax::Internal::join(available_platforms, ", ") + "]. "
-                             + "Use '--cl-platform auto' for automatic selection.");
-        }
-      }
-    }
-
-    if (!selected_platform) {
-      logger.throw_error("No functional OpenCL platform of type '" + preference
-                         + "' found. Available platform may be installed but not working correctly.");
-    }
+    auto selected = select_device(logger, platforms, which_cl.empty() ? "auto" : which_cl);
+    cl_platform_id selected_platform = selected.platform;
+    details.device_id = selected.device;
 
     details.extensions = init_extensions(selected_platform, display);
 
-    cl_uint num_devices;
-    auto error = get_device_id(selected_platform, &details.device_id,
-        &num_devices, details.extensions, which_cl);
-    if (error != CL_SUCCESS) {
-      logger.throw_error("OpenCL not functional: Failed to get device! Error: "
-                         + cl_error_to_string(error));
-    }
+    cl_int error{};
     if (!details.extensions.hasKhrDmaBufImport
         && device_supports_dmabuf_import(selected_platform, details.device_id)) {
       details.extensions.hasKhrDmaBufImport = true;
+    }
+    if (details.extensions.hasKhrDmaBufImport) {
+      char platform_name[256] = {};
+      char driver_version[256] = {};
+      clGetPlatformInfo(selected_platform, CL_PLATFORM_NAME,
+          sizeof(platform_name) - 1, platform_name, nullptr);
+      clGetDeviceInfo(details.device_id, CL_DRIVER_VERSION,
+          sizeof(driver_version) - 1, driver_version, nullptr);
+      if (dmabuf_import_crashes_driver(platform_name, driver_version)) {
+        details.extensions.hasKhrDmaBufImport = false;
+        logger(AX_WARN) << "OpenCL driver " << driver_version
+                        << " crashes on imported dma_bufs, so frames stay in host memory; "
+                           "Intel compute-runtime 26.14 or newer fixes this"
+                        << std::endl;
+      }
     }
     details.context
         = create_context(selected_platform, details.device_id, details.extensions);
@@ -324,8 +353,10 @@ build_cl_details(Ax::Logger &logger, const char *cl_choice, void *display)
     clGetDeviceInfo(details.device_id, CL_DEVICE_HALF_FP_CONFIG,
         sizeof(half_fp_config), &half_fp_config, nullptr);
     // Only enable fp16 for native hardware support; exclude software-only emulation.
-    details.extensions.has_fp16
-        = (half_fp_config != 0) && (half_fp_config != CL_FP_SOFT_FLOAT);
+    char platform_name[256] = {};
+    clGetPlatformInfo(selected_platform, CL_PLATFORM_NAME,
+        sizeof(platform_name) - 1, platform_name, nullptr);
+    details.extensions.has_fp16 = fp16_usable(half_fp_config, platform_name);
 
   } catch (std::exception &e) {
     logger(AX_ERROR) << "OpenCL initialization failed: " << e.what() << std::endl;
@@ -379,13 +410,28 @@ CLProgram::CLProgram(const std::string &source, opencl_details *context, Ax::Log
   if (!source.empty()) {
     build_kernel_from_source(source, "");
   }
-  clGetDeviceInfo(cl_details.device_id, CL_DEVICE_MAX_WORK_GROUP_SIZE,
-      sizeof max_work_group_size, &max_work_group_size, nullptr);
+}
+
+//  Writes the generated kernel source to $AX_CL_DUMP_KERNELS when that names a
+//  directory, so the codegen's actual output can be read or fed to another
+//  compiler. Named by source hash because the
+//  same kernel is rebuilt every run and kernel_name is empty for the
+//  whole-program build, so neither makes a stable filename.
+static void
+dump_kernel_source(const std::string &source)
+{
+  const auto dir = Ax::get_env("AX_CL_DUMP_KERNELS", "");
+  if (dir.empty()) {
+    return;
+  }
+  const auto hash = std::hash<std::string>{}(source);
+  std::ofstream(dir + "/cl_" + std::to_string(hash) + ".cl") << source;
 }
 
 CLProgram::ax_kernel
 CLProgram::build_kernel_from_source(const std::string &source, const std::string &kernel_name)
 {
+  dump_kernel_source(source);
   const char *sources[] = { source.c_str() };
   cl_int error = CL_SUCCESS;
   {
@@ -431,6 +477,8 @@ CLProgram::create_buffers(int elem_size, int num_elems, int flags,
   cl_int error = CL_SUCCESS;
   if (auto *p = std::get_if<opencl_buffer *>(&ptr); p && *p) {
     auto *p1 = *p;
+    //  An operator upstream may have run on Vulkan, which OpenCL cannot wait for.
+    p1->vk_pending.finish();
     if (p1->event && p1->mapped) {
       //  If we get here then upstream has begun mappinng the buffer, so we
       //  need to wait for that to complete and then unamp
@@ -440,6 +488,9 @@ CLProgram::create_buffers(int elem_size, int num_elems, int flags,
       p1->mapped = nullptr;
     }
   } else if (auto *p = std::get_if<opencl_planes *>(&ptr); p && *p) {
+    for (auto *plane : (*p)->planes) {
+      plane->vk_pending.finish();
+    }
     //  For multi-plane input, flush any pending map on the Y plane
     auto *y = (*p)->planes.empty() ? nullptr : (*p)->planes[0];
     if (y && y->event && y->mapped) {
@@ -489,12 +540,18 @@ CLProgram::unmap_buffer(ax_event event, const ax_buffer &out, void *mapped)
 {
   auto num_events = event ? 1 : 0;
   cl_event *events = event ? &*event : nullptr;
+  cl_event unmapped{};
   auto ret = clEnqueueUnmapMemObject(
-      cl_details.commands, *out, mapped, num_events, events, NULL);
+      cl_details.commands, *out, mapped, num_events, events, &unmapped);
   if (ret != CL_SUCCESS) {
     throw std::runtime_error(
         "Failed to unmap output buffer, error: " + cl_error_to_string(ret));
   }
+  //  The caller frees the mapped memory once this returns, but a pending unmap
+  //  keeps the buffer alive over it, and PoCL's CUDA backend keeps it
+  //  registered too, so the next allocation there imports the wrong range.
+  clWaitForEvents(1, &unmapped);
+  clReleaseEvent(unmapped);
   return ret;
 }
 
@@ -559,26 +616,29 @@ CLProgram::ax_event
 CLProgram::execute_kernel(cl_kernel kernel, int num_dims,
     size_t global_work_size[3], ax_event wait_event)
 {
+  //  The kernel's own limit, not CL_DEVICE_MAX_WORK_GROUP_SIZE: registers and
+  //  local memory can hold a compiled kernel below the device maximum.
+  size_t max_work_group_size = 0;
+  auto query = clGetKernelWorkGroupInfo(kernel, cl_details.device_id, CL_KERNEL_WORK_GROUP_SIZE,
+      sizeof max_work_group_size, &max_work_group_size, nullptr);
+  if (query != CL_SUCCESS) {
+    throw std::runtime_error("Failed to query kernel work group size, error: "
+                             + cl_error_to_string(query));
+  }
   auto local_size = determine_local_work_size(max_work_group_size);
   size_t local[3] = { local_size.width, local_size.height, 1 };
   size_t global[3] = { 0 };
   global[0] = (global_work_size[0] + local[0] - 1) & ~(local[0] - 1);
   global[1] = (global_work_size[1] + local[1] - 1) & ~(local[1] - 1);
   global[2] = global_work_size[2];
-  auto *local_ptr = RPi_Hack ? nullptr : local;
   auto event = ax_event{ nullptr };
   auto num_wait_events = wait_event ? 1 : 0;
   cl_event *wait_events = wait_event ? &*wait_event : nullptr;
   auto result = clEnqueueNDRangeKernel(cl_details.commands, kernel, num_dims,
-      NULL, global, local_ptr, num_wait_events, wait_events, &*event);
+      NULL, global, local, num_wait_events, wait_events, &*event);
   if (result != CL_SUCCESS) {
-    RPi_Hack = true;
-    result = clEnqueueNDRangeKernel(cl_details.commands, kernel, num_dims, NULL,
-        global, nullptr, num_wait_events, wait_events, &*event);
-    if (result != CL_SUCCESS) {
-      throw std::runtime_error(
-          "Failed to execute kernel, error: " + cl_error_to_string(result));
-    }
+    throw std::runtime_error(
+        "Failed to execute kernel, error: " + cl_error_to_string(result));
   }
   return event;
 }
@@ -598,614 +658,7 @@ CLProgram::~CLProgram()
 std::string
 get_kernel_utils(int rotate_type, bool use_fp16)
 {
-  const char *precision_preamble_fp32 = R"##(
-typedef float  REAL;
-typedef float2 REAL2;
-typedef float4 REAL4;
-typedef float16 REAL16;
-#define CONVERT_REAL4(x)  convert_float4(x)
-#define CONVERT_REAL2(x)  convert_float2(x)
-#define CONVERT_REAL(x)   convert_float(x)
-)##";
-
-  const char *precision_preamble_fp16 = R"##(
-#pragma OPENCL EXTENSION cl_khr_fp16 : enable
-typedef half   REAL;
-typedef half2  REAL2;
-typedef half4  REAL4;
-typedef half16 REAL16;
-#define CONVERT_REAL4(x)  convert_half4(x)
-#define CONVERT_REAL2(x)  convert_half2(x)
-#define CONVERT_REAL(x)   convert_half(x)
-)##";
-
-  std::string utils = use_fp16 ? precision_preamble_fp16 : precision_preamble_fp32;
-  utils += R"##(
-
-#define advance_uchar_ptr(ptr, offset) ((__global uchar *)ptr + offset)
-#define advance_uchar2_ptr(ptr, offset) ((__global uchar2 *)((__global uchar *)ptr + offset))
-#define advance_uchar3_ptr(ptr, offset) ((__global uchar3 *)((__global uchar *)ptr + offset))
-#define advance_uchar4_ptr(ptr, offset) ((__global uchar4 *)((__global uchar *)ptr + offset))
-
-REAL4 bilinear(REAL4 p00, REAL4 p01, REAL4 p10, REAL4 p11, float xfrac, float yfrac) {
-    REAL4 i1 = floor(mix(p00, p01, (REAL)xfrac) + (REAL)0.5f);
-    REAL4 i2 = floor(mix(p10, p11, (REAL)xfrac) + (REAL)0.5f);
-    return floor(mix(i1, i2, (REAL)yfrac) + (REAL)0.5f);
-}
-
-REAL bilinear1(REAL p00, REAL p01, REAL p10, REAL p11, float xfrac, float yfrac) {
-    REAL i1 = floor(mix(p00, p01, (REAL)xfrac) + (REAL)0.5f);
-    REAL i2 = floor(mix(p10, p11, (REAL)xfrac) + (REAL)0.5f);
-    return floor(mix(i1, i2, (REAL)yfrac) + (REAL)0.5f);
-}
-
-REAL2 bilinear2(REAL2 p00, REAL2 p01, REAL2 p10, REAL2 p11, float xfrac, float yfrac) {
-    REAL2 i1 = floor(mix(p00, p01, (REAL)xfrac) + (REAL2)(0.5f));
-    REAL2 i2 = floor(mix(p10, p11, (REAL)xfrac) + (REAL2)(0.5f));
-    return floor(mix(i1, i2, (REAL)yfrac) + (REAL2)(0.5f));
-}
-
-typedef struct image_description {
-    int4 image_dims;
-    int4 strides;
-    int4 offsets;
-    int2 crop;
-} image_description;
-
-
-#define NV12_READ(x, y, p, stride) CONVERT_REAL2(p[y * stride + x])
-
-uchar4 nv_semiplanar_sampler_two_plane(__global const uchar *y_image, __global const uchar *uv_image, float fx, float fy, const image_description *img, uchar fill, int uv_div_x, int uv_div_y) {
-  if (fx < img->crop.x || fx >= img->image_dims.x || fy < img->crop.y || fy >= img->image_dims.y) {
-    return (uchar4)(16, 128, 128, 255);
-  }
-  float xpixel_left = fx - 0.5f;
-  float ypixel_top = fy - 0.5f;
-
-  int xi = (int)floor(xpixel_left);
-  int yi = (int)floor(ypixel_top);
-  float xfrac = xpixel_left - xi;
-  float yfrac = ypixel_top - yi;
-
-  int x1 = max(xi,     img->crop.x);
-  int x2 = min(xi + 1, img->image_dims.x - 1);
-  int y1 = max(yi,     img->crop.y);
-  int y2 = min(yi + 1, img->image_dims.y - 1);
-
-  int ystride = img->strides.x;
-  REAL y00 = CONVERT_REAL(y_image[y1 * ystride + x1]);
-  REAL y01 = CONVERT_REAL(y_image[y1 * ystride + x2]);
-  REAL y10 = CONVERT_REAL(y_image[y2 * ystride + x1]);
-  REAL y11 = CONVERT_REAL(y_image[y2 * ystride + x2]);
-  REAL y_val = bilinear1(y00, y01, y10, y11, xfrac, yfrac);
-
-  float uv_xsrc = xpixel_left / uv_div_x;
-  float uv_ysrc = ypixel_top / uv_div_y;
-  int uxi = (int)floor(uv_xsrc);
-  int uyi = (int)floor(uv_ysrc);
-  float uv_xfrac = uv_xsrc - uxi;
-  float uv_yfrac = uv_ysrc - uyi;
-  int ux1 = max(uxi, img->crop.x / uv_div_x);
-  int uy1 = max(uyi, img->crop.y / uv_div_y);
-  int ux2 = min(uxi + 1, img->image_dims.x / uv_div_x - 1);
-  int uy2 = min(uyi + 1, img->image_dims.y / uv_div_y - 1);
-
-  __global uchar2 *in_uv2 = (__global uchar2 *)uv_image;
-  int uvstride = img->strides.y / 2;
-  REAL2 uv00 = NV12_READ(ux1, uy1, in_uv2, uvstride);
-  REAL2 uv01 = NV12_READ(ux2, uy1, in_uv2, uvstride);
-  REAL2 uv10 = NV12_READ(ux1, uy2, in_uv2, uvstride);
-  REAL2 uv11 = NV12_READ(ux2, uy2, in_uv2, uvstride);
-  REAL2 uv_val = bilinear2(uv00, uv01, uv10, uv11, uv_xfrac, uv_yfrac);
-
-  return convert_uchar4_sat((float4)((float)y_val, (float)uv_val.x, (float)uv_val.y, 255.0f));
-}
-
-uchar4 nv12_sampler_two_plane(__global const uchar *y_image, __global const uchar *uv_image, float fx, float fy, const image_description *img, uchar fill) {
-  return nv_semiplanar_sampler_two_plane(y_image, uv_image, fx, fy, img, fill, 2, 2);
-}
-
-uchar4 nv12_sampler(__global const uchar *y_image, float fx, float fy, const image_description *img, uchar fill) {
-  return nv12_sampler_two_plane(y_image, y_image + img->offsets.y, fx, fy, img, fill);
-}
-
-uchar4 nv16_sampler_two_plane(__global const uchar *y_image, __global const uchar *uv_image, float fx, float fy, const image_description *img, uchar fill) {
-  return nv_semiplanar_sampler_two_plane(y_image, uv_image, fx, fy, img, fill, 2, 1);
-}
-
-uchar4 nv16_sampler(__global const uchar *y_image, float fx, float fy, const image_description *img, uchar fill) {
-  return nv16_sampler_two_plane(y_image, y_image + img->offsets.y, fx, fy, img, fill);
-}
-
-
-#define I420_READ(x, y, pu, pv, ustride, vstride) CONVERT_REAL2((uchar2)(pu[y * ustride + x], pv[y * vstride + x]))
-
-uchar4 yuv_planar_bilinear_three_plane(__global const uchar *y_image, __global const uchar *u_image, __global const uchar *v_image, float fx, float fy, const image_description *img, uchar fill, int uv_div_x, int uv_div_y) {
-  if (fx < img->crop.x || fx >= img->image_dims.x || fy < img->crop.y || fy >= img->image_dims.y) {
-    return (uchar4)(16, 128, 128, 255);
-  }
-  float xpixel_left = fx - 0.5f;
-  float ypixel_top = fy - 0.5f;
-
-  int xi = (int)floor(xpixel_left);
-  int yi = (int)floor(ypixel_top);
-  float xfrac = xpixel_left - xi;
-  float yfrac = ypixel_top - yi;
-
-  int x1 = max(xi,     img->crop.x);
-  int x2 = min(xi + 1, img->image_dims.x - 1);
-  int y1 = max(yi,     img->crop.y);
-  int y2 = min(yi + 1, img->image_dims.y - 1);
-
-  int ystride = img->strides.x;
-  REAL y00 = CONVERT_REAL(y_image[y1 * ystride + x1]);
-  REAL y01 = CONVERT_REAL(y_image[y1 * ystride + x2]);
-  REAL y10 = CONVERT_REAL(y_image[y2 * ystride + x1]);
-  REAL y11 = CONVERT_REAL(y_image[y2 * ystride + x2]);
-  REAL y_val = bilinear1(y00, y01, y10, y11, xfrac, yfrac);
-
-  float uv_xsrc = xpixel_left / uv_div_x;
-  float uv_ysrc = ypixel_top / uv_div_y;
-  int uxi = (int)floor(uv_xsrc);
-  int uyi = (int)floor(uv_ysrc);
-  float uv_xfrac = uv_xsrc - uxi;
-  float uv_yfrac = uv_ysrc - uyi;
-  int ux1 = max(uxi, img->crop.x / uv_div_x);
-  int uy1 = max(uyi, img->crop.y / uv_div_y);
-  int ux2 = min(uxi + 1, img->image_dims.x / uv_div_x - 1);
-  int uy2 = min(uyi + 1, img->image_dims.y / uv_div_y - 1);
-
-  REAL2 uv00 = I420_READ(ux1, uy1, u_image, v_image, img->strides.y, img->strides.z);
-  REAL2 uv01 = I420_READ(ux2, uy1, u_image, v_image, img->strides.y, img->strides.z);
-  REAL2 uv10 = I420_READ(ux1, uy2, u_image, v_image, img->strides.y, img->strides.z);
-  REAL2 uv11 = I420_READ(ux2, uy2, u_image, v_image, img->strides.y, img->strides.z);
-  REAL2 uv_val = bilinear2(uv00, uv01, uv10, uv11, uv_xfrac, uv_yfrac);
-
-  return convert_uchar4_sat((float4)((float)y_val, (float)uv_val.x, (float)uv_val.y, 255.0f));
-}
-
-// I420 three-plane: Y in y_image, U in u_image, V in v_image (all offsets = 0).
-uchar4 i420_sampler_three_plane(__global const uchar *y_image, __global const uchar *u_image, __global const uchar *v_image, float fx, float fy, const image_description *img, uchar fill) {
-  return yuv_planar_bilinear_three_plane(y_image, u_image, v_image, fx, fy, img, fill, 2, 2);
-}
-
-// I420 two-plane: Y in y_image, U+V back-to-back in uv_image.
-// U starts at offset 0; V starts at offsets.z within uv_image.
-uchar4 i420_sampler_two_plane(__global const uchar *y_image, __global const uchar *uv_image, float fx, float fy, const image_description *img, uchar fill) {
-  return i420_sampler_three_plane(y_image, uv_image, uv_image + img->offsets.z, fx, fy, img, fill);
-}
-
-uchar4 i420_sampler(__global const uchar *y_image, float fx, float fy, const image_description *img, uchar fill) {
-  return i420_sampler_three_plane(y_image, y_image + img->offsets.y, y_image + img->offsets.z, fx, fy, img, fill);
-}
-
-uchar4 y444_sampler_three_plane(__global const uchar *y_image, __global const uchar *u_image, __global const uchar *v_image, float fx, float fy, const image_description *img, uchar fill) {
-  return yuv_planar_bilinear_three_plane(y_image, u_image, v_image, fx, fy, img, fill, 1, 1);
-}
-
-uchar4 y444_sampler_two_plane(__global const uchar *y_image, __global const uchar *uv_image, float fx, float fy, const image_description *img, uchar fill) {
-  return y444_sampler_three_plane(y_image, uv_image, uv_image + img->offsets.z, fx, fy, img, fill);
-}
-
-uchar4 y444_sampler(__global const uchar *y_image, float fx, float fy, const image_description *img, uchar fill) {
-  return y444_sampler_three_plane(y_image, y_image + img->offsets.y, y_image + img->offsets.z, fx, fy, img, fill);
-}
-
-uchar4 y42b_sampler_three_plane(__global const uchar *y_image, __global const uchar *u_image, __global const uchar *v_image, float fx, float fy, const image_description *img, uchar fill) {
-  return yuv_planar_bilinear_three_plane(y_image, u_image, v_image, fx, fy, img, fill, 2, 1);
-}
-
-uchar4 y42b_sampler_two_plane(__global const uchar *y_image, __global const uchar *uv_image, float fx, float fy, const image_description *img, uchar fill) {
-  return y42b_sampler_three_plane(y_image, uv_image, uv_image + img->offsets.z, fx, fy, img, fill);
-}
-
-uchar4 y42b_sampler(__global const uchar *y_image, float fx, float fy, const image_description *img, uchar fill) {
-  return y42b_sampler_three_plane(y_image, y_image + img->offsets.y, y_image + img->offsets.z, fx, fy, img, fill);
-}
-
-uchar4 yuyv_sampler(__global const uchar *in, float fx, float fy, const image_description *img, uchar fill) {
-  __global const uchar4 *in4 = (__global const uchar4 *)in;
-  if (fx < img->crop.x || fx >= img->image_dims.x || fy < img->crop.y || fy >= img->image_dims.y) {
-    return (uchar4)(16, 128, 128, 255);
-  }
-  float xpixel_left = fx - 0.5f;
-  float ypixel_top = fy - 0.5f;
-
-  int xi = (int)floor(xpixel_left);
-  int yi = (int)floor(ypixel_top);
-  float xfrac = xpixel_left - xi;
-  float yfrac = ypixel_top - yi;
-
-  int x1 = max(xi,     img->crop.x);
-  int x2 = min(xi + 1, img->image_dims.x - 1);
-  int y1 = max(yi,     img->crop.y);
-  int y2 = min(yi + 1, img->image_dims.y - 1);
-
-  int stride = img->strides.x / sizeof(uchar4);
-  // Each YUYV pixel pair is stored as Y1 U Y2 V
-  int idx1 = y1 * stride + (x1 >> 1);
-  int idx2 = y1 * stride + (x2 >> 1);
-  int idx3 = y2 * stride + (x1 >> 1);
-  int idx4 = y2 * stride + (x2 >> 1);
-
-  REAL4 p00 = CONVERT_REAL4(in4[idx1]);
-  REAL4 p01 = CONVERT_REAL4(in4[idx2]);
-  REAL4 p10 = CONVERT_REAL4(in4[idx3]);
-  REAL4 p11 = CONVERT_REAL4(in4[idx4]);
-
-  // Select correct Y and UV values based on even/odd position
-  REAL4 in00 = (x1 & 1) ? (REAL4)(p00.z, p00.y, p00.w, 255) : (REAL4)(p00.x, p00.y, p00.w, 255);
-  REAL4 in01 = (x2 & 1) ? (REAL4)(p01.z, p01.y, p01.w, 255) : (REAL4)(p01.x, p01.y, p01.w, 255);
-  REAL4 in10 = (x1 & 1) ? (REAL4)(p10.z, p10.y, p10.w, 255) : (REAL4)(p10.x, p10.y, p10.w, 255);
-  REAL4 in11 = (x2 & 1) ? (REAL4)(p11.z, p11.y, p11.w, 255) : (REAL4)(p11.x, p11.y, p11.w, 255);
-
-  REAL4 yuv = bilinear(in00, in01, in10, in11, xfrac, yfrac);
-  return convert_uchar4_sat(yuv);
-}
-
-uchar gray8_sampler_bl(__global const uchar *image, float fx, float fy, const image_description *img, uchar fill) {
-    if (fx < img->crop.x || fx >= img->image_dims.x || fy < img->crop.y || fy >= img->image_dims.y) {
-      return fill;
-    }
-    float xpixel_left = clamp(fx - 0.5f, (float)img->crop.x, (float)(img->image_dims.x - 1));
-    float ypixel_top = clamp(fy - 0.5f, (float)img->crop.y, (float)(img->image_dims.y - 1));
-
-    int x1 = (int)floor(xpixel_left);
-    int y1 = (int)floor(ypixel_top);
-
-    float xfrac = xpixel_left - x1;
-    float yfrac = ypixel_top - y1;
-
-    int x2 = min(x1 + 1, img->image_dims.x - 1);
-    int y2 = min(y1 + 1, img->image_dims.y - 1);
-
-
-    REAL p00 = (REAL)image[y1 * img->strides.x + x1];
-    REAL p01 = (REAL)image[y1 * img->strides.x + x2];
-    REAL p10 = (REAL)image[y2 * img->strides.x + x1];
-    REAL p11 = (REAL)image[y2 * img->strides.x + x2];
-
-    REAL i1 = floor(mix(p00, p01, (REAL)xfrac) + (REAL)0.5f);
-    REAL i2 = floor(mix(p10, p11, (REAL)xfrac) + (REAL)0.5f);
-    REAL value = floor(mix(i1, i2, (REAL)yfrac) + (REAL)0.5f);
-
-    return convert_uchar_sat(value);
-}
-
-uchar4 rgba_sampler_bl(__global const uchar *image, float fx, float fy, const image_description *img, uchar fill) {
-    __global const uchar4 *image4 = (__global const uchar4 *)image;
-    if (fx < img->crop.x || fx >= img->image_dims.x || fy < img->crop.y || fy >= img->image_dims.y) {
-      return (uchar4)(fill, fill, fill, 255);
-    }
-    float xpixel_left = fx - 0.5f;
-    float ypixel_top = fy - 0.5f;
-
-    int xi = (int)floor(xpixel_left);
-    int yi = (int)floor(ypixel_top);
-    float xfrac = xpixel_left - xi;
-    float yfrac = ypixel_top - yi;
-
-    int x1 = max(xi,     img->crop.x);
-    int x2 = min(xi + 1, img->image_dims.x - 1);
-    int y1 = max(yi,     img->crop.y);
-    int y2 = min(yi + 1, img->image_dims.y - 1);
-
-    int stride = img->strides.x / sizeof(uchar4);
-    REAL4 p00 = CONVERT_REAL4(image4[y1 * stride + x1]);
-    REAL4 p01 = CONVERT_REAL4(image4[y1 * stride + x2]);
-    REAL4 p10 = CONVERT_REAL4(image4[y2 * stride + x1]);
-    REAL4 p11 = CONVERT_REAL4(image4[y2 * stride + x2]);
-
-    REAL4 i1 = floor(mix(p00, p01, (REAL)xfrac) + (REAL)0.5f);
-    REAL4 i2 = floor(mix(p10, p11, (REAL)xfrac) + (REAL)0.5f);
-    uchar4 result = convert_uchar4_sat(floor(mix(i1, i2, (REAL)yfrac) + (REAL)0.5f));
-    return result;
-}
-
-uchar4 rgb_sampler_bl(__global const uchar *image, float fx, float fy, const image_description *img, uchar fill) {
-    if (fx < img->crop.x || fx >= img->image_dims.x || fy < img->crop.y || fy >= img->image_dims.y) {
-      return (uchar4)(fill, fill, fill, 255);
-    }
-    float xpixel_left = fx - 0.5f;
-    float ypixel_top = fy - 0.5f;
-
-    int xi = (int)floor(xpixel_left);
-    int yi = (int)floor(ypixel_top);
-    float xfrac = xpixel_left - xi;
-    float yfrac = ypixel_top - yi;
-
-    int x1 = max(xi,     img->crop.x);
-    int x2 = min(xi + 1, img->image_dims.x - 1);
-    int y1 = max(yi,     img->crop.y);
-    int y2 = min(yi + 1, img->image_dims.y - 1);
-
-    int stride = img->strides.x;
-    __global const uchar * p_in = advance_uchar_ptr(image, y1 * stride);
-    REAL4 p00 = CONVERT_REAL4((uchar4)(vload3(x1, p_in), 255));
-    REAL4 p01 = CONVERT_REAL4((uchar4)(vload3(x2, p_in), 255));
-    p_in = advance_uchar_ptr(image, y2 * stride);
-    REAL4 p10 = CONVERT_REAL4((uchar4)(vload3(x1, p_in), 255));
-    REAL4 p11 = CONVERT_REAL4((uchar4)(vload3(x2, p_in), 255));
-
-    REAL4 i1 = floor(mix(p00, p01, (REAL)xfrac) + (REAL)0.5f);
-    REAL4 i2 = floor(mix(p10, p11, (REAL)xfrac) + (REAL)0.5f);
-    uchar4 result = convert_uchar4_sat(floor(mix(i1, i2, (REAL)yfrac) + (REAL)0.5f));
-    return result;
-}
-
-float4 color_convert_float(uchar4 pixel, float16 matrix) {
-    float4 in_pixel = convert_float4(pixel);
-    float4 color = mad(in_pixel.x, matrix.s0123, mad(in_pixel.y, matrix.s4567, mad(in_pixel.z, matrix.s89ab, matrix.scdef)));
-    color.w = in_pixel.w;
-    return color;
-}
-
-float pillow_bilinear_weight(float x) {
-    return max(0.0f, 1.0f - fabs(x));
-}
-
-uchar4 rgba_sampler_pb(__global const uchar *image, float fx, float fy, const image_description *img, uchar fill, float filter_scale_x, float filter_scale_y) {
-    if (fx < img->crop.x || fx >= img->image_dims.x || fy < img->crop.y || fy >= img->image_dims.y) {
-        return (uchar4)(fill, fill, fill, 255);
-    }
-    float src_x = fx - 0.5f;
-    float src_y = fy - 0.5f;
-    int cx = (int)floor(src_x);
-    int cy = (int)floor(src_y);
-    float fs_x = max(1.0f, filter_scale_x);
-    float fs_y = max(1.0f, filter_scale_y);
-    int half_x = (int)ceil(fs_x);
-    int half_y = (int)ceil(fs_y);
-    int stride = img->strides.x / 4;
-    __global const uchar4 *image4 = (__global const uchar4 *)image;
-    float4 sum = (float4)(0.0f);
-    float wsum = 0.0f;
-    for (int j = -(half_y - 1); j <= half_y; j++) {
-        float wy = pillow_bilinear_weight((src_y - (float)(cy + j)) / fs_y);
-        int sy = clamp(cy + j, img->crop.y, img->image_dims.y - 1);
-        for (int i = -(half_x - 1); i <= half_x; i++) {
-            float w = wy * pillow_bilinear_weight((src_x - (float)(cx + i)) / fs_x);
-            int sx = clamp(cx + i, img->crop.x, img->image_dims.x - 1);
-            sum += w * convert_float4(image4[sy * stride + sx]);
-            wsum += w;
-        }
-    }
-    if (wsum != 0.0f) sum /= wsum;
-    return convert_uchar4_sat(sum);
-}
-
-uchar4 rgb_sampler_pb(__global const uchar *image, float fx, float fy, const image_description *img, uchar fill, float filter_scale_x, float filter_scale_y) {
-    if (fx < img->crop.x || fx >= img->image_dims.x || fy < img->crop.y || fy >= img->image_dims.y) {
-        return (uchar4)(fill, fill, fill, 255);
-    }
-    float src_x = fx - 0.5f;
-    float src_y = fy - 0.5f;
-    int cx = (int)floor(src_x);
-    int cy = (int)floor(src_y);
-    float fs_x = max(1.0f, filter_scale_x);
-    float fs_y = max(1.0f, filter_scale_y);
-    int half_x = (int)ceil(fs_x);
-    int half_y = (int)ceil(fs_y);
-    int stride = img->strides.x;
-    float4 sum = (float4)(0.0f);
-    float wsum = 0.0f;
-    for (int j = -(half_y - 1); j <= half_y; j++) {
-        float wy = pillow_bilinear_weight((src_y - (float)(cy + j)) / fs_y);
-        int sy = clamp(cy + j, img->crop.y, img->image_dims.y - 1);
-        __global const uchar *p_in = advance_uchar_ptr(image, sy * stride);
-        for (int i = -(half_x - 1); i <= half_x; i++) {
-            float w = wy * pillow_bilinear_weight((src_x - (float)(cx + i)) / fs_x);
-            int sx = clamp(cx + i, img->crop.x, img->image_dims.x - 1);
-            float4 px = convert_float4((uchar4)(vload3(sx, p_in), 255));
-            sum += w * px;
-            wsum += w;
-        }
-    }
-    if (wsum != 0.0f) sum /= wsum;
-    return convert_uchar4_sat(sum);
-}
-
-uchar gray8_sampler_pb(__global const uchar *image, float fx, float fy, const image_description *img, uchar fill, float filter_scale_x, float filter_scale_y) {
-    if (fx < img->crop.x || fx >= img->image_dims.x || fy < img->crop.y || fy >= img->image_dims.y) {
-        return fill;
-    }
-    float src_x = fx - 0.5f;
-    float src_y = fy - 0.5f;
-    int cx = (int)floor(src_x);
-    int cy = (int)floor(src_y);
-    float fs_x = max(1.0f, filter_scale_x);
-    float fs_y = max(1.0f, filter_scale_y);
-    int half_x = (int)ceil(fs_x);
-    int half_y = (int)ceil(fs_y);
-    float sum = 0.0f, wsum = 0.0f;
-    for (int j = -(half_y - 1); j <= half_y; j++) {
-        float wy = pillow_bilinear_weight((src_y - (float)(cy + j)) / fs_y);
-        int sy = clamp(cy + j, img->crop.y, img->image_dims.y - 1);
-        for (int i = -(half_x - 1); i <= half_x; i++) {
-            float w = wy * pillow_bilinear_weight((src_x - (float)(cx + i)) / fs_x);
-            int sx = clamp(cx + i, img->crop.x, img->image_dims.x - 1);
-            sum += w * convert_float(image[sy * img->strides.x + sx]);
-            wsum += w;
-        }
-    }
-    if (wsum != 0.0f) sum /= wsum;
-    return convert_uchar_sat(sum);
-}
-
-uchar4 nv_semiplanar_sampler_pb_two_plane(__global const uchar *y_image, __global const uchar *uv_image, float fx, float fy, const image_description *img, uchar fill, float filter_scale_x, float filter_scale_y, int uv_div_x, int uv_div_y) {
-  if (fx < img->crop.x || fx >= img->image_dims.x || fy < img->crop.y || fy >= img->image_dims.y) {
-    return (uchar4)(16, 128, 128, 255);
-  }
-  float src_x = fx - 0.5f;
-  float src_y = fy - 0.5f;
-  int cx = (int)floor(src_x);
-  int cy = (int)floor(src_y);
-  float fs_x = max(1.0f, filter_scale_x);
-  float fs_y = max(1.0f, filter_scale_y);
-  int half_x = (int)ceil(fs_x);
-  int half_y = (int)ceil(fs_y);
-  int ystride = img->strides.x;
-  float y_sum = 0.0f, y_wsum = 0.0f;
-  for (int j = -(half_y - 1); j <= half_y; j++) {
-    float wy = pillow_bilinear_weight((src_y - (float)(cy + j)) / fs_y);
-    int sy = clamp(cy + j, img->crop.y, img->image_dims.y - 1);
-    for (int i = -(half_x - 1); i <= half_x; i++) {
-      float w = wy * pillow_bilinear_weight((src_x - (float)(cx + i)) / fs_x);
-      int sx = clamp(cx + i, img->crop.x, img->image_dims.x - 1);
-      y_sum += w * convert_float(y_image[sy * ystride + sx]);
-      y_wsum += w;
-    }
-  }
-  float y_val = (y_wsum != 0.0f) ? (y_sum / y_wsum) : 16.0f;
-  float uv_xsrc = src_x / uv_div_x;
-  float uv_ysrc = src_y / uv_div_y;
-  int uxi = (int)floor(uv_xsrc);
-  int uyi = (int)floor(uv_ysrc);
-  float uv_xfrac = uv_xsrc - uxi;
-  float uv_yfrac = uv_ysrc - uyi;
-  int ux1 = max(uxi, img->crop.x / uv_div_x);
-  int uy1 = max(uyi, img->crop.y / uv_div_y);
-  int ux2 = min(uxi + 1, img->image_dims.x / uv_div_x - 1);
-  int uy2 = min(uyi + 1, img->image_dims.y / uv_div_y - 1);
-  __global uchar2 *in_uv2 = (__global uchar2 *)uv_image;
-  int uvstride = img->strides.y / 2;
-  REAL2 uv00 = NV12_READ(ux1, uy1, in_uv2, uvstride);
-  REAL2 uv01 = NV12_READ(ux2, uy1, in_uv2, uvstride);
-  REAL2 uv10 = NV12_READ(ux1, uy2, in_uv2, uvstride);
-  REAL2 uv11 = NV12_READ(ux2, uy2, in_uv2, uvstride);
-  REAL2 uv_val = mix(mix(uv00, uv01, uv_xfrac), mix(uv10, uv11, uv_xfrac), uv_yfrac);
-  return convert_uchar4_sat((float4)(y_val, (float)uv_val.x, (float)uv_val.y, 255.0f));
-}
-
-uchar4 nv12_sampler_pb_two_plane(__global const uchar *y_image, __global const uchar *uv_image, float fx, float fy, const image_description *img, uchar fill, float filter_scale_x, float filter_scale_y) {
-  return nv_semiplanar_sampler_pb_two_plane(y_image, uv_image, fx, fy, img, fill, filter_scale_x, filter_scale_y, 2, 2);
-}
-
-uchar4 nv12_sampler_pb(__global const uchar *y_image, float fx, float fy, const image_description *img, uchar fill, float filter_scale_x, float filter_scale_y) {
-  return nv12_sampler_pb_two_plane(y_image, y_image + img->offsets.y, fx, fy, img, fill, filter_scale_x, filter_scale_y);
-}
-
-uchar4 nv16_sampler_pb_two_plane(__global const uchar *y_image, __global const uchar *uv_image, float fx, float fy, const image_description *img, uchar fill, float filter_scale_x, float filter_scale_y) {
-  return nv_semiplanar_sampler_pb_two_plane(y_image, uv_image, fx, fy, img, fill, filter_scale_x, filter_scale_y, 2, 1);
-}
-
-uchar4 nv16_sampler_pb(__global const uchar *y_image, float fx, float fy, const image_description *img, uchar fill, float filter_scale_x, float filter_scale_y) {
-  return nv16_sampler_pb_two_plane(y_image, y_image + img->offsets.y, fx, fy, img, fill, filter_scale_x, filter_scale_y);
-}
-
-uchar4 yuv_planar_sampler_pb_three_plane(__global const uchar *y_image, __global const uchar *u_image, __global const uchar *v_image, float fx, float fy, const image_description *img, uchar fill, float filter_scale_x, float filter_scale_y, int uv_div_x, int uv_div_y) {
-  if (fx < img->crop.x || fx >= img->image_dims.x || fy < img->crop.y || fy >= img->image_dims.y) {
-    return (uchar4)(16, 128, 128, 255);
-  }
-  float src_x = fx - 0.5f;
-  float src_y = fy - 0.5f;
-  int cx = (int)floor(src_x);
-  int cy = (int)floor(src_y);
-  float fs_x = max(1.0f, filter_scale_x);
-  float fs_y = max(1.0f, filter_scale_y);
-  int half_x = (int)ceil(fs_x);
-  int half_y = (int)ceil(fs_y);
-  int ystride = img->strides.x;
-  float y_sum = 0.0f, y_wsum = 0.0f;
-  for (int j = -(half_y - 1); j <= half_y; j++) {
-    float wy = pillow_bilinear_weight((src_y - (float)(cy + j)) / fs_y);
-    int sy = clamp(cy + j, img->crop.y, img->image_dims.y - 1);
-    for (int i = -(half_x - 1); i <= half_x; i++) {
-      float w = wy * pillow_bilinear_weight((src_x - (float)(cx + i)) / fs_x);
-      int sx = clamp(cx + i, img->crop.x, img->image_dims.x - 1);
-      y_sum += w * convert_float(y_image[sy * ystride + sx]);
-      y_wsum += w;
-    }
-  }
-  float y_val = (y_wsum != 0.0f) ? (y_sum / y_wsum) : 16.0f;
-  float uv_xsrc = src_x / uv_div_x;
-  float uv_ysrc = src_y / uv_div_y;
-  int uxi = (int)floor(uv_xsrc);
-  int uyi = (int)floor(uv_ysrc);
-  float uv_xfrac = uv_xsrc - uxi;
-  float uv_yfrac = uv_ysrc - uyi;
-  int ux1 = max(uxi, img->crop.x / uv_div_x);
-  int uy1 = max(uyi, img->crop.y / uv_div_y);
-  int ux2 = min(uxi + 1, img->image_dims.x / uv_div_x - 1);
-  int uy2 = min(uyi + 1, img->image_dims.y / uv_div_y - 1);
-  REAL2 uv00 = I420_READ(ux1, uy1, u_image, v_image, img->strides.y, img->strides.z);
-  REAL2 uv01 = I420_READ(ux2, uy1, u_image, v_image, img->strides.y, img->strides.z);
-  REAL2 uv10 = I420_READ(ux1, uy2, u_image, v_image, img->strides.y, img->strides.z);
-  REAL2 uv11 = I420_READ(ux2, uy2, u_image, v_image, img->strides.y, img->strides.z);
-  REAL2 uv_val = mix(mix(uv00, uv01, uv_xfrac), mix(uv10, uv11, uv_xfrac), uv_yfrac);
-  return convert_uchar4_sat((float4)(y_val, (float)uv_val.x, (float)uv_val.y, 255.0f));
-}
-
-uchar4 i420_sampler_pb_three_plane(__global const uchar *y_image, __global const uchar *u_image, __global const uchar *v_image, float fx, float fy, const image_description *img, uchar fill, float filter_scale_x, float filter_scale_y) {
-  return yuv_planar_sampler_pb_three_plane(y_image, u_image, v_image, fx, fy, img, fill, filter_scale_x, filter_scale_y, 2, 2);
-}
-
-uchar4 i420_sampler_pb_two_plane(__global const uchar *y_image, __global const uchar *uv_image, float fx, float fy, const image_description *img, uchar fill, float filter_scale_x, float filter_scale_y) {
-  return i420_sampler_pb_three_plane(y_image, uv_image, uv_image + img->offsets.z, fx, fy, img, fill, filter_scale_x, filter_scale_y);
-}
-
-uchar4 i420_sampler_pb(__global const uchar *y_image, float fx, float fy, const image_description *img, uchar fill, float filter_scale_x, float filter_scale_y) {
-  return i420_sampler_pb_three_plane(y_image, y_image + img->offsets.y, y_image + img->offsets.z, fx, fy, img, fill, filter_scale_x, filter_scale_y);
-}
-
-uchar4 yuyv_sampler_pb(__global const uchar *in, float fx, float fy, const image_description *img, uchar fill, float filter_scale_x, float filter_scale_y) {
-  if (fx < img->crop.x || fx >= img->image_dims.x || fy < img->crop.y || fy >= img->image_dims.y) {
-    return (uchar4)(16, 128, 128, 255);
-  }
-  float src_x = fx - 0.5f;
-  float src_y = fy - 0.5f;
-  int cx = (int)floor(src_x);
-  int cy = (int)floor(src_y);
-  float fs_x = max(1.0f, filter_scale_x);
-  float fs_y = max(1.0f, filter_scale_y);
-  int half_x = (int)ceil(fs_x);
-  int half_y = (int)ceil(fs_y);
-  __global const uchar4 *in4 = (__global const uchar4 *)in;
-  int stride = img->strides.x / 4;
-  float4 sum = (float4)(0.0f);
-  float wsum = 0.0f;
-  for (int j = -(half_y - 1); j <= half_y; j++) {
-    float wy = pillow_bilinear_weight((src_y - (float)(cy + j)) / fs_y);
-    int sy = clamp(cy + j, img->crop.y, img->image_dims.y - 1);
-    for (int i = -(half_x - 1); i <= half_x; i++) {
-      float w = wy * pillow_bilinear_weight((src_x - (float)(cx + i)) / fs_x);
-      int sx = clamp(cx + i, img->crop.x, img->image_dims.x - 1);
-      float4 p = convert_float4(in4[sy * stride + (sx >> 1)]);
-      float4 px = (sx & 1) ? (float4)(p.z, p.y, p.w, 255) : (float4)(p.x, p.y, p.w, 255);
-      sum += w * px;
-      wsum += w;
-    }
-  }
-  if (wsum != 0.0f) sum /= wsum;
-  return convert_uchar4_sat(sum);
-}
-
-uchar4 y444_sampler_pb_three_plane(__global const uchar *y_image, __global const uchar *u_image, __global const uchar *v_image, float fx, float fy, const image_description *img, uchar fill, float filter_scale_x, float filter_scale_y) {
-  return yuv_planar_sampler_pb_three_plane(y_image, u_image, v_image, fx, fy, img, fill, filter_scale_x, filter_scale_y, 1, 1);
-}
-
-uchar4 y444_sampler_pb_two_plane(__global const uchar *y_image, __global const uchar *uv_image, float fx, float fy, const image_description *img, uchar fill, float filter_scale_x, float filter_scale_y) {
-  return y444_sampler_pb_three_plane(y_image, uv_image, uv_image + img->offsets.z, fx, fy, img, fill, filter_scale_x, filter_scale_y);
-}
-
-uchar4 y444_sampler_pb(__global const uchar *y_image, float fx, float fy, const image_description *img, uchar fill, float filter_scale_x, float filter_scale_y) {
-  return y444_sampler_pb_three_plane(y_image, y_image + img->offsets.y, y_image + img->offsets.z, fx, fy, img, fill, filter_scale_x, filter_scale_y);
-}
-
-uchar4 y42b_sampler_pb_three_plane(__global const uchar *y_image, __global const uchar *u_image, __global const uchar *v_image, float fx, float fy, const image_description *img, uchar fill, float filter_scale_x, float filter_scale_y) {
-  return yuv_planar_sampler_pb_three_plane(y_image, u_image, v_image, fx, fy, img, fill, filter_scale_x, filter_scale_y, 2, 1);
-}
-
-uchar4 y42b_sampler_pb_two_plane(__global const uchar *y_image, __global const uchar *uv_image, float fx, float fy, const image_description *img, uchar fill, float filter_scale_x, float filter_scale_y) {
-  return y42b_sampler_pb_three_plane(y_image, uv_image, uv_image + img->offsets.z, fx, fy, img, fill, filter_scale_x, filter_scale_y);
-}
-
-uchar4 y42b_sampler_pb(__global const uchar *y_image, float fx, float fy, const image_description *img, uchar fill, float filter_scale_x, float filter_scale_y) {
-  return y42b_sampler_pb_three_plane(y_image, y_image + img->offsets.y, y_image + img->offsets.z, fx, fy, img, fill, filter_scale_x, filter_scale_y);
-}
-
-)##";
-  return utils;
+  return ax_cl_kernels::kernel_utils(use_fp16);
 }
 
 // Returns a float16 encoding a 3x4 matrix for coordinate transformation.
@@ -1311,6 +764,40 @@ run_kernel(CLProgram &program, cl_kernel k, const buffer_details &in,
     }
   }
   return 0;
+}
+
+void
+dispatch_vulkan(VkProgram &program, VkProgram::Kernel &kernel, int global_x,
+    int global_y, const buffer_details &in, const buffer_details &out)
+{
+  //  Unlike OpenCL's in-order queue, separate Vulkan submissions are not
+  //  ordered, so each buffer this touches carries the dispatch until its next
+  //  reader or writer, here or upstream, finishes it.
+  std::vector<opencl_buffer *> ins;
+  if (auto *p = std::get_if<opencl_buffer *>(&in.data); p && *p) {
+    ins.push_back(*p);
+  } else if (auto *p = std::get_if<opencl_planes *>(&in.data); p && *p) {
+    ins = (*p)->planes;
+  }
+  auto *const *outp = std::get_if<opencl_buffer *>(&out.data);
+  auto *ocl_out = outp ? *outp : nullptr;
+  for (auto *buffer : ins) {
+    buffer->vk_pending.finish();
+  }
+  if (ocl_out) {
+    ocl_out->vk_pending.finish();
+  }
+  auto dispatch = program.dispatch_async(kernel, global_x, global_y);
+  for (auto *buffer : ins) {
+    buffer->vk_pending.add(dispatch);
+  }
+  if (ocl_out) {
+    ocl_out->vk_pending.add(std::move(dispatch));
+  } else {
+    VkPendingList now;
+    now.add(std::move(dispatch));
+    now.finish();
+  }
 }
 
 
@@ -1590,374 +1077,71 @@ prepare_run_inputs(CLProgram &program, const buffer_details &in, const buffer_de
   };
 }
 
-const char *rgb_sampler = R"##(
-    uchar4 pixel = rgb_sampler_bl(in, corrected.x, corrected.y, &img, fill);
-)##";
-
-const char *rgba_sampler = R"##(
-    uchar4 pixel = rgba_sampler_bl(in, corrected.x, corrected.y, &img, fill);
-)##";
-
-const char *nv12_sampler = R"##(
-    uchar4 pixel = nv12_sampler(in, corrected.x, corrected.y, &img, fill);
-)##";
-
-const char *nv12_sampler_two_plane = R"##(
-    uchar4 pixel = nv12_sampler_two_plane(in, in_uv, corrected.x, corrected.y, &img, fill);
-)##";
-
-const char *nv16_sampler = R"##(
-    uchar4 pixel = nv16_sampler(in, corrected.x, corrected.y, &img, fill);
-)##";
-
-const char *nv16_sampler_two_plane = R"##(
-    uchar4 pixel = nv16_sampler_two_plane(in, in_uv, corrected.x, corrected.y, &img, fill);
-)##";
-
-const char *i420_sampler = R"##(
-    uchar4 pixel = i420_sampler(in, corrected.x, corrected.y, &img, fill);
-)##";
-
-const char *i420_sampler_two_plane = R"##(
-    uchar4 pixel = i420_sampler_two_plane(in, in_uv, corrected.x, corrected.y, &img, fill);
-)##";
-
-const char *i420_sampler_three_plane = R"##(
-    uchar4 pixel = i420_sampler_three_plane(in, in_u, in_v, corrected.x, corrected.y, &img, fill);
-)##";
-
-const char *y444_sampler = R"##(
-    uchar4 pixel = y444_sampler(in, corrected.x, corrected.y, &img, fill);
-)##";
-
-const char *y444_sampler_two_plane = R"##(
-    uchar4 pixel = y444_sampler_two_plane(in, in_uv, corrected.x, corrected.y, &img, fill);
-)##";
-
-const char *y444_sampler_three_plane = R"##(
-    uchar4 pixel = y444_sampler_three_plane(in, in_u, in_v, corrected.x, corrected.y, &img, fill);
-)##";
-
-const char *y42b_sampler = R"##(
-    uchar4 pixel = y42b_sampler(in, corrected.x, corrected.y, &img, fill);
-)##";
-
-const char *y42b_sampler_two_plane = R"##(
-    uchar4 pixel = y42b_sampler_two_plane(in, in_uv, corrected.x, corrected.y, &img, fill);
-)##";
-
-const char *y42b_sampler_three_plane = R"##(
-    uchar4 pixel = y42b_sampler_three_plane(in, in_u, in_v, corrected.x, corrected.y, &img, fill);
-)##";
-
-const char *yuyv_sampler = R"##(
-    uchar4 pixel = yuyv_sampler(in, corrected.x, corrected.y, &img, fill);
-)##";
-
-const char *gray8_sampler = R"##(
-    uchar pixel = gray8_sampler_bl(in, corrected.x, corrected.y, &img, fill);
-)##";
-
-const char *nv12_nn_sampler = R"##(
-    int2 icorrected = convert_int2(corrected);
-    uchar y = in[icorrected.y * strides.x + icorrected.x];
-    __global const uchar *inuv = advance_uchar_ptr(in, offsets.y);
-    int uv_idx = icorrected.y / 2 * strides.y + (icorrected.x & ~1);
-    uchar4 pixel = (uchar4)(y, inuv[uv_idx], inuv[uv_idx + 1], 255);
-)##";
-
-const char *nv16_nn_sampler = R"##(
-    int2 icorrected = convert_int2(corrected);
-    uchar y = in[icorrected.y * strides.x + icorrected.x];
-    __global const uchar *inuv = advance_uchar_ptr(in, offsets.y);
-    int uv_idx = icorrected.y * strides.y + (icorrected.x & ~1);
-    uchar4 pixel = (uchar4)(y, inuv[uv_idx], inuv[uv_idx + 1], 255);
-)##";
-
-const char *i420_nn_sampler = R"##(
-    int2 icorrected = convert_int2(corrected);
-    uchar y = in[icorrected.y * strides.x + icorrected.x];
-    __global const uchar *u = advance_uchar_ptr(in, offsets.y);
-    __global const uchar *v = advance_uchar_ptr(in, offsets.z);
-    uchar4 pixel = (uchar4)(y, u[icorrected.y / 2 * strides.y + icorrected.x / 2], v[icorrected.y / 2 * strides.z + icorrected.x / 2], 255);
-)##";
-
-const char *yuyv_nn_sampler = R"##(
-    int2 icorrected = convert_int2(corrected);
-    __global uchar4 *in4 = advance_uchar4_ptr(in, icorrected.y * strides.x);
-    uchar4 i = in4[icorrected.x / 2];
-    uchar y = icorrected.x % 2 == 0 ? i.x : i.z;
-    uchar4 pixel = (uchar4)(y, i.y, i.w, 255);
-)##";
-
-const char *rgba_nn_sampler = R"##(
-    int2 icorrected = convert_int2(corrected);
-    __global const uchar4 *row_ptr = advance_uchar4_ptr(in, icorrected.y * strides.x);
-    uchar4 pixel = row_ptr[icorrected.x];
-)##";
-
-const char *rgb_nn_sampler = R"##(
-    int2 icorrected = convert_int2(corrected);
-    __global const uchar *p = advance_uchar_ptr(in, icorrected.y * strides.x);
-    uchar4 pixel = (uchar4)(vload3(icorrected.x, p), 255);
-)##";
-
-const char *gray8_nn_sampler = R"##(
-    int2 icorrected = convert_int2(corrected);
-    uchar pixel = in[icorrected.y * strides.x + icorrected.x];
-)##";
-
-const char *nv12_nn_sampler_two_plane = R"##(
-    int2 icorrected = convert_int2(corrected);
-    uchar y = in[icorrected.y * strides.x + icorrected.x];
-    int uv_idx = icorrected.y / 2 * strides.y + (icorrected.x & ~1);
-    uchar4 pixel = (uchar4)(y, in_uv[uv_idx], in_uv[uv_idx + 1], 255);
-)##";
-
-const char *nv16_nn_sampler_two_plane = R"##(
-    int2 icorrected = convert_int2(corrected);
-    uchar y = in[icorrected.y * strides.x + icorrected.x];
-    int uv_idx = icorrected.y * strides.y + (icorrected.x & ~1);
-    uchar4 pixel = (uchar4)(y, in_uv[uv_idx], in_uv[uv_idx + 1], 255);
-)##";
-
-const char *i420_nn_sampler_two_plane = R"##(
-    int2 icorrected = convert_int2(corrected);
-    uchar y = in[icorrected.y * strides.x + icorrected.x];
-    __global const uchar *inu = in_uv;
-    __global const uchar *inv = advance_uchar_ptr(in_uv, offsets.z);
-    uchar4 pixel = (uchar4)(y, inu[icorrected.y / 2 * strides.y + icorrected.x / 2], inv[icorrected.y / 2 * strides.z + icorrected.x / 2], 255);
-)##";
-
-const char *i420_nn_sampler_three_plane = R"##(
-    int2 icorrected = convert_int2(corrected);
-    uchar y = in[icorrected.y * strides.x + icorrected.x];
-    uchar4 pixel = (uchar4)(y, in_u[icorrected.y / 2 * strides.y + icorrected.x / 2], in_v[icorrected.y / 2 * strides.z + icorrected.x / 2], 255);
-)##";
-
-const char *y444_nn_sampler = R"##(
-    int2 icorrected = convert_int2(corrected);
-    uchar y = in[icorrected.y * strides.x + icorrected.x];
-    __global const uchar *u = advance_uchar_ptr(in, offsets.y);
-    __global const uchar *v = advance_uchar_ptr(in, offsets.z);
-    uchar4 pixel = (uchar4)(y, u[icorrected.y * strides.y + icorrected.x], v[icorrected.y * strides.z + icorrected.x], 255);
-)##";
-
-const char *y444_nn_sampler_two_plane = R"##(
-    int2 icorrected = convert_int2(corrected);
-    uchar y = in[icorrected.y * strides.x + icorrected.x];
-    __global const uchar *inu = in_uv;
-    __global const uchar *inv = advance_uchar_ptr(in_uv, offsets.z);
-    uchar4 pixel = (uchar4)(y, inu[icorrected.y * strides.y + icorrected.x], inv[icorrected.y * strides.z + icorrected.x], 255);
-)##";
-
-const char *y444_nn_sampler_three_plane = R"##(
-    int2 icorrected = convert_int2(corrected);
-    uchar y = in[icorrected.y * strides.x + icorrected.x];
-    uchar4 pixel = (uchar4)(y, in_u[icorrected.y * strides.y + icorrected.x], in_v[icorrected.y * strides.z + icorrected.x], 255);
-)##";
-
-const char *nv12_pb_sampler = R"##(
-    uchar4 pixel = nv12_sampler_pb(in, corrected.x, corrected.y, &img, fill, xscale, yscale);
-)##";
-
-const char *nv12_pb_sampler_two_plane = R"##(
-    uchar4 pixel = nv12_sampler_pb_two_plane(in, in_uv, corrected.x, corrected.y, &img, fill, xscale, yscale);
-)##";
-
-const char *nv16_pb_sampler = R"##(
-    uchar4 pixel = nv16_sampler_pb(in, corrected.x, corrected.y, &img, fill, xscale, yscale);
-)##";
-
-const char *nv16_pb_sampler_two_plane = R"##(
-    uchar4 pixel = nv16_sampler_pb_two_plane(in, in_uv, corrected.x, corrected.y, &img, fill, xscale, yscale);
-)##";
-
-const char *i420_pb_sampler = R"##(
-    uchar4 pixel = i420_sampler_pb(in, corrected.x, corrected.y, &img, fill, xscale, yscale);
-)##";
-
-const char *i420_pb_sampler_two_plane = R"##(
-    uchar4 pixel = i420_sampler_pb_two_plane(in, in_uv, corrected.x, corrected.y, &img, fill, xscale, yscale);
-)##";
-
-const char *i420_pb_sampler_three_plane = R"##(
-    uchar4 pixel = i420_sampler_pb_three_plane(in, in_u, in_v, corrected.x, corrected.y, &img, fill, xscale, yscale);
-)##";
-
-const char *yuyv_pb_sampler = R"##(
-    uchar4 pixel = yuyv_sampler_pb(in, corrected.x, corrected.y, &img, fill, xscale, yscale);
-)##";
-
-const char *gray8_pb_sampler = R"##(
-    uchar pixel = gray8_sampler_pb(in, corrected.x, corrected.y, &img, fill, xscale, yscale);
-)##";
-
-const char *rgb_pb_sampler = R"##(
-    uchar4 pixel = rgb_sampler_pb(in, corrected.x, corrected.y, &img, fill, xscale, yscale);
-)##";
-
-const char *rgba_pb_sampler = R"##(
-    uchar4 pixel = rgba_sampler_pb(in, corrected.x, corrected.y, &img, fill, xscale, yscale);
-)##";
-
-const char *y444_pb_sampler = R"##(
-    uchar4 pixel = y444_sampler_pb(in, corrected.x, corrected.y, &img, fill, xscale, yscale);
-)##";
-
-const char *y444_pb_sampler_two_plane = R"##(
-    uchar4 pixel = y444_sampler_pb_two_plane(in, in_uv, corrected.x, corrected.y, &img, fill, xscale, yscale);
-)##";
-
-const char *y444_pb_sampler_three_plane = R"##(
-    uchar4 pixel = y444_sampler_pb_three_plane(in, in_u, in_v, corrected.x, corrected.y, &img, fill, xscale, yscale);
-)##";
-
-const char *y42b_pb_sampler = R"##(
-    uchar4 pixel = y42b_sampler_pb(in, corrected.x, corrected.y, &img, fill, xscale, yscale);
-)##";
-
-const char *y42b_pb_sampler_two_plane = R"##(
-    uchar4 pixel = y42b_sampler_pb_two_plane(in, in_uv, corrected.x, corrected.y, &img, fill, xscale, yscale);
-)##";
-
-const char *y42b_pb_sampler_three_plane = R"##(
-    uchar4 pixel = y42b_sampler_pb_three_plane(in, in_u, in_v, corrected.x, corrected.y, &img, fill, xscale, yscale);
-)##";
-
-// Y42B (planar 4:2:2): chroma full vertical resolution, half horizontal (corrected.x / 2).
-const char *y42b_nn_sampler = R"##(
-    uchar y = in[corrected.y * strides.x + corrected.x];
-    __global const uchar *u = advance_uchar_ptr(in, offsets.y);
-    __global const uchar *v = advance_uchar_ptr(in, offsets.z);
-    uchar4 pixel = (uchar4)(y, u[corrected.y * strides.y + corrected.x / 2], v[corrected.y * strides.z + corrected.x / 2], 255);
-)##";
-
-const char *y42b_nn_sampler_two_plane = R"##(
-    uchar y = in[corrected.y * strides.x + corrected.x];
-    __global const uchar *inu = in_uv;
-    __global const uchar *inv = advance_uchar_ptr(in_uv, offsets.z);
-    uchar4 pixel = (uchar4)(y, inu[corrected.y * strides.y + corrected.x / 2], inv[corrected.y * strides.z + corrected.x / 2], 255);
-)##";
-
-const char *y42b_nn_sampler_three_plane = R"##(
-    uchar y = in[corrected.y * strides.x + corrected.x];
-    uchar4 pixel = (uchar4)(y, in_u[corrected.y * strides.y + corrected.x / 2], in_v[corrected.y * strides.z + corrected.x / 2], 255);
-)##";
-
-const char *rgb_output_cl = R"##(
-    int strideOut = strides.w;
-    __global uchar* prgb = advance_uchar_ptr(out, row * strideOut);
-    vstore3(convert_uchar3_sat(color_convert_float(pixel, color_matrix).xyz), col, prgb);
-}
-)##";
-
-const char *rgba_output_cl = R"##(
-    int strideOut = strides.w;
-    __global uchar4* prgb = advance_uchar4_ptr(out, row * strideOut);
-    prgb[col] = convert_uchar4_sat(color_convert_float(pixel, color_matrix));
-}
-)##";
-
-const char *gray_output_cl = R"##(
-    int strideOut = strides.w;
-    __global uchar* p_gray = advance_uchar_ptr(out, row * strideOut);
-    p_gray[col] = convert_uchar_sat(color_convert_float(pixel, color_matrix).x);
-}
-)##";
-
-const char *gray_in_output_cl = R"##(
-    int strideOut = strides.w;
-    __global uchar* p_gray = advance_uchar_ptr(out, row * strideOut);
-    p_gray[col] = pixel;
-}
-)##";
-
-const char *rgb_output_norm_cl = R"##(
-    int strideOut = strides.w;
-    __global uchar* prgb = advance_uchar_ptr(out, row * strideOut);
-    float4 new_pixel = color_convert_float(pixel, color_matrix);
-    char4 pix = convert_char4_sat_rte(new_pixel);
-    vstore3(convert_uchar3(pix.xyz), col, prgb);
-}
-)##";
-
-const char *rgba_output_norm_cl = R"##(
-    int strideOut = strides.w;
-    __global uchar4* prgb = advance_uchar4_ptr(out, row * strideOut);
-    float4 new_pixel = color_convert_float(pixel, color_matrix);
-    char4 pix = convert_char4_sat_rte(new_pixel);
-    prgb[col] = convert_uchar4(pix);
-}
-)##";
-
-const char *gray_output_norm_cl = R"##(
-    int strideOut = strides.w;
-    __global uchar* p_gray = advance_uchar_ptr(out, row * strideOut);
-    float4 new_pixel = color_convert_float(pixel, color_matrix);
-    p_gray[col] = convert_uchar(convert_char_sat_rte(new_pixel.x));
-}
-)##";
-
-const char *gray_in_output_norm_cl = R"##(
-    int strideOut = strides.w;
-    __global uchar* p_gray = advance_uchar_ptr(out, row * strideOut);
-    float fgray = convert_float(pixel);
-    fgray = fgray * color_matrix.s0 + color_matrix.sc;
-    p_gray[col] = convert_uchar(convert_char_sat_rte(fgray));
-}
-)##";
-
 
 std::vector<kernel_arg_details> input_details_tab = {
-  { AxVideoFormat::NV12, "uchar", { nv12_sampler, nv12_sampler_two_plane } },
-  { AxVideoFormat::NV16, "uchar", { nv16_sampler, nv16_sampler_two_plane } },
+  { AxVideoFormat::NV12, "uchar",
+      { ax_cl_kernels::nv12_sampler, ax_cl_kernels::nv12_sampler_two_plane } },
+  { AxVideoFormat::NV16, "uchar",
+      { ax_cl_kernels::nv16_sampler, ax_cl_kernels::nv16_sampler_two_plane } },
   { AxVideoFormat::I420, "uchar",
-      { i420_sampler, i420_sampler_two_plane, i420_sampler_three_plane } },
+      { ax_cl_kernels::i420_sampler, ax_cl_kernels::i420_sampler_two_plane,
+          ax_cl_kernels::i420_sampler_three_plane } },
   { AxVideoFormat::Y42B, "uchar",
-      { y42b_sampler, y42b_sampler_two_plane, y42b_sampler_three_plane } },
+      { ax_cl_kernels::y42b_sampler, ax_cl_kernels::y42b_sampler_two_plane,
+          ax_cl_kernels::y42b_sampler_three_plane } },
   { AxVideoFormat::Y444, "uchar",
-      { y444_sampler, y444_sampler_two_plane, y444_sampler_three_plane } },
-  { AxVideoFormat::YUY2, "uchar", { yuyv_sampler } },
-  { AxVideoFormat::RGBA, "uchar", { rgba_sampler } },
-  { AxVideoFormat::BGRA, "uchar", { rgba_sampler } },
-  { AxVideoFormat::RGB, "uchar", { rgb_sampler } },
-  { AxVideoFormat::BGR, "uchar", { rgb_sampler } },
-  { AxVideoFormat::GRAY8, "uchar", { gray8_sampler } },
+      { ax_cl_kernels::y444_sampler, ax_cl_kernels::y444_sampler_two_plane,
+          ax_cl_kernels::y444_sampler_three_plane } },
+  { AxVideoFormat::YUY2, "uchar", { ax_cl_kernels::yuyv_sampler } },
+  { AxVideoFormat::RGBA, "uchar", { ax_cl_kernels::rgba_sampler } },
+  { AxVideoFormat::BGRA, "uchar", { ax_cl_kernels::rgba_sampler } },
+  { AxVideoFormat::RGB, "uchar", { ax_cl_kernels::rgb_sampler } },
+  { AxVideoFormat::BGR, "uchar", { ax_cl_kernels::rgb_sampler } },
+  { AxVideoFormat::GRAY8, "uchar", { ax_cl_kernels::gray8_sampler } },
 };
 
 std::vector<kernel_arg_details> nn_input_details_tab = {
-  { AxVideoFormat::NV12, "uchar", { nv12_nn_sampler, nv12_nn_sampler_two_plane } },
-  { AxVideoFormat::NV16, "uchar", { nv16_nn_sampler, nv16_nn_sampler_two_plane } },
+  { AxVideoFormat::NV12, "uchar",
+      { ax_cl_kernels::nv12_nn_sampler, ax_cl_kernels::nv12_nn_sampler_two_plane } },
+  { AxVideoFormat::NV16, "uchar",
+      { ax_cl_kernels::nv16_nn_sampler, ax_cl_kernels::nv16_nn_sampler_two_plane } },
   { AxVideoFormat::I420, "uchar",
-      { i420_nn_sampler, i420_nn_sampler_two_plane, i420_nn_sampler_three_plane } },
+      { ax_cl_kernels::i420_nn_sampler, ax_cl_kernels::i420_nn_sampler_two_plane,
+          ax_cl_kernels::i420_nn_sampler_three_plane } },
   { AxVideoFormat::Y42B, "uchar",
-      { y42b_nn_sampler, y42b_nn_sampler_two_plane, y42b_nn_sampler_three_plane } },
+      { ax_cl_kernels::y42b_nn_sampler, ax_cl_kernels::y42b_nn_sampler_two_plane,
+          ax_cl_kernels::y42b_nn_sampler_three_plane } },
   { AxVideoFormat::Y444, "uchar",
-      { y444_nn_sampler, y444_nn_sampler_two_plane, y444_nn_sampler_three_plane } },
-  { AxVideoFormat::YUY2, "uchar4", { yuyv_nn_sampler } },
-  { AxVideoFormat::RGBA, "uchar4", { rgba_nn_sampler } },
-  { AxVideoFormat::BGRA, "uchar4", { rgba_nn_sampler } },
-  { AxVideoFormat::RGB, "uchar", { rgb_nn_sampler } },
-  { AxVideoFormat::BGR, "uchar", { rgb_nn_sampler } },
-  { AxVideoFormat::GRAY8, "uchar", { gray8_nn_sampler } },
+      { ax_cl_kernels::y444_nn_sampler, ax_cl_kernels::y444_nn_sampler_two_plane,
+          ax_cl_kernels::y444_nn_sampler_three_plane } },
+  { AxVideoFormat::YUY2, "uchar4", { ax_cl_kernels::yuyv_nn_sampler } },
+  { AxVideoFormat::RGBA, "uchar4", { ax_cl_kernels::rgba_nn_sampler } },
+  { AxVideoFormat::BGRA, "uchar4", { ax_cl_kernels::rgba_nn_sampler } },
+  { AxVideoFormat::RGB, "uchar", { ax_cl_kernels::rgb_nn_sampler } },
+  { AxVideoFormat::BGR, "uchar", { ax_cl_kernels::rgb_nn_sampler } },
+  { AxVideoFormat::GRAY8, "uchar", { ax_cl_kernels::gray8_nn_sampler } },
 };
 
 std::vector<kernel_arg_details> pillow_bilinear_input_details_tab = {
-  { AxVideoFormat::NV12, "uchar", { nv12_pb_sampler, nv12_pb_sampler_two_plane } },
-  { AxVideoFormat::NV16, "uchar", { nv16_pb_sampler, nv16_pb_sampler_two_plane } },
+  { AxVideoFormat::NV12, "uchar",
+      { ax_cl_kernels::nv12_pb_sampler, ax_cl_kernels::nv12_pb_sampler_two_plane } },
+  { AxVideoFormat::NV16, "uchar",
+      { ax_cl_kernels::nv16_pb_sampler, ax_cl_kernels::nv16_pb_sampler_two_plane } },
   { AxVideoFormat::I420, "uchar",
-      { i420_pb_sampler, i420_pb_sampler_two_plane, i420_pb_sampler_three_plane } },
+      { ax_cl_kernels::i420_pb_sampler, ax_cl_kernels::i420_pb_sampler_two_plane,
+          ax_cl_kernels::i420_pb_sampler_three_plane } },
   { AxVideoFormat::Y444, "uchar",
-      { y444_pb_sampler, y444_pb_sampler_two_plane, y444_pb_sampler_three_plane } },
+      { ax_cl_kernels::y444_pb_sampler, ax_cl_kernels::y444_pb_sampler_two_plane,
+          ax_cl_kernels::y444_pb_sampler_three_plane } },
   { AxVideoFormat::Y42B, "uchar",
-      { y42b_pb_sampler, y42b_pb_sampler_two_plane, y42b_pb_sampler_three_plane } },
-  { AxVideoFormat::YUY2, "uchar", { yuyv_pb_sampler } },
-  { AxVideoFormat::RGBA, "uchar", { rgba_pb_sampler } },
-  { AxVideoFormat::BGRA, "uchar", { rgba_pb_sampler } },
-  { AxVideoFormat::RGB, "uchar", { rgb_pb_sampler } },
-  { AxVideoFormat::BGR, "uchar", { rgb_pb_sampler } },
-  { AxVideoFormat::GRAY8, "uchar", { gray8_pb_sampler } },
+      { ax_cl_kernels::y42b_pb_sampler, ax_cl_kernels::y42b_pb_sampler_two_plane,
+          ax_cl_kernels::y42b_pb_sampler_three_plane } },
+  { AxVideoFormat::YUY2, "uchar", { ax_cl_kernels::yuyv_pb_sampler } },
+  { AxVideoFormat::RGBA, "uchar", { ax_cl_kernels::rgba_pb_sampler } },
+  { AxVideoFormat::BGRA, "uchar", { ax_cl_kernels::rgba_pb_sampler } },
+  { AxVideoFormat::RGB, "uchar", { ax_cl_kernels::rgb_pb_sampler } },
+  { AxVideoFormat::BGR, "uchar", { ax_cl_kernels::rgb_pb_sampler } },
+  { AxVideoFormat::GRAY8, "uchar", { ax_cl_kernels::gray8_pb_sampler } },
 };
 
 kernel_args
@@ -1980,19 +1164,19 @@ get_input_details(AxVideoFormat format, Interpolation interp, int num_planes)
 }
 
 std::vector<kernel_arg_details> out_details_tab = {
-  { AxVideoFormat::RGBA, "uchar4", { rgba_output_cl } },
-  { AxVideoFormat::BGRA, "uchar4", { rgba_output_cl } },
-  { AxVideoFormat::RGB, "uchar", { rgb_output_cl } },
-  { AxVideoFormat::BGR, "uchar", { rgb_output_cl } },
-  { AxVideoFormat::GRAY8, "uchar", { gray_output_cl } },
+  { AxVideoFormat::RGBA, "uchar4", { ax_cl_kernels::rgba_output_cl } },
+  { AxVideoFormat::BGRA, "uchar4", { ax_cl_kernels::rgba_output_cl } },
+  { AxVideoFormat::RGB, "uchar", { ax_cl_kernels::rgb_output_cl } },
+  { AxVideoFormat::BGR, "uchar", { ax_cl_kernels::rgb_output_cl } },
+  { AxVideoFormat::GRAY8, "uchar", { ax_cl_kernels::gray_output_cl } },
 };
 
 std::vector<kernel_arg_details> out_details_norm_tab = {
-  { AxVideoFormat::RGBA, "uchar4", { rgba_output_norm_cl } },
-  { AxVideoFormat::BGRA, "uchar4", { rgba_output_norm_cl } },
-  { AxVideoFormat::RGB, "uchar", { rgb_output_norm_cl } },
-  { AxVideoFormat::BGR, "uchar", { rgb_output_norm_cl } },
-  { AxVideoFormat::GRAY8, "uchar", { gray_output_norm_cl } },
+  { AxVideoFormat::RGBA, "uchar4", { ax_cl_kernels::rgba_output_norm_cl } },
+  { AxVideoFormat::BGRA, "uchar4", { ax_cl_kernels::rgba_output_norm_cl } },
+  { AxVideoFormat::RGB, "uchar", { ax_cl_kernels::rgb_output_norm_cl } },
+  { AxVideoFormat::BGR, "uchar", { ax_cl_kernels::rgb_output_norm_cl } },
+  { AxVideoFormat::GRAY8, "uchar", { ax_cl_kernels::gray_output_norm_cl } },
 };
 
 
@@ -2000,7 +1184,7 @@ kernel_args
 get_output_details(AxVideoFormat in_format, AxVideoFormat out_format)
 {
   if (in_format == out_format && in_format == AxVideoFormat::GRAY8) {
-    return { "uchar", gray_in_output_cl };
+    return { "uchar", ax_cl_kernels::gray_in_output_cl };
   }
   for (const auto &details : out_details_tab) {
     if (details.in_format == out_format) {
@@ -2014,7 +1198,7 @@ kernel_args
 get_output_norm_details(AxVideoFormat in_format, AxVideoFormat out_format)
 {
   if (in_format == out_format && in_format == AxVideoFormat::GRAY8) {
-    return { "uchar", gray_in_output_norm_cl };
+    return { "uchar", ax_cl_kernels::gray_in_output_norm_cl };
   }
   for (const auto &details : out_details_norm_tab) {
     if (details.in_format == out_format) {

@@ -71,7 +71,9 @@ class ImageNetHead:
             raise ValueError(
                 f"CLS feature {cls.shape} does not match head input {self.weight.shape[1]}"
             )
-        return cls @ self.weight.T + self.bias
+        # einsum, not `@`: BLAS wakes its whole thread pool for this matvec after every device
+        # wait, which cost up to 80 ms per frame on a many-core host; einsum stays on one thread.
+        return np.einsum("h,ch->c", cls, self.weight) + self.bias
 
     @property
     def is_imagenet(self) -> bool:

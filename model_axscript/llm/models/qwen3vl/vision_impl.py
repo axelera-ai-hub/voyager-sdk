@@ -187,7 +187,7 @@ def _rope(x, cos, sin, perm: np.ndarray):
     from axelera.compiler.alto import axol
 
     rotated = axol.core.swizzle(x, perm)
-    return axol.atomic.add(axol.atomic.mul(x, cos), axol.atomic.mul(rotated, sin))
+    return axol.core.add(axol.core.mul(x, cos), axol.core.mul(rotated, sin))
 
 
 def _qkv_projections(qkv_q, weights, dequants, *, group_cores):
@@ -268,9 +268,9 @@ def _rope_mshard(x, cos, sin, perm: np.ndarray, *, cores: int, heads: int):
         lo, hi = index * band, (index + 1) * band
         with A.AICore(core=core):
             A.barrier(*core_ids)
-            axol.atomic.add(
-                axol.atomic.mul(slice_n(x, 1, lo, hi), cos),
-                axol.atomic.mul(slice_n(rotated, 1, lo, hi), sin),
+            axol.core.add(
+                axol.core.mul(slice_n(x, 1, lo, hi), cos),
+                axol.core.mul(slice_n(rotated, 1, lo, hi), sin),
                 output=slice_n(out_slice, 1, lo, hi),
             )
             A.barrier(*core_ids)
@@ -406,7 +406,7 @@ def make_vision_embed_kernel(cfg: "Qwen3VLVisionConfig", cores: int = 1):
                 output=BufferInfo(dtype="float32x64"),
             )
             tokens = _pad_tokens(embedded, n_pad, hidden_pw)
-            A.output(axol.atomic.add(tokens, pos_const, output=BufferInfo(dtype=_HIDDEN_DTYPE)))
+            A.output(axol.core.add(tokens, pos_const, output=BufferInfo(dtype=_HIDDEN_DTYPE)))
 
     return Qwen3VLEmbed
 
@@ -542,11 +542,11 @@ def make_vision_block_kernel(cfg: "Qwen3VLVisionConfig", cores: int = 1):
             q_rope = rope(_to_heads(q, seq, heads, head_dim_pw))
             k_rope = rope(_to_heads(k, seq, heads, head_dim_pw))
             # SDPA input quantize (zero-pinned, so scale only).
-            q8 = axol.atomic.dpu_cast(
-                axol.atomic.mul(q_rope, q_attn_qs), output=BufferInfo(dtype="int8x64")
+            q8 = axol.core.dpu_cast(
+                axol.core.mul(q_rope, q_attn_qs), output=BufferInfo(dtype="int8x64")
             )
-            k8 = axol.atomic.dpu_cast(
-                axol.atomic.mul(k_rope, k_attn_qs), output=BufferInfo(dtype="int8x64")
+            k8 = axol.core.dpu_cast(
+                axol.core.mul(k_rope, k_attn_qs), output=BufferInfo(dtype="int8x64")
             )
 
             attn = axol.core.scaled_dot_product_attention(
@@ -1030,11 +1030,15 @@ def compile_kernel(
     cores: int = 1,
     promote: bool = True,
     generation: str = "OMEGA",
+    target_control_ir: bool = False,
+    kernel_name: str = "kernel",
 ):
-    """Compile one alto module; returns (model.json, model.atex).
+    """Compile one alto module; returns (model.json, the graph-renderer artifact).
 
     ``generation`` ("OMEGA" | "EUROPA") changes the core count, the memory sizes and hence
-    the schedule, so it must be the same for every kernel of one artifact.
+    the schedule, so it must be the same for every kernel of one artifact. Under
+    ``target_control_ir`` the artifact is the ControlIR model.json and ``kernel_name`` (the
+    graph's kind_symbol) names its C entry points.
 
     ``resources`` is pinned to this kernel's fair share of device memory
     (``num_cores / NUM_AI_CORES``) rather than the default 1.0: a VLM keeps TWO artifacts
@@ -1044,33 +1048,29 @@ def compile_kernel(
     """
     from axelera.compiler.alto.compiler.config import AltoConfig, HardwareGeneration, Target
     from axelera.compiler.alto.compiler.device.hw_specs import NUM_AI_CORES
-    from axelera.compiler.alto.compiler.driver import compile as alto_compile
 
-    out_dir = Path(out_dir)
+    from ...graph_descriptor import compile_alto_artifact
+
     hw = HardwareGeneration[str(generation).upper()]
-    alto_compile(
+    return compile_alto_artifact(
         module,
         AltoConfig(
-            output_dir=out_dir,
+            output_dir=Path(out_dir),
             generation=hw,
             target=Target.AICORE_SIM if target is None else target,
             num_cores=cores,
             resources=max(cores, 1) / NUM_AI_CORES[hw],
-            enable_tiling_injection=True,
             enable_buffer_promotion=promote,
             enable_llm_support=True,
             assign_unique_input_pools=True,
             unpack_axm_archive=True,
             clean_output_dir=True,
-            emit_atex_artifacts=True,
+            emit_atex_artifacts=not target_control_ir,
+            target_control_ir=target_control_ir,
             emit_alto_config=True,
         ),
+        kernel_name,
     )
-    model_jsons = sorted(out_dir.rglob("model.json"))
-    atexes = sorted(out_dir.rglob("model.atex"))
-    if not model_jsons or not atexes:
-        raise RuntimeError(f"compile produced no model.json/model.atex under {out_dir}")
-    return model_jsons[0], atexes[0]
 
 
 def build_vision_graph(
@@ -1081,6 +1081,7 @@ def build_vision_graph(
     cores=1,
     promote=True,
     generation: str = "OMEGA",
+    target_control_ir: bool = False,
 ):
     """Author the whole tower as one graph: embed -> depth x block -> merge (+ DeepStack).
 
@@ -1096,7 +1097,7 @@ def build_vision_graph(
     everything the decoder needs -- the merged embeddings plus one feature map per injected
     decoder layer.
     """
-    from ...graph_descriptor import KindContract, author_graph_model
+    from ...graph_descriptor import KindContract, author_graph_model, kind_symbol
 
     out_dir = Path(out_dir)
     cfg = model.config
@@ -1110,6 +1111,8 @@ def build_vision_graph(
             cores=ncores,
             promote=promote,
             generation=generation,
+            target_control_ir=target_control_ir,
+            kernel_name=kind_symbol("encode", name),
         )
         return atex, extract_layer_buffer_spec(model_json)
 
@@ -1160,6 +1163,7 @@ def build_vision_graph(
         buffers,
         threaded_inputs=frozenset({"hidden_states"}),
         generation=str(generation).lower(),
+        target_control_ir=target_control_ir,
     )
     # The few scalars a run needs that are not in the graph: the geometry, the host
     # pixel-quant scale, the mask shape and the generation this was built for. With these the

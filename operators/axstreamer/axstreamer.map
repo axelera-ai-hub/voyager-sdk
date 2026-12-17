@@ -1,0 +1,8 @@
+/* Symbols not listed stay exported; see axstreamer's version script in CMakeLists.txt. */
+{
+  local:
+    extern "C++" {
+      ax_cl_kernels::*;
+      ax_nms::*;
+    };
+};

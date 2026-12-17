@@ -3,6 +3,12 @@ title: "Performance Metrics"
 ---
 # Performance Metrics
 
+> [!WARNING]
+> **Deprecated:** the YAML pipeline flow (`deploy.py`, `inference.py`, YAML network files and
+> `InferenceStream`). Build new applications with the
+> [Pipeline Builder](../pipeline-builder/README.md), starting from a Model Zoo recipe.
+> [Moving from YAML pipelines](../pipeline-builder/README.md#moving-from-yaml-pipelines) gives the replacement for each step.
+
 How to measure throughput, latency, and accuracy across different pipeline modes, and how to identify bottlenecks.
 
 ---
@@ -19,7 +25,7 @@ The SDK supports three pipeline modes, each measuring something different.
 
 ### Isolating quantization accuracy loss
 
-Run the same model in all three modes on a validation dataset:
+Run the same model in the `torch`, `torch-aipu` and `gst` modes on a validation dataset:
 
 ```bash
 # FP32 baseline (original model accuracy)
@@ -32,7 +38,7 @@ Run the same model in all three modes on a validation dataset:
 ./inference.py yolov5s-v7-coco dataset --no-display
 ```
 
-The difference between `torch` and `torch-aipu` is the accuracy cost of int8 quantization alone. This is the number to use when comparing Metis against other hardware.
+The difference between `torch` and `torch-aipu` is the accuracy cost of int8 quantization alone. This is the number to use when comparing an Axelera AI device against other hardware.
 
 The `gst` mode adds hardware accelerated pre-processing (VA-API, OpenCL), which may introduce small additional differences compared to the training pipeline.
 
@@ -44,7 +50,7 @@ Four metrics are available during inference runs.
 
 ### Host FPS
 
-Throughput at the point where frames are dispatched to the Metis accelerator. Because transfers to and from the device are pipelined, this reflects the maximum throughput the AIPU can sustain for this model.
+Throughput at the point where frames are dispatched to the AIPU. Because transfers to and from the device are pipelined, this reflects the maximum throughput the AIPU can sustain for this model.
 
 If Host FPS ≈ System FPS, inference is the bottleneck. If Host FPS >> System FPS, something else in the pipeline is slower.
 
@@ -74,7 +80,7 @@ High jitter is usually improved by increasing buffer size (see `--rtsp-latency` 
   --show-stream-timing
 ```
 
-All four are on by default except `--show-stream-timing`.
+System FPS and CPU usage are on by default. Host FPS is off until you pass `--show-host-fps`, as is Device FPS (`--show-device-fps`). `--show-stream-timing` is off by default and is not listed by `--help`.
 
 ---
 
@@ -86,7 +92,7 @@ Each frame moves through four stages before reaching your application:
 |-------|--------------|--------------|
 | **Input conversion** | Host CPU / VA-API | Decode compressed video (H.264/HEVC), convert color space (YUV → RGB), resize to model input resolution |
 | **Tensor preparation** | Host CPU / OpenCL | Normalize pixel values, apply padding, layout conversion (HWC → CHW), quantize to int8 |
-| **AIPU inference** | Metis AIPU | Execute the compiled model graph on hardware |
+| **AIPU inference** | AIPU | Execute the compiled model graph on hardware |
 | **Output decode** | Host CPU | Convert raw output tensors to structured results (bounding boxes, class labels, scores), apply NMS |
 
 In the `--show-stats` table, these stages correspond to:
@@ -104,7 +110,7 @@ The `Inference latency` row is the wall-clock time from when the first byte ente
 When System FPS is lower than expected, use `--show-stats` to get a per-element timing breakdown. Disable OpenCL double-buffering first so the profiler captures GPU kernel times accurately:
 
 ```bash
-AXELERA_USE_CL_DOUBLE_BUFFER=0 ./inference.py yolov5s-v7-coco media/traffic3_720p.mp4 \
+AXELERA_USE_CL_DOUBLE_BUFFER=0 ./inference.py yolov5s-v7-coco media/h265/traffic3_720p.mp4 \
   --show-stats --no-display
 ```
 

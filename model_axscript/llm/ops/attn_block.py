@@ -5,8 +5,9 @@
 """The decode attention block, o_proj and the MLP as ONE core region per core.
 
 Per core: the k/q norm+RoPE+quant and the v quant for ITS heads, ITS KV-cache slot write,
-SDPA (band schedule) over ITS KV group, its o_proj N band -- with the o_proj weights streamed
-into a region-local L1 buffer while the attention work runs, so o_proj programs the IMC from
+SDPA (band schedule) over ITS KV group, its o_proj N band: at batch 1 with the o_proj weights
+streamed into a region-local L1 buffer while the attention work runs (see stream_o in
+fused_attn_oproj_multicore for why batch > 1 does not), so o_proj programs the IMC from
 resident weights and streams only what is left -- then gate_up and down_proj, with down's tile
 0 streamed during gate_up's last tile. Each core's KV group is self-contained up to o_proj, so
 no barrier separates the glue from SDPA, and the DDR channels that idle during the glue and the
@@ -90,11 +91,11 @@ def gate_up_output_info(matrix_a, gate_up_w, gate_up_dq, silu_lut, gate_up_w1):
     return tuple(int(x) for x in info["output"].shape), info["output"].dtype
 
 
-def _bands(total: int, cores) -> list:
+def _bands(total: int, cores, what: str) -> list:
     """``shards`` over every core: (core, lo, hi) per core."""
     parts = list(shards(total, cores))
     if len(parts) != len(cores):
-        raise ValueError(f"{total} cannot be sharded over the cores {cores}")
+        raise ValueError(f"{total} {what} cannot be sharded over the cores {cores}")
     return parts
 
 
@@ -130,19 +131,25 @@ def fused_attn_oproj_multicore(
     tail_launch,
     tail_body,
     packed_consts=None,
+    kv_span=None,
 ):
     """Attention glue + KV write + SDPA (band) + o_proj + MLP, one region per core; returns
     down_proj's output, the caches updated in place.
 
     ``k_cache``/``v_cache`` are the caches the slot write targets and SDPA reads.
-    ``q_heads``/``k_heads``/``v_heads`` are the (1, heads, 1, D) views of the projections;
+    ``q_heads``/``k_heads``/``v_heads`` are the (batch, heads, 1, D) views of the projections;
     ``sdpa_consts`` = (scores_dq, exp_lut, inv_lut, wq_scale, wq_zp,
     wq_qmin, wq_qmax, out_dq, q_zp, v_zp, attn_mask) in the core op's order; ``kvq`` is the
-    caller's (3, heads, 1, D) int8 DDR scratch (plane 0 = q, 1 = k, 2 = v; k/v use the first
-    kv-head rows); ``attn_out`` (1, heads, 1, D) int8 and ``output`` (1, 1, hidden_pw) are
-    caller-owned. ``tail_launch(core, part_idx)`` is emitted after the down band before its
-    closing barrier and ``tail_body(core, part_idx, n_lo, n_hi, d6)`` after that barrier, still
-    inside the core's region; ``n_lo``/``n_hi`` is the core's down_proj N band.
+    caller's (batch, 3 * heads, 1, D) int8 DDR scratch whose axis 1 is three heads-row
+    planes, q, k then v, plane p starting at p * heads; k/v fill only the first kv-head rows
+    of theirs, the rest is padding; ``attn_out``
+    (batch, heads, 1, D) int8 and ``output`` (1, batch, hidden_pw) are caller-owned.
+    ``tail_launch(core, part_idx)`` is emitted after the down band before its closing barrier
+    and ``tail_body(core, part_idx, n_lo, n_hi, d6)`` after that barrier, still inside the
+    core's region; ``n_lo``/``n_hi`` is the core's down_proj N band.
+
+    ``kv_span`` (default the cache's own context length) narrows the span SDPA attends over
+    to a prefix of ``k_cache``/``v_cache``
     """
     all_cores = core_ids(cores)
     if len(all_cores) <= 1:
@@ -159,15 +166,20 @@ def fused_attn_oproj_multicore(
             "the fused attention region streams every weight from two K shards (DDR and "
             "DDR1): o_w1, mlp.gate_up_w1 and mlp.down_w1 are required"
         )
-    kv_parts = _bands(num_kv_heads, all_cores)
+    kv_parts = _bands(num_kv_heads, all_cores, "KV heads")
     kv_groups = num_q_heads // num_kv_heads
+    batch = int(q_heads.shape[0])
+    # Batch 1 only: prefetch part of the o_proj weights into L1 while the glue and SDPA run,
+    # instead of loading them all once o_proj starts. Worth about 1.4% per decode token on
+    # Qwen3-8B W8A8. At batch > 1, o_proj loads its weights as a plain pipelined matmul.
+    stream_o = batch == 1
 
-    # o_proj: its activation is SDPA's output viewed as one row.
-    attn_flat = atomic.reshape(attn_out, shape=(1, 1, num_q_heads * hd_pw))
+    # o_proj: its activation is SDPA's output viewed as one row per batch row.
+    attn_flat = atomic.reshape(attn_out, shape=(1, batch, num_q_heads * hd_pw))
     plan = ShardPlan(
         attn_flat, o_w, o_dq, output, False, dict(matrix_b1=o_w1, pipeline_weights=True), all_cores
     )
-    o_parts = _bands(plan.n_blocks, all_cores)
+    o_parts = _bands(plan.n_blocks, all_cores, "o_proj N blocks")
     k_ext0 = int(o_w.shape[-1])
 
     # The glue scratch (q plane for SDPA's query, k/v planes for the cache write), indexed by
@@ -177,15 +189,21 @@ def fused_attn_oproj_multicore(
     )
     if None in (kvq_buf, k_cache, v_cache, v_heads_buf):
         raise ValueError("kvq, k_cache, v_cache and v_heads must be whole buffers")
-    kvq_heads = atomic.reshape(kvq, shape=(1, 3 * num_q_heads, 1, hd_pw))
+    cache_len = int(k_cache.shape[2])
+    kv_span = cache_len if kv_span is None else kv_span
     one, d_all = tir.Ramp(0, 1, 1), tir.Ramp(0, 1, hd_pw)
-    q_all = bs(kvq_buf, one, tir.Ramp(0, 1, num_q_heads), one, d_all)
+    rows_all = tir.Ramp(0, 1, batch)
+    q_all = bs(kvq_buf, rows_all, tir.Ramp(0, 1, num_q_heads), one, d_all)
 
     def _plane(plane, lo, hi):
-        return bs(kvq_buf, tir.Ramp(plane, 1, 1), tir.Ramp(lo, 1, hi - lo), one, d_all)
+        return bs(kvq_buf, rows_all, tir.Ramp(plane * num_q_heads + lo, 1, hi - lo), one, d_all)
 
-    def _rows(buf, plane, h):
-        return bs(buf, plane, h, one, d_all)
+    def _v_rows(h):
+        # quantize is (N, C): the rows' slabs as a strided (batch, D) view.
+        return (
+            bs(v_heads_buf, rows_all, h, 0, d_all),
+            bs(kvq_buf, rows_all, 2 * num_q_heads + h, 0, d_all),
+        )
 
     # The MLP's tiling: gate_up's tile bands, down_proj's shard plan and N bands, and the
     # (pair_per_tile, K) slot gate_up's tile 0 is streamed into.
@@ -201,8 +219,12 @@ def fused_attn_oproj_multicore(
         dict(matrix_b1=mlp.down_w1, matrix_a_is_split=True, pipeline_weights=True),
         all_cores,
     )
-    gu_parts = _bands(gu_tiles, all_cores)
-    down_parts = _bands(down.n_blocks, all_cores)
+    gu_parts = _bands(gu_tiles, all_cores, "gate_up tiles")
+    down_parts = _bands(down.n_blocks, all_cores, "down_proj N blocks")
+
+    # SDPA attends over kv_span, a prefix of the whole cache the write above just targeted.
+    k_sdpa = k_cache if kv_span == cache_len else slice_n(k_cache, 2, 0, kv_span)
+    v_sdpa = v_cache if kv_span == cache_len else slice_n(v_cache, 2, 0, kv_span)
 
     def _core_region(part_idx, core, kv_lo, kv_hi):
         _, n_lo, n_hi = o_parts[part_idx]
@@ -218,13 +240,17 @@ def fused_attn_oproj_multicore(
         # cores its DDR0 shard, so both regions stream while every core follows the same
         # schedule.
         first, second = (1, 0) if core % 2 == 0 else (0, 1)
-        order = [2 * t + sh for t in range(num_tiles) for sh in (first, second)]
+        order = (
+            [2 * t + sh for t in range(num_tiles) for sh in (first, second)] if stream_o else []
+        )
         glue_parts = order[:_PARTS_GLUE]
         sdpa_parts = order[_PARTS_GLUE : _PARTS_GLUE + _PARTS_SDPA]
         pre_parts = order[_PARTS_GLUE + _PARTS_SDPA : _PARTS_GLUE + _PARTS_SDPA + _PARTS_PRE_OPROJ]
 
         with A.AICore(core=core):
-            resident = A.alloc_buffer((band_rows, k), dtype=o_w.dtype, scope=A.L1)
+            resident = (
+                A.alloc_buffer((band_rows, k), dtype=o_w.dtype, scope=A.L1) if stream_o else None
+            )
 
             def launch(part, channel):
                 t, sh = divmod(part, 2)
@@ -251,7 +277,8 @@ def fused_attn_oproj_multicore(
             # --- the glue for this core's heads: v quant, k chain, q chain, then the cache
             # write of the k/v planes the datapaths just wrote ---
             for h in range(kv_lo, kv_hi):
-                quantize(_rows(v_heads_buf, 0, h), v_qparams, out=_rows(kvq_buf, 2, h))
+                v_src, v_dst = _v_rows(h)
+                quantize(v_src, v_qparams, out=v_dst)
             rms_norm_dpu_reduce(
                 slice_n(k_heads, 1, kv_lo, kv_hi),
                 k_norm_consts,
@@ -273,8 +300,8 @@ def fused_attn_oproj_multicore(
                 output=_plane(0, q_lo, q_hi),
             )
             update_kv_cache_2d(
-                kvq_heads,
-                kvq_heads,
+                kvq_buf,
+                kvq_buf,
                 k_cache,
                 v_cache,
                 seq_pos,
@@ -300,16 +327,16 @@ def fused_attn_oproj_multicore(
 
             sdpa_band(
                 q_all,
-                k_cache,
-                v_cache,
+                k_sdpa,
+                v_sdpa,
                 *sdpa_consts,
                 scale=scale,
                 attention_output_quantizer=o_qparams,
                 output=attn_out,
                 band=(core, kv_lo, kv_hi),
-                before_kv=wait_glue,
-                kv_landed=launch_sdpa,
-                end=wait_sdpa,
+                before_kv=wait_glue if stream_o else None,
+                kv_landed=launch_sdpa if stream_o else None,
+                end=wait_sdpa if stream_o else None,
                 packed_consts=packed_consts,
             )
             # More parts on channel 1 across the o6 all-gather barrier (o_proj's own prologue
@@ -318,15 +345,18 @@ def fused_attn_oproj_multicore(
                 launch(part, 1)
             # o_proj reads every core's SDPA output.
             A.barrier(*all_cores)
-            plan.emit(
-                core,
-                part_idx,
-                n_lo,
-                n_hi,
-                resident=resident,
-                resident_parts=tuple(glue_parts + sdpa_parts),
-                inflight_parts=tuple(pre_parts),
-            )
+            if stream_o:
+                plan.emit(
+                    core,
+                    part_idx,
+                    n_lo,
+                    n_hi,
+                    resident=resident,
+                    resident_parts=tuple(glue_parts + sdpa_parts),
+                    inflight_parts=tuple(pre_parts),
+                )
+            else:
+                plan.emit(core, part_idx, n_lo, n_hi)
 
             # --- the MLP: gate_up's tile 0 streams under o_proj's output write, the o6
             # all-gather barrier and the region overhead; it is waited before the norm2

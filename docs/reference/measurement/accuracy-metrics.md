@@ -34,12 +34,10 @@ These are the two components that make up mAP:
 
 ### The trade-off
 
-You can't maximise both. Increasing sensitivity (recall) means more false positives (lower precision). The confidence threshold controls this balance:
+You can't maximize both. Increasing sensitivity (recall) means more false positives (lower precision). The confidence threshold controls this balance:
 
-```bash
-# Lower threshold = more detections (higher recall, lower precision)
-# Higher threshold = fewer but more confident detections (higher precision, lower recall)
-```
+- Lower threshold: more detections (higher recall, lower precision)
+- Higher threshold: fewer but more confident detections (higher precision, lower recall)
 
 ## FPS (Frames Per Second)
 
@@ -48,7 +46,7 @@ Performance metrics reported during inference:
 | Metric | What it measures |
 |--------|-----------------|
 | **System FPS** | End-to-end throughput including pre/post-processing |
-| **Device FPS** | How fast the [AIPU](../../glossary.md#aipu) processes frames (model execution only) |
+| **Device FPS** | How fast the [AIPU](../../glossary.md#aipu) processes frames (model execution only; shown with `--show-device-fps`) |
 | **Host FPS** | CPU-side processing speed (shown with `--show-host-fps`) |
 
 ### Which FPS matters?
@@ -60,10 +58,14 @@ Performance metrics reported during inference:
 
 ## Reading benchmark output
 
+> [!NOTE]
+> `inference.py` belongs to the deprecated YAML pipeline flow. See
+> [Moving from YAML pipelines](../pipeline-builder/README.md#moving-from-yaml-pipelines).
+
 When you run:
 
 ```bash
-./inference.py yolov5s-v7-coco dataset --frames 5000 --no-display
+./inference.py yolov5s-v7-coco dataset --frames 5000 --no-display --show-device-fps
 ```
 
 The output includes:
@@ -95,5 +97,5 @@ Smaller models (s = small) are faster. Larger models (l = large) are more accura
 ## See also
 
 - [Measure Accuracy](../../tutorials/measure-accuracy.md) — how to run benchmarks
-- [Model Zoo](../models/model-zoo.md) — available models with performance data
+- [Model Zoo](https://docs.axelera.ai/sdk/reference/models/model-zoo/) — available models with performance data
 - [Glossary: mAP](../../glossary.md#map) — definition

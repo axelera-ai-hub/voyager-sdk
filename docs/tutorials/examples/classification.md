@@ -3,6 +3,12 @@ title: "Image Classification with Generator Input"
 ---
 # Image Classification with Generator Input
 
+> [!WARNING]
+> **Deprecated:** the YAML pipeline flow (`deploy.py`, `inference.py`, YAML network files and
+> `InferenceStream`). Build new applications with the
+> [Pipeline Builder](../../reference/pipeline-builder/README.md), starting from a Model Zoo recipe.
+> [Moving from YAML pipelines](../../reference/pipeline-builder/README.md#moving-from-yaml-pipelines) gives the replacement for each step.
+
 This example demonstrates image classification using a ResNet18 model with ImageNet classes. It also shows how to feed images into the pipeline using a Python generator instead of video files or camera streams, which is useful for batch processing or custom image sources.
 
 Use this when you need to classify individual images, process a batch of files, or integrate the SDK with a custom data source.
@@ -52,7 +58,7 @@ def reader():
     for path, expected in images:
         img = cv2.imread(f'{config.env.framework}/examples/images/{path}')
         if img is None:
-            print(f"Failed to read image {path}.jpg")
+            print(f"Failed to read image {path}")
             continue
         queued.append((path, expected))
         yield img

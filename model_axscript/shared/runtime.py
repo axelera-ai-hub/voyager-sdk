@@ -5,7 +5,7 @@
 
 RuntimeModel / _select_device / probe_runtime_load / _NP_DTYPE are family-neutral -
 the LLM KV-cache path and the vision single-graph path both invoke the same executor
-seam (a named graph run via instance._run_graph with a pre-allocated output buffer).
+seam (a named graph run via instance.run_graph with a pre-allocated output buffer).
 """
 
 from __future__ import annotations
@@ -14,9 +14,12 @@ import contextlib
 import json
 import logging
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 
+from model_axscript.shared.artifact_contract import built_generation, graph_invocations
+from model_axscript.shared.hardware import RUNTIME_GENERATION
 from model_axscript.shared.run_sizes import RUN_SIZE_KEYS
 
 logger = logging.getLogger(__name__)
@@ -25,15 +28,15 @@ logger = logging.getLogger(__name__)
 def required_cores(spec: dict) -> int:
     """How many AI cores a compiled build spans.
 
-    A build's per-graph ``call_graphs`` list has one entry per AI core the graph was
-    compiled onto: 1 for a single-core build, N for an N-core shard. The max over graphs
-    is the core count. Defaults to 1 when no graph declares ``call_graphs``.
+    A build's per-graph invocation sequences (``graph_invocations``) have one entry per
+    AI core the graph was compiled onto: 1 for a single-core build, N for an N-core shard.
+    The max over graphs is the core count. Defaults to 1 when no graph declares any.
 
     This is the core SPAN, and it is a lower bound on the reservation rather than the
     whole answer - see ``required_sub_devices``, which is what a loader should call.
     """
     return max(
-        (len(g.get("call_graphs") or [None]) for g in spec.get("graphs", {}).values()),
+        (len(graph_invocations(g) or [None]) for g in (spec.get("graphs") or {}).values()),
         default=1,
     )
 
@@ -262,6 +265,48 @@ def run_banner(model_json: Path, device, num_sub_devices: int) -> str:
 _WEDGED_DEVICE_MARKERS = ("DEVICE_LOST", "Failed to wait for MSI", "wait for MSI")
 
 
+def classify_failure(exc: Exception) -> str:
+    """DEVICE_LOST for a device-execution failure, FAILED for everything else.
+
+    An `axelera.runtime.objects.ExecutionError` (a job that reached the device and did not
+    complete) is the reliable signal - its message never contains distinguishing text (see
+    device_job below), so type is what device_job itself matches on. The marker strings remain
+    a fallback for the context sweep's own cross-device-reproduction message (a plain
+    RuntimeError that deliberately contains "DEVICE_LOST"). Here rather than in the sweep, so
+    the zoo's benches label one fault one way without importing the sweep's build half.
+    """
+    try:
+        from axelera.runtime.objects import ExecutionError
+
+        if isinstance(exc, ExecutionError):
+            return "DEVICE_LOST"
+    except ImportError:
+        pass
+    if any(marker in str(exc) for marker in _WEDGED_DEVICE_MARKERS):
+        return "DEVICE_LOST"
+    return "FAILED"
+
+
+def _run_graph_of(instance):
+    """The instance's named-graph run: `run_graph`, or `_run_graph` on an older binding.
+
+    The runtime is renaming `ModelInstance._run_graph` to the public `run_graph` with the
+    same `(graph, inputs, outputs)` signature. Bindings published before the rename only
+    have the private name, so the public one is preferred and the private one is the
+    fallback; this works on both sides of the rename.
+    """
+    run = getattr(instance, "run_graph", None)
+    if callable(run):
+        return run
+    run = getattr(instance, "_run_graph", None)
+    if callable(run):
+        return run
+    raise AttributeError(
+        f"{type(instance).__name__} has neither run_graph nor _run_graph; the installed "
+        "axelera-runtime cannot run a named graph"
+    )
+
+
 @contextlib.contextmanager
 def device_job(device):
     """Turn a device-execution failure into an instruction, the way `hf_access` does for HF.
@@ -298,10 +343,6 @@ def device_job(device):
         ) from e
 
 
-#  Our OMEGA/EUROPA vocabulary (GenerationConfig.generation) -> axelera.runtime's HWGeneration name.
-_HW_GENERATION = {"OMEGA": "metis", "EUROPA": "europa"}
-
-
 def _select_device(devices, selector, generation: str | None = None):
     """Pick ONE runtime device by name, index, or default.
 
@@ -314,7 +355,7 @@ def _select_device(devices, selector, generation: str | None = None):
     because it happened to enumerate first. Lets a caller avoid a faulty/busy device
     (device 0 is not always healthy). A Metis device is one chip with 4 cores; a model
     reserves only the cores its compiled build spans (``RuntimeModel`` derives that from
-    ``call_graphs``), so a single-core model leaves the other cores free. Running one
+    its invocation sequences), so a single-core model leaves the other cores free. Running one
     model across MULTIPLE devices is not supported by the executor, so a comma list is
     rejected rather than silently using only the first.
     """
@@ -325,13 +366,13 @@ def _select_device(devices, selector, generation: str | None = None):
     if selector is None:
         candidates = devices
         if generation is not None:
-            hw = _HW_GENERATION.get(generation, generation.lower())
+            hw = RUNTIME_GENERATION.get(generation, generation.lower())
             candidates = [d for d in devices if d.hw_generation.name == hw]
             if not candidates:
                 have = ", ".join(f"{d.name}({d.hw_generation.name})" for d in devices)
                 raise RuntimeError(
-                    f"no {generation} device present (have: {have}) - rebuild the artifact "
-                    "for this fleet, or pin one explicitly with --device/$AXELERA_METIS_DEVICE."
+                    f"no {generation} device present (have: {have}) - attach a {generation} "
+                    "device, or rebuild the artifact for a generation this host has."
                 )
         return candidates[0]
     if isinstance(selector, str):
@@ -353,6 +394,113 @@ def _select_device(devices, selector, generation: str | None = None):
                 return d
     names = ", ".join(getattr(d, "name", "?") for d in devices)
     raise RuntimeError(f"metis device {selector!r} not found; available: {names}")
+
+
+def require_generation(device, generation: str, built) -> None:
+    """Refuse `device` by name unless it is of `generation`, the part `built` was compiled for.
+
+    `_select_device` narrows only its default pick to the generation, and takes a name (a flag
+    or `$AXELERA_METIS_DEVICE`) as given, so a named device of the other generation is refused
+    here, before anything connects to it.
+    """
+    wanted = RUNTIME_GENERATION.get(generation, generation.lower())
+    if device.hw_generation.name != wanted:
+        raise RuntimeError(
+            f"device {device.name!r} is a {device.hw_generation.name} part and {built} was built "
+            f"for {generation}; name a {wanted} device with --device or $AXELERA_METIS_DEVICE."
+        )
+
+
+class NoDeviceError(RuntimeError):
+    """No Axelera device or simulator is attached at all."""
+
+
+def _board_of(device) -> str | None:
+    """The card `axdevice` names for `device` (`part of 150p`, `232p`), or None if unreadable.
+
+    A board that does not answer reports `board_type` unknown, which `axdevice` would print as a
+    made-up name such as `metis-unknown`; that is no card, so it is None too.
+    """
+    try:
+        from axelera.runtime.axdevice import _device_display_name
+
+        if device.board_type.name == "unknown":
+            return None
+        return _device_display_name(device)
+    except Exception:  # noqa: BLE001 - a provenance label never stops a run
+        logger.debug("cannot read the card of %s", getattr(device, "name", device), exc_info=True)
+        return None
+
+
+def _firmware_of(device) -> dict[str, str]:
+    """The firmware `device` lists: `flashed` (`axdevice`'s `flver`) and `runtime` (the device
+    runtime firmware the host package loads). A version the device does not report is absent."""
+    out = {}
+    for key, attr in (("flashed", "flashed_firmware_version"), ("runtime", "firmware_version")):
+        try:
+            value = str(getattr(device, attr) or "")
+        except Exception:  # noqa: BLE001 - a provenance label never stops a run
+            logger.debug(
+                "cannot read %s of %s", attr, getattr(device, "name", device), exc_info=True
+            )
+            continue
+        if value and value != "N/A":
+            out[key] = value
+    return out
+
+
+def _board_ddr_gib_of(device) -> float | None:
+    """The DRAM on `device`'s card in GiB (`axdevice` prints it beside the card: 16GiB, 32GiB),
+    or None if unreadable. A card reporting 0 bytes did not answer; it has DRAM."""
+    try:
+        size = int(device.max_memory or 0)
+    except Exception:  # noqa: BLE001 - a provenance label never stops a run
+        logger.debug("cannot read the DDR of %s", getattr(device, "name", device), exc_info=True)
+        return None
+    if size <= 0:
+        return None
+    gib = size / 2**30
+    return int(gib) if gib.is_integer() else round(gib, 2)
+
+
+class Selection(NamedTuple):
+    """The devices a run selects, as `selected_devices` reads them without connecting."""
+
+    hardware: str
+    """The generation they share, as the runtime names it (`hw_generation.name`)."""
+    boards: dict[str, str | None]
+    """Each picked name, in selector order, with its card as `axdevice` prints it (None where
+    it cannot be read)."""
+    firmware: dict[str, dict[str, str]]
+    """Each picked name with the firmware it lists (`_firmware_of`)."""
+    board_ddr_gib: dict[str, float | None]
+    """Each picked name with the DRAM on its card in GiB (`_board_ddr_gib_of`)."""
+
+
+def selected_devices(selectors, generation: str | None = None) -> Selection:
+    """The devices `selectors` pick and the hardware generation they share, connecting to none.
+
+    Each selector is read as a load reads its `device` (`_select_device`): a name, an index, or
+    None for `$AXELERA_METIS_DEVICE` then the first device, a default pick `generation`
+    ("OMEGA"/"EUROPA") narrows. Raises NoDeviceError when nothing is attached, RuntimeError
+    when a selector matches no device, and ValueError when the picked devices are of two
+    generations.
+    """
+    from axelera.runtime import Context
+
+    with Context() as context:
+        devices = context.list_devices()
+        if not devices:
+            raise NoDeviceError("no Axelera device/simulator available")
+        chosen = [_select_device(devices, selector, generation) for selector in selectors]
+        boards = {d.name: _board_of(d) for d in chosen}
+        firmware = {d.name: _firmware_of(d) for d in chosen}
+        board_ddr_gib = {d.name: _board_ddr_gib_of(d) for d in chosen}
+        found = sorted({d.hw_generation.name for d in chosen})
+    if len(found) > 1:
+        raise ValueError(f"the selected devices are of different hardware generations {found}")
+    (hardware,) = found
+    return Selection(hardware, boards, firmware, board_ddr_gib)
 
 
 def release_runtime(runtime) -> None:
@@ -380,7 +528,7 @@ class RuntimeModel:
     """Thin wrapper over axelera.runtime that loads and runs the artifact.
 
     The model is type: "graph" (v2 executor): a named graph is invoked via
-    instance._run_graph(graph, inputs, outputs) with all of that graph's inputs
+    instance.run_graph(graph, inputs, outputs) with all of that graph's inputs
     (mapped by position) and a pre-allocated output buffer. A vision encoder has a
     single "encode" graph run once per image and no state across calls; an LLM has
     "prefill" and "decode" over a cache pool the executor persists, which is what
@@ -431,29 +579,34 @@ class RuntimeModel:
             raise RuntimeError("no Axelera device/simulator available")
         # Narrow the default pick to the artifact's own hardware generation, so a mixed
         # fleet does not hand e.g. an OMEGA-built artifact to a EUROPA card just because
-        # it happened to enumerate first (an explicit `device` still overrides this).
-        # pipeline.json is LLM-specific and may be absent (e.g. a vision artifact, which
-        # has no OMEGA/EUROPA split yet) -- fall back to no generation filter rather than
-        # fail a family this class also serves.
-        # An explicit `generation` wins over the artifact's own record, so a caller can steer
-        # a mixed fleet without a rebuild (this is what the chat CLI's --generation exposes).
+        # it happened to enumerate first; an explicit `device` of another generation is refused
+        # by name (`require_generation`). A pipeline.json that predates the `generation` field
+        # was built for Omega (`built_generation`); with none beside model.json there is no
+        # generation to hold the pick to.
+        # An explicit `generation` (the chat CLI's --generation) narrows the default pick in
+        # place of the artifact's own record, but it must match that record where there is one:
+        # `require_generation` refuses a device of any other generation.
+        try:
+            recorded = built_generation(model_json.parent)
+        except (OSError, json.JSONDecodeError):
+            recorded = None
         if generation is None:
-            try:
-                pipeline = json.loads((model_json.parent / "pipeline.json").read_text())
-                generation = pipeline.get("generation")
-            except (OSError, json.JSONDecodeError):
-                pass
+            generation = recorded
         #: The artifact's hardware generation ("OMEGA"/"EUROPA") as recorded in its
-        #: pipeline.json, or the caller's override; None for an artifact that records none.
+        #: pipeline.json, or the caller's override; None for an artifact with no pipeline.json.
         self.generation = generation
         selected = _select_device(devices, device, generation=generation)
+        if recorded is not None:
+            # Against what the artifact was BUILT for: an override steers the pick, it does not
+            # make an Omega binary run on a Europa part.
+            require_generation(selected, recorded, model_json)
         num_sub_devices = self._resolve_width(model_json, num_sub_devices, selected)
         with device_job(selected):
             self.connection = self.ctx.device_connect(
                 device=selected, num_sub_devices=num_sub_devices
             )
-            # Kept, not discarded: reloading the instance is how `reset_state` re-zeros
-            # the cache pool, and that needs the model again.
+            # Kept, not discarded: `reset_state` falls back to reloading the instance
+            # when the in-place reset is unavailable, and that needs the model again.
             self._model = self.ctx.load_model(str(model_json))
             self.instance = self.connection.load_model_instance(self._model)
         self._device = selected
@@ -497,14 +650,29 @@ class RuntimeModel:
         return num_sub_devices
 
     def reset_state(self) -> None:
-        """Re-zero the persistent cache pool (KV + conv + recurrent state) by reloading the instance.
+        """Re-zero the persistent cache pool (KV + conv + recurrent state), in place if possible.
 
         The renderer marks every cache pool ``zero_init`` and the executor memsets it at
         instance load, so a reload is a reset.
         Recurrent and conv state are sequential accumulators, not position-indexed like the KV
         cache, so they must be reset at each new sequence; teacher-forced perplexity scores many
         independent windows and must reset between them or state leaks across.
+
+        The runtime's own `ModelInstance.reset_state` (`axr_reset_model_instance`) re-zeros the
+        pool in place and is tried first: ~11 ms and bit-exact with a fresh instance on a Metis
+        part (qwen3.5-0.8b). The release + reload below is the fallback for a binding without it
+        or a call that fails. On a two-graph artifact that reload cannot allocate and ends in a
+        full reconnect, ~38 s per reset, which made a per-window reset take hours in `axzoo eval`.
         """
+        native = getattr(self.instance, "reset_state", None)
+        if callable(native):
+            try:
+                native()
+                return
+            except Exception as exc:  # noqa: BLE001 - the reload below is the known-good reset
+                logger.warning(
+                    "in-place state reset failed (%s); reloading the instance instead", exc
+                )
         self.instance.release()  # free the device memory pools first, else the reload OOMs
         try:
             self.instance = self.connection.load_model_instance(self._model)
@@ -581,6 +749,10 @@ class RuntimeModel:
         outs = [np.zeros(tuple(o["shape"]), dtype=_NP_DTYPE[o["dtype"]]) for o in graph["outputs"]]
         return ordered, outs
 
+    def input_names(self, graph_name: str) -> list[str]:
+        """The graph's input tensor names, in the order `run` binds them."""
+        return [i["name"] for i in self._spec["graphs"][graph_name]["inputs"]]
+
     def output_names(self, graph_name: str) -> list[str]:
         """The graph's output tensor names, in the order `run` returns them."""
         return [o["name"] for o in self._spec["graphs"][graph_name]["outputs"]]
@@ -594,5 +766,5 @@ class RuntimeModel:
         """
         ordered, outs = self._prepare(graph_name, named_inputs)
         with device_job(self._device):
-            self.instance._run_graph(graph=graph_name, inputs=ordered, outputs=outs)
+            _run_graph_of(self.instance)(graph=graph_name, inputs=ordered, outputs=outs)
         return outs[0] if len(outs) == 1 else outs

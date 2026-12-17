@@ -3,7 +3,7 @@
 """ViT-S/16 (`vit_small_patch16_224.augreg_in21k_ft_in1k`) on the AxScript (ALTO-direct) path.
 
 The same model the zoo already ships on the axgraph backend, brought up as a second backend on
-card MC-201. It reuses the shared vision encoder recipe: no new ALTO kernel, a timm weight source
+the same model card. It reuses the shared vision encoder recipe: no new ALTO kernel, a timm weight source
 (`TimmViTSource`) for the upstream, and the checkpoint's own ImageNet classifier as a host stage
 (`ImageNetHead`).
 
@@ -29,6 +29,9 @@ from ...shared.imagenet_vit import (  # noqa: F401 - the seams the vision driver
 # the one that card already publishes (see axelera_zoo configs/classification/). Deriving it from
 # the timm checkpoint id would mint a second identity for one model.
 MODEL_TAG = "vit_small_patch16_224-imagenet"
+
+# The licence the checkpoint's publisher states (the card's `license`).
+LICENSE = "Apache-2.0"
 
 REPO_ID = "timm/vit_small_patch16_224.augreg_in21k_ft_in1k"
 

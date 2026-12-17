@@ -1,21 +1,26 @@
+---
+title: "Multiple Device Support"
+---
 # Multiple Device Support
 
 ## Overview
 
-This guide explains how to use multiple Metis devices with the low-level `axelera.runtime` Python API. A single `Context` object can manage multiple Metis devices in your system, allowing you to scale throughput by distributing workload across multiple accelerators. If you haven't completed the [Quick Start](axruntime-python-quickstart.md) yet, start there to understand basic device connection and resource management.
+This guide explains how to use multiple Axelera AI devices with the low-level `axelera.runtime` Python API. A single `Context` object can manage multiple devices in your system, allowing you to scale throughput by distributing workload across multiple accelerators. If you haven't completed the [Quick Start](axruntime-python-quickstart.md) yet, start there to understand basic device connection and resource management.
 
 This guide assumes familiarity with the low-level API's connection and model instance management concepts.
 
 **Prerequisites:**
 - Completed [Quick Start](axruntime-python-quickstart.md) and [Basic Usage Tutorial](basic-usage-tutorial.md)
-- Multiple Metis devices in your system (e.g., an Axelera Server 150p card, or two M.2 devices)
-- SDK installed: `source venv/bin/activate`
+- Multiple Axelera AI devices in your system (e.g., an Axelera Server 150p card, a multi-AIPU Europa card, or two M.2 devices)
+- SDK installed: `source venv_<version>/bin/activate`
 
 ---
 
 ## Architecture with Multiple Devices
 
 **Example: 2 Metis devices (8 cores total)**
+
+The examples on this page use 4-core Metis devices. A Europa device has 8 cores, so every per-device count below doubles; read the core count from `DeviceInfo.subdevice_count` rather than hard-coding it.
 
 ```
 System Resources:
@@ -47,8 +52,8 @@ for i, device in enumerate(devices):
 **Example output:**
 ```
 Found 2 device(s)
-  Device 0: metis-0:1:0
-  Device 1: metis-0:3:0
+  Device 0: metis-0-1-0
+  Device 1: metis-0-3-0
 ```
 
 ---
@@ -141,21 +146,21 @@ stage2_connections = [
 ## Common Patterns
 
 ### Pattern: Balanced distribution (recommended)
-```python
+```text
 # 8 cores, 2 devices → 4 cores per device
 Device 0: [Conn 0, 1, 2, 3]
 Device 1: [Conn 4, 5, 6, 7]
 ```
 
 ### Pattern: Cascade with device isolation
-```python
+```text
 # 8 cores, 2 devices → Stage per device
 Device 0: [Stage 1 - all 4 cores]
 Device 1: [Stage 2 - all 4 cores]
 ```
 
 ### Pattern: Model-per-device
-```python
+```text
 # 8 cores, 2 devices, 2 models
 Device 0: [Model A - 4 instances]
 Device 1: [Model B - 4 instances]
@@ -211,7 +216,3 @@ The rest of the code (loading model instances, running inference) remains the sa
 - [Basic Usage Tutorial](basic-usage-tutorial.md) - Understanding connections and model instances
 - [Cascaded Pipelines](cascaded-pipelines.md) - Multi-model applications that can benefit from device isolation
 - [API Reference](../../reference/apis/axruntime-py.md) - Context.list_devices() and device_connect()
-
----
-
-**Last Updated**: 2026-02-11

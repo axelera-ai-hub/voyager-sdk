@@ -26,6 +26,24 @@ def export_linear_quant_params(module: torch.nn.Module) -> dict[str, dict]:
     for name, layer in module.named_modules():
         if not isinstance(layer, QuantLinear):
             continue
+        enc = getattr(layer, "axq_encoded", None)
+        if enc is not None:
+            # AxQLinear subclasses QuantLinear, so it would otherwise be re-quantized here
+            # to W8A8 -- from a weight that is already AxQ, and in the rotated domain. Its
+            # streams come straight from the quantizer instead: the integers the device
+            # ships ARE the ones the torch model was measured with, and re-deriving them
+            # from this weight would not even reproduce them (see axq.fake_quantize_).
+            params[name] = {
+                "axq_q": torch.from_numpy(enc.q),
+                "axq_scale": torch.from_numpy(enc.scale),
+                "axq_code": (
+                    torch.from_numpy(enc.code)
+                    if enc.code is not None
+                    else torch.empty(0, dtype=torch.uint8)
+                ),
+                "axq_fmt": enc.fmt,
+            }
+            continue
         if int(layer.act_observer.num_batches.item()) == 0:
             raise RuntimeError(f"{name}: calibrate before exporting (no activation stats)")
         act_scale, act_zp = layer.act_observer.qparams()
@@ -80,6 +98,26 @@ def export_conv_weights(module: torch.nn.Module) -> dict[str, dict]:
         for name, layer in module.named_modules()
         if isinstance(layer, torch.nn.Conv1d)
     }
+
+
+def conv_taps(conv_params: dict) -> torch.Tensor:
+    """The float taps [channels, 1, K] the calibrated model ran for one exported depthwise conv.
+
+    Every kernel binds these, so a bundle serves each of them whichever conv it exports. A
+    QuantConv1d export gives its fake-quantized weight w_int8 * s_w (qs = 1/s_x and ds = s_x*s_w,
+    so s_w = ds * qs); a full-precision nn.Conv1d export gives its weight.
+    """
+    if "w" in conv_params:
+        w_int = conv_params["w"].detach().to(torch.float32).cpu()
+        ds = conv_params["ds"].detach().to(torch.float32).cpu().reshape(-1)
+        qs = conv_params["qs"].detach().to(torch.float32).cpu().reshape(-1)
+        return w_int * (ds * qs).reshape(-1, 1, 1)
+    if "weight" in conv_params:
+        return conv_params["weight"].detach().to(torch.float32).cpu()
+    raise KeyError(
+        f"a conv export carries 'w', 'qs' and 'ds' (QuantConv1d) or 'weight' (nn.Conv1d); "
+        f"this one has {sorted(conv_params)}"
+    )
 
 
 @torch.no_grad()
@@ -166,6 +204,18 @@ def export_sdpa_quant_params(module: torch.nn.Module) -> dict[str, dict]:
     Q, K, attn_weight and V are zero-pinned (zp = 0), so each is a pure
     multiplicative scale. The QK-smoothing factor is folded into the Q/K scales
     (and cancels in Q·Kᵀ).
+
+    ``v_channel_mean`` is (heads, head_dim), one row per QUERY head -- V arrives at the
+    module already repeat_kv'd, so rows within a KV group are identical and a GQA consumer
+    takes every ``kv_groups``-th row. It feeds axq_sdpa's dropped-mass restoration, which
+    needs it PER HEAD: V's DC vector differs by head and a head-shared mean restores the
+    wrong vector (see the op).
+
+    ``qs_v`` and ``output_dq_scale`` are scalars by default and [head_dim] vectors after
+    modules.enable_per_channel_v. Consumers must cope with both: ``v_cache_qs`` is
+    per-head-dim SHAPED in every kernel and takes the vector directly, but
+    ``sdpa_output_dq_scale`` is one PWORD (float32x64) outside sdpa_flash_europa, so a
+    per-channel export raises in layout.pack rather than silently truncating.
     """
     params: dict[str, dict] = {}
     for name, sdpa in module.named_modules():
@@ -175,19 +225,35 @@ def export_sdpa_quant_params(module: torch.nn.Module) -> dict[str, dict]:
             raise RuntimeError(f"{name}: calibrate before exporting (no SDPA stats)")
         q_scale = sdpa.q_observer.qparams()[0].reshape(())
         k_scale = sdpa.k_observer.qparams()[0].reshape(())
-        w_scale = sdpa.w_observer.qparams()[0].reshape(())
-        v_scale = sdpa.v_observer.qparams()[0].reshape(())  # per-tensor scalar
+        # The GRID the device runs, not the observer's default one: qs_w IS the level
+        # count the kernel quantizes P onto, and denominator_scale is its reciprocal.
+        w_scale = sdpa.w_observer.qparams()[0].reshape(()) * (127.0 / sdpa.p_levels)
+        two_plane = getattr(sdpa, "two_plane_weights", False)
+        if two_plane:
+            # The two-plane grid is fixed: P * 127, whatever the observer saw.
+            w_scale = torch.tensor(1.0 / 127.0)
+        if getattr(sdpa, "v_centred", False):
+            # Refit on the CENTRED tensor. Without this the device would quantize (V - mu)
+            # against a scale fitted for V, using strictly fewer of the levels -- centring
+            # would then be a small pessimisation rather than a win.
+            v_scale = sdpa.v_centred_abs_max / sdpa.v_observer.qmax
+        else:
+            v_scale = sdpa.v_observer.qparams()[0]
+        v_scale = v_scale.reshape(-1) if v_scale.numel() > 1 else v_scale.reshape(())
         params[name] = {
             "qs_q": (1.0 / (sdpa.q_smooth_scale * q_scale)).contiguous(),
             "qs_k": (1.0 / (sdpa.k_smooth_scale * k_scale)).contiguous(),
-            "qs_w": 1.0 / w_scale,
+            "qs_w": torch.tensor(127.0) if two_plane else 1.0 / w_scale,
             "qs_v": 1.0 / v_scale,
+            "v_channel_mean": sdpa.v_channel_mean.contiguous(),
             "scores_dq_scale": q_scale * k_scale,
             "output_dq_scale": w_scale * v_scale,
             "scale": sdpa.scaling,
             "qmin": sdpa.q_observer.qmin,
             "qmax": sdpa.q_observer.qmax,
         }
+        if two_plane:
+            params[name]["two_plane_softmax"] = True
     return params
 
 

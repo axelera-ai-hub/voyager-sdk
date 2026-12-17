@@ -35,11 +35,17 @@ from dataclasses import dataclass, field, replace
 import logging
 import os
 from pathlib import Path
-from time import perf_counter
 
 import numpy as np
 import torch
 
+from ....shared import build_timing
+from ....shared.calibration_data import (
+    DEFAULT_VLM_CALIBRATION_SAMPLES,
+    CalibrationSet,
+    source_of,
+    vlm_calibration_turns,
+)
 from .helpers import (
     DEFAULT_GENERATION,
     DEVICE_NAMES,
@@ -443,50 +449,14 @@ def load_processor(repo_id: str, **image_processor_kwargs):
 # Build
 # --------------------------------------------------------------------------------------
 
-#: The default calibration set: DocVQA (document photographs + real questions about
-#: them). Read one parquet shard at a time, and only as many as the sample count needs.
-DOCVQA = ("lmms-lab-encoder/DocVQA", "DocVQA", "validation")
-
-
-def docvqa_calibration(num_samples: int = 48, *, source=DOCVQA) -> tuple[list, list[str]]:
-    """(images, questions) from DocVQA -- what calibration uses when given nothing else.
-
-    Real (image, question) pairs, because the activation scales should be set from what
-    the deployed model actually sees. Pass your own to :func:`multimodal_calibration`.
-
-    The shards are read directly rather than through ``load_dataset(repo, config)``: that
-    route resolves the corpus through the hub's dataset server, which hangs on this one.
-    A shard is ~900 rows, so any sane calibration set comes out of the first.
-    """
-    from datasets import load_dataset
-    from huggingface_hub import HfFileSystem
-
-    path, name, split = source
-    shards = sorted(HfFileSystem().glob(f"datasets/{path}/{name}/{split}-*.parquet"))
-    if not shards:
-        raise ValueError(f"no {split} shards in {path} ({name})")
-    images, questions = [], []
-    for shard in shards:
-        for row in load_dataset("parquet", data_files=f"hf://{shard}", split="train"):
-            images.append(row["image"])
-            # `question` on DocVQA; `query` on the smaller community mirrors of it.
-            question = row.get("question") or row["query"]
-            questions.append(question["en"] if isinstance(question, dict) else question)
-            if len(images) == num_samples:
-                return images, questions
-    logger.warning(
-        "%s (%s/%s) has only %d samples, %d were asked for",
-        path,
-        name,
-        split,
-        len(images),
-        num_samples,
-    )
-    return images, questions
-
 
 def multimodal_calibration(
-    processor, config: Lfm2VlConfig, images=None, prompts=None, *, num_samples: int = 48
+    processor,
+    config: Lfm2VlConfig,
+    images=None,
+    prompts=None,
+    *,
+    num_samples: int = DEFAULT_VLM_CALIBRATION_SAMPLES,
 ) -> list[dict]:
     """Calibration samples for the joint PTQ pass: real (image, question) pairs.
 
@@ -499,11 +469,18 @@ def multimodal_calibration(
     count by the tile count.
 
     ``images`` may be PIL images, paths, or URLs (fetched through the image cache); omit
-    them and ``num_samples`` DocVQA pairs are used.
+    them and ``num_samples`` pairs from ``shared.calibration_data.vlm_calibration_turns``
+    are used, drawn from every calibration domain.
     """
     if images is None:
-        images, docvqa_prompts = docvqa_calibration(num_samples)
-        prompts = prompts if prompts is not None else docvqa_prompts
+        turns = vlm_calibration_turns(num_samples)
+        samples = multimodal_calibration(
+            processor,
+            config,
+            [turn.image for turn in turns],
+            prompts if prompts is not None else [turn.question for turn in turns],
+        )
+        return CalibrationSet(samples, turns.source)
     samples = []
     for image, prompt in zip(images, prompts):
         item = render(
@@ -532,32 +509,11 @@ from ...calibration import (  # noqa: E402
 
 
 def apply_calibration_method(model, calib_method: str, percentile: float = 99.99) -> int:
-    """Point the VISION tower's affine activation observers at ``calib_method``.
+    """Point ``model``'s VISION tower observers at ``calib_method`` (see
+    `vlm_quant.apply_calibration_method`); the decoder keeps min/max."""
+    from ...vlm_quant import apply_calibration_method as apply
 
-    Percentile clipping is the ViT fix DINOv2's loader already ships (models/dino/model.py).
-    SigLIP2's LayerNorm outputs carry heavy per-channel outliers, and min/max is monotone in
-    sample count, so more calibration data only widens every scale. Measured on the released
-    towers at 512px: device-vs-torch cosine 0.9550 -> 0.9612 (450M, 48 samples) and
-    0.9832 -> 0.9852 (3B, 12 samples); and because tighter ranges give the PWL LUT chains finer
-    resolution over the range they are fit on, the pure-torch LUT error falls with it
-    (0.9856 -> 0.9915 on the 3B).
-
-    ``model.visual`` ONLY, deliberately. The same clip applied to the decoder costs accuracy:
-    on the 450M its logits go from cosine 0.9448 / top-1 0.551 against fp32 to 0.8944 / 0.343.
-    A ViT's activation tails are outliers; an LM head's tails are the answer.
-
-    Returns the number of observers changed (0 for "minmax", which is the toolkit default).
-    """
-    if calib_method == "minmax":
-        return 0
-    from ...quant import set_calibration_method
-
-    visual = getattr(model, "visual", model)
-    n_obs = set_calibration_method(visual, calib_method, percentile=percentile)
-    logger.info(
-        "%s clipping (p=%s) on %d vision activation observers", calib_method, percentile, n_obs
-    )
-    return n_obs
+    return apply(getattr(model, "visual", model), calib_method, percentile)
 
 
 def build_artifacts(
@@ -565,7 +521,8 @@ def build_artifacts(
     out_dir,
     *,
     calibration=None,
-    num_samples: int = 48,
+    calibration_source: str | None = None,
+    num_samples: int = DEFAULT_VLM_CALIBRATION_SAMPLES,
     image_size: int | tuple[int, int] = 512,
     fit_mode: str = "stretch",
     lut_chains: tuple[int, int, int] | None = None,
@@ -574,18 +531,26 @@ def build_artifacts(
     target: str = "device",
     num_cores: int = 1,
     generation: str = DEFAULT_GENERATION,
-    smooth_alpha: float = 0.8,
-    qk_alpha: float = 0.5,
-    calib_method: str = "percentile",
-    percentile: float = 99.99,
+    smooth_alpha: float | None = None,
+    qk_alpha: float | None = None,
+    calib_method: str | None = None,
+    percentile: float | None = None,
     device: str = "cpu",
+    target_control_ir: bool = False,
+    prefill_batch_size: int = 1,
+    decode_batch_size: int = 1,
 ) -> dict:
     """Quantize once, then compile both towers into ``out_dir``.
 
     Returns ``{"vision": dir, "text": dir, "bundle": dir}``.
 
+    ``prefill_batch_size`` / ``decode_batch_size`` are the decoder's batch (the vision tower
+    has none), as ``GenerationConfig`` spells them; both 1 is the batch-1 artifact.
+
     ``calibration`` is a sample list from :func:`multimodal_calibration`; omitted, it is
-    ``num_samples`` DocVQA pairs at this repo's geometry.
+    ``num_samples`` pairs (every calibration domain) at this repo's geometry.
+    ``calibration_source`` names a caller's own set for metadata.json; the default set
+    names itself (the corpora it was read from), and a caller's set with no name records none.
 
     ``image_size`` is the geometry the vision tower is pinned to: a square side, or an
     (height, width) pair. One artifact serves exactly ONE geometry -- the patch count, the
@@ -596,11 +561,10 @@ def build_artifacts(
     ``fit_mode`` ("stretch" | "letterbox") is how non-square pictures are made to fit it;
     it is recorded in the bundle, so inference reproduces the geometry calibration saw.
 
-    ``calib_method`` ("percentile" | "minmax") is how the VISION tower's affine activation
-    observers pick their clip. Percentile (the default, p=99.99) is the ViT-standard fix for
-    the heavy per-channel outliers SigLIP2's LayerNorms produce; "minmax" restores the old
-    behaviour and is monotone in ``num_samples``, so it gets worse as calibration grows. The
-    decoder stays on min/max either way -- percentile clipping measurably hurts its logits.
+    ``calib_method`` ("percentile" | "minmax") and ``percentile`` override how the VISION
+    tower's affine activation observers pick their clip; None takes the family's declared
+    recipe (`lfm2vl.QUANT_RECIPE`: percentile, p=99.99). The decoder stays on min/max either
+    way. ``smooth_alpha`` / ``qk_alpha`` None likewise take the recipe's (0.8 / 0.5).
 
     ``lut_chains`` is (sdpa, gelu, norm): how many hardware LUTs each nonlinearity's
     additive chain gets on device. It has to be set before the reference is built -- the
@@ -624,13 +588,42 @@ def build_artifacts(
     """
     from ...generate import GenerationConfig, build_quantized_model
     from ...implementation import get_implementation
-    from .lfm2vl import Lfm2VlForConditionalGeneration, quantize_model
+    from ...vlm_quant import calibrate_and_quantize, resolve
+    from .lfm2vl import QUANT_RECIPE, Lfm2VlForConditionalGeneration
     from .vision_impl import build_vision_graph
 
     out_dir = Path(out_dir)
     calib_device = calibration_device(device)
     if fit_mode not in ("letterbox", "stretch"):
         raise ValueError(f"fit_mode must be 'letterbox' or 'stretch', not {fit_mode!r}")
+    # Before the checkpoint load: the config refuses a batch pair the decoder cannot compile,
+    # and the calibration after this is most of a build.
+    text_config = GenerationConfig(
+        implementation="lfm2vl-metis-opt",
+        repo_id=repo_id,
+        artifact_dir=out_dir / "text",
+        context_len=context_len,
+        chunk_len=chunk_len,
+        # A chunked batch-1 build carries BOTH prefill graphs (the chunk-sized one and a
+        # full-context one), so the host can pick whichever is cheaper for the prompt in
+        # front of it. Costs two more codegen units; buys a guarantee that a chunked
+        # artifact is never slower than a plain one. See text_impl.plan_prefill. No batch
+        # path runs it (a uniform batch always chunks, a split one prefills through
+        # `prefill_slot{r}`), and at the decode batch it would be an N-row full-context
+        # prefill, so a batched build leaves it out.
+        phases=(
+            ("prefill", FULL_PREFILL_GRAPH, "decode")
+            if chunk_len and (prefill_batch_size, decode_batch_size) == (1, 1)
+            else ("prefill", "decode")
+        ),
+        num_cores=num_cores,
+        generation=supported_generation(generation),
+        target=target,
+        device="cpu",  # the reference is back on the host by the time it compiles
+        target_control_ir=target_control_ir,
+        prefill_batch_size=prefill_batch_size,
+        decode_batch_size=decode_batch_size,
+    )
 
     # Said BEFORE the work, not after it: an artifact carries its generation into its ELF and
     # the runtime refuses a mismatch, so a build for the part this machine does not have is
@@ -664,6 +657,7 @@ def build_artifacts(
         calibration = multimodal_calibration(
             load_processor(repo_id), model.config, num_samples=num_samples
         )
+    calibration_source = source_of(calibration, calibration_source)
     require_vision_samples(calibration, "patches", "lfm2vl.pipeline.multimodal_calibration")
     calibration = [to_device(sample, calib_device) for sample in calibration]
     logger.info(
@@ -671,70 +665,46 @@ def build_artifacts(
     )
     # Timed and announced: on a CPU host this is most of the build, and in silence there
     # is no telling a slow calibration from a hung one.
-    started = perf_counter()
-    # Percentile clipping of the VISION tower's affine activation observers -- the ViT fix
-    # DINOv2's loader already ships (models/dino/model.py). SigLIP2's LayerNorm outputs carry
-    # heavy per-channel outliers, and min/max is monotone in sample count, so more calibration
-    # data only widens every scale. Measured on the released towers at 512px: device-vs-torch
-    # cosine 0.9550 -> 0.9612 (450M, 48 samples) and 0.9832 -> 0.9852 (3B, 12 samples), and
-    # because tighter ranges give the PWL LUT chains finer resolution over the range they are
-    # fit on, the pure-torch LUT error falls with it (0.9856 -> 0.9915 on the 3B).
-    #
-    # model.visual ONLY, deliberately. The same clip applied to the decoder costs accuracy:
-    # on the 450M its logits go from cosine 0.9448 / top-1 0.551 against fp32 to 0.8944 / 0.343.
-    # A ViT's activation tails are outliers; an LM head's tails are the answer.
-    apply_calibration_method(model, calib_method, percentile)
-    quantize_model(model, calibration, smooth_alpha=smooth_alpha, qk_alpha=qk_alpha)
-    logger.info("quantized in %.0fs; fitting LUT ranges", perf_counter() - started)
-    from ...quant import record_lut_ranges
-
-    lut_started = perf_counter()
-    record_lut_ranges(model, calibration)
-    logger.info(
-        "calibration done in %.0fs (quantize %.0fs + LUT ranges %.0fs); compiling",
-        perf_counter() - started,
-        lut_started - started,
-        perf_counter() - lut_started,
+    # The family's quantization is declared in `lfm2vl.QUANT_RECIPE`; the step is shared.
+    calibrate_and_quantize(
+        model,
+        calibration,
+        resolve(
+            QUANT_RECIPE,
+            calib_method=calib_method,
+            percentile=percentile,
+            smooth_alpha=smooth_alpha,
+            qk_alpha=qk_alpha,
+        ),
     )
     # Export and the vision binder go through numpy, so come home before either.
     model.to("cpu")
 
     bundle = build_quantized_model("lfm2vl", model)
     bundle.save(out_dir / "quantized_model")
-    text_config = GenerationConfig(
-        implementation="lfm2vl-metis-opt",
-        repo_id=repo_id,
-        artifact_dir=out_dir / "text",
-        context_len=context_len,
-        chunk_len=chunk_len,
-        # A chunked build carries BOTH prefill graphs -- the chunk-sized one and a
-        # full-context one -- so the host can pick whichever is cheaper for the prompt in
-        # front of it. Costs two more codegen units; buys a guarantee that a chunked
-        # artifact is never slower than a plain one. See text_impl.plan_prefill.
-        phases=(("prefill", FULL_PREFILL_GRAPH, "decode") if chunk_len else ("prefill", "decode")),
-        num_cores=num_cores,
-        generation=supported_generation(generation),
-        target=target,
-        device="cpu",  # the reference is back on the host by now
-    )
-    text_dir = get_implementation("lfm2vl-metis-opt").compile(bundle, text_config)
+    with build_timing.compiling():
+        text_dir = get_implementation("lfm2vl-metis-opt").compile(bundle, text_config)
 
-    from axelera.compiler.alto.compiler.config import Target
+        from axelera.compiler.alto.compiler.config import Target
 
-    vision_dir, _ = build_vision_graph(
-        model.visual,
-        out_dir / "vision",
-        target=Target.DEVICE if target == "device" else Target.AICORE_SIM,
-        cores=num_cores,
-        generation=generation,
-    )
+        vision_dir, _ = build_vision_graph(
+            model.visual,
+            out_dir / "vision",
+            target=Target.DEVICE if target == "device" else Target.AICORE_SIM,
+            cores=num_cores,
+            generation=generation,
+            target_control_ir=target_control_ir,
+        )
     # Last, so a half-built directory is not mistaken for a loadable one.
     save_hf_metadata(out_dir, repo_id, model.config.vision)
-    return {
+    built = {
         "vision": Path(vision_dir),
         "text": Path(text_dir),
         "bundle": out_dir / "quantized_model",
     }
+    if calibration_source is not None:
+        built["calibration_source"] = calibration_source
+    return built
 
 
 # --------------------------------------------------------------------------------------
@@ -861,9 +831,11 @@ def graph_cores(model_json) -> int:
     """
     import json
 
+    from ....shared.runtime import graph_invocations
+
     spec = json.loads(Path(model_json).read_text())
-    graphs = spec.get("graphs", {}).values()
-    return max((len(g.get("call_graphs", [])) for g in graphs), default=1) or 1
+    graphs = (spec.get("graphs") or {}).values()
+    return max((len(graph_invocations(g)) for g in graphs), default=1) or 1
 
 
 def image_token_cost(config: Lfm2VlConfig, rows: int = 1, cols: int = 1) -> int:
@@ -890,14 +862,13 @@ class Lfm2VlPipeline:
 
         from ...generate import RuntimeModel
         from ...implementation import get_implementation
-        from .vision_impl import Lfm2VlVisionDevice
 
         text_dir = Path(artifacts["text"])
         self.repo_id = repo_id
         # The artifact's own processor: the chat template and patch geometry it was
         # calibrated and compiled against, loadable with no hub and no network. The repo
         # id is the fallback and the override.
-        self.processor = load_processor(hf_metadata_dir(text_dir.parent) or repo_id)
+        self.processor = self._load_processor(hf_metadata_dir(text_dir.parent) or repo_id)
         self.tokenizer = getattr(self.processor, "tokenizer", self.processor)
         self.pipeline = json.loads((text_dir / "pipeline.json").read_text())
         self.host_params = dict(np.load(text_dir / self.pipeline["host_params"]))
@@ -921,13 +892,16 @@ class Lfm2VlPipeline:
         # `axdevice --reload-firmware` -- so the larger of the two is what is asked for.
         vision_json = Path(artifacts["vision"]) / "model.json"
         self._cores = max(graph_cores(text_dir / "model.json"), graph_cores(vision_json))
+        # Resolved before the card is claimed, so an import error surfaces as itself rather
+        # than as the out-of-memory refusal below.
+        vision_cls = self._vision_device_cls()
         self.text_runtime = RuntimeModel(
             text_dir / "model.json", num_sub_devices=self._cores, device=device
         )
         # Both towers share that one connection: a second Context would claim the
         # sub-devices again and fail.
         try:
-            self.vision = Lfm2VlVisionDevice.load(
+            self.vision = vision_cls.load(
                 artifacts["vision"], share_from=self.text_runtime, generation=self.generation
             )
         except Exception as refusal:
@@ -944,7 +918,21 @@ class Lfm2VlPipeline:
         # The model config travels with the quantized bundle (written next to the towers).
         bundle_dir = Path(artifacts.get("bundle", text_dir.parent / "quantized_model"))
         manifest = json.loads((bundle_dir / "quantized_model.json").read_text())
-        self.config = Lfm2VlConfig(**manifest["config"])
+        self.config = self._config_cls()(**manifest["config"])
+
+    # The three family-specific pieces of a load; a family sharing this pipeline overrides
+    # them rather than the constructor.
+
+    def _load_processor(self, source):
+        return load_processor(source)
+
+    def _vision_device_cls(self):
+        from .vision_impl import Lfm2VlVisionDevice
+
+        return Lfm2VlVisionDevice
+
+    def _config_cls(self):
+        return Lfm2VlConfig
 
     @property
     def context_len(self) -> int:
@@ -1017,35 +1005,36 @@ class Lfm2VlPipeline:
     def _drive(self, generate, prompt: Lfm2VlPrompt, config):
         """Run one of the implementation's generators with the prompt context set.
 
-        The prefill graph is chosen here, per prompt: a chunked artifact carries a
-        full-context graph too, and which one wins depends on the length (see
-        text_impl.plan_prefill). The choice has to reach the config as well, since the
-        shared decode loop reads ``chunk_len`` from it.
+        Which prefill graph to take is planned once, by the decode loop (`select_prefill`):
+        a chunked artifact carries a full-context graph too, and which one wins depends on
+        the length (see text_impl.plan_prefill).
+
+        This drives ONE request (``set_prompt``): it goes in as a batch of one and lane 0 is
+        unwrapped back out (a batch of requests goes through ``vlm_batch.drive_rows`` and
+        ``set_row_prompts`` instead), keeping :meth:`stream` /
+        :meth:`stream_token_ids` the one-sequence generators their callers expect. A
+        finished lane reports None.
         """
-        config = config or self.default_config()
-        chunk_len = self.impl.select_prefill(
-            len(prompt.input_ids),
-            self.chunk_len,
-            self.context_len,
-            self.text_runtime.graph_names,
-        )
-        config = replace(config, chunk_len=chunk_len)
+        config = replace(config or self.default_config(), chunk_len=self.chunk_len)
         self.impl.set_prompt(prompt)
         try:
-            yield from generate(
+            for step in generate(
                 self.text_runtime,
                 self.tokenizer,
-                [int(t) for t in prompt.input_ids],
+                [[int(t) for t in prompt.input_ids]],
                 config,
                 host_params=self.host_params,
-            )
+            ):
+                if step[0] is None:
+                    break
+                yield step[0]
         finally:
             self.impl.set_prompt(None)
 
     def stream(self, prompt: Lfm2VlPrompt, config=None):
         """Drive the decoder over a prepared prompt, yielding cumulative text."""
-        yield from self._drive(self.impl.generate, prompt, config)
+        yield from self._drive(self.impl.generate_batch, prompt, config)
 
     def stream_token_ids(self, prompt: Lfm2VlPrompt, config=None):
         """The token-id form of :meth:`stream` (what the benchmark times)."""
-        yield from self._drive(self.impl.generate_token_ids, prompt, config)
+        yield from self._drive(self.impl.generate_batch_token_ids, prompt, config)

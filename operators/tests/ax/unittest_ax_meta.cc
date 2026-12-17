@@ -11,6 +11,7 @@
 #include "AxMeta.hpp"
 #include "AxMetaClassification.hpp"
 #include "AxMetaObjectDetection.hpp"
+#include "AxMetaTracker.hpp"
 #include "GstAxMeta.hpp"
 
 TEST(ax_meta_base, insert_submeta)
@@ -126,4 +127,23 @@ TEST(gst_ax_meta, free_submeta_handles_model_without_submetas)
 
   free_submeta(&all_models);
   gst_buffer_unref(buffer);
+}
+
+TEST(ax_meta_tracker, extern_meta_carries_merged_ids_only_when_there_are_some)
+{
+  const auto find_merged = [](const AxMetaTracker &meta) {
+    for (const auto &m : meta.get_extern_meta()) {
+      if (std::string(m.subtype) == "merged_from") {
+        return std::vector<int>(reinterpret_cast<const int *>(m.meta),
+            reinterpret_cast<const int *>(m.meta + m.meta_size));
+      }
+    }
+    return std::vector<int>{ -1 };
+  };
+
+  AxMetaTracker meta;
+  EXPECT_EQ(find_merged(meta), std::vector<int>{ -1 });
+
+  meta.merged_from = { 7, 3, 7, 4 }; // track 7 replaced tracks 3 and 4
+  EXPECT_EQ(find_merged(meta), (std::vector<int>{ 7, 3, 7, 4 }));
 }

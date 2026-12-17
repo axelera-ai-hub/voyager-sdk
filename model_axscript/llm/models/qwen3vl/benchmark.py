@@ -21,15 +21,17 @@ Two things get measured, because they are different questions:
 
     python -m model_axscript.llm.models.qwen3vl.benchmark --artifact-dir ... --vision-only --iters 20
 
-  * **the synthetic sweep** (`--prompt-tokens`) -- a prompt of exactly N filler tokens
-    into the compiled context, with the answer length pinned, plus the repeated vision
-    dispatch. That is the one path that answers all four spec-sheet figures in a single
-    load of the artifact, and it prints them as a `headline` block:
+  * **the synthetic sweep** (`--prompt-tokens` at the vlm door): a text prompt of exactly
+    N filler tokens into the compiled context, with the answer length pinned, plus the
+    repeated vision dispatch. The prompt holds no picture, so N is every position the
+    decoder prefills. A comma list times each size; no other vision-language benchmark
+    takes a list. That is the one path that answers all four spec-sheet figures in a
+    single load of the artifact, and it prints them as a `headline` block:
 
         ViT latency at batch 1 | ViT FPS | LLM TTFT @Nk of Mk | LLM decode tok/s @Nk of Mk
 
-    python -m model_axscript.llm.models.qwen3vl.benchmark --artifact-dir build/benchmark_qwen3vl-2b \\
-        --prompt-tokens 1024 --max-new-tokens 64
+    python -m model_axscript.vlm benchmark qwen3-vl-2b-instruct \\
+        --prompt-tokens 1024,2048 --max-new-tokens 64
 
 With no --image a synthetic grey frame is used, so the vision numbers are available
 without a dataset. Generation is greedy, so a repeat run is comparable.
@@ -46,11 +48,12 @@ from time import perf_counter
 
 import numpy as np
 
+from ...shared import vl_benchmark as bench
+from ...shared.benchmark_size import size_refusal
+from ...shared.vl_benchmark import PROMPT as _DEFAULT_PROMPT
 from .pipeline import Qwen3VLPipeline, add_artifact_args, load_image
 
 logger = logging.getLogger(__name__)
-
-_DEFAULT_PROMPT = "Describe this image in detail."
 
 
 def synthetic_image(config):
@@ -113,41 +116,10 @@ _FILLER = (
 )
 
 
-def _answer(model, inputs, generated) -> str:
-    """The generated text alone, with the prompt's own tokens sliced off the front.
-
-    Best-effort: this is evidence a reader compares between reports, and a decoder that
-    cannot be read back is not a reason to lose a whole perf row, so a failure here returns
-    nothing and `perf_row` then writes no request at all rather than a partial one.
-    """
-    try:
-        prompt_len = inputs["input_ids"].shape[1]
-        return model.pipeline.processor.batch_decode(
-            generated[:, prompt_len:], skip_special_tokens=True
-        )[0]
-    except Exception:  # noqa: BLE001 - see the docstring
-        logger.warning("could not decode the benchmark answer", exc_info=True)
-        return None
-
-
 def measure_for_report(
     model, *, max_new_tokens: int, vision_iters: int, prompt: str = _DEFAULT_PROMPT, image=None
 ) -> dict:
-    """Both towers timed for `axzoo report`, in the shape its perf writer files a row from.
-
-    The report needs ONE shape from every VLM family. Each family times itself through its
-    own API -- this seam exists because the writer used to name THIS family's functions
-    directly and could therefore measure only this family: the others reached it and died on
-    a vocabulary mismatch (an unregistered `ax_lfm2_vl` model type, then a KeyError on the
-    `image_grid_thw` only this family's processor emits), recorded as a FAILED row against
-    the MODEL for what was a property of the harness.
-
-    So the family-specific half lives here, beside the functions it calls, and the writer
-    holds no family's vocabulary. `prompt` is passed in rather than defaulted per family:
-    two families answering different questions are not comparable rows.
-    """
-    import dataclasses
-
+    """Both towers timed for `axzoo report`, in the shape `bench.report_measurement` sets."""
     # Deferred like `main`'s: the run CLI imports this module, so a module-scope import back
     # into it is a cycle.
     from .qwen3vl_run import build_inputs
@@ -160,38 +132,51 @@ def measure_for_report(
         image if image is not None else synthetic_image(model.pipeline.config)
     )
     vision = benchmark_vision(model.pipeline, image, vision_iters)
-
-    inputs = build_inputs(model, prompt, images=[image])
-    # One warmup request: the first prefill and first decode step on a fresh instance pay
-    # kernel setup no second request sees. Two tokens primes both graphs, and the timed run
-    # prefills from position 0 again, so it cannot change what the measurement answers.
-    model.generate(**inputs.to(model.device), max_new_tokens=2, do_sample=False)
-    model.history.clear()  # a warmup is not a run; keep it out of the averages
-    # Greedy: a benchmark that samples is not comparable with itself.
-    generated = model.generate(
-        **inputs.to(model.device), max_new_tokens=max_new_tokens, do_sample=False
+    inputs = build_inputs(model, prompt, images=[image]).to(model.device)
+    generated = bench.timed_request(model, inputs, max_new_tokens)
+    return bench.report_measurement(
+        model.stats,
+        prompt=prompt,
+        response=bench.answer_text(model.pipeline.processor, inputs, generated),
+        repo_id=model.pipeline.repo_id,
+        context_len=model.context_len,
+        generation=model.pipeline.generation,
+        cores=model.num_cores,
+        image_size=list(model.pipeline.config.vision.image_shape),
+        load_s=model.load_s,
+        vision=vision,
     )
-    stats = model.stats
+
+
+def prepare_row(model, prompt: str, image):
+    """One request (a picture and a question) ready for a batched decoder, `vlm_batch`'s seam.
+
+    The request `measure_for_report` times at batch 1, prepared the way the HF shim's prefill
+    prepares it: the picture fitted to the compiled geometry, the processor's ids, patches and
+    grids, then the pipeline's own `prepare_inputs` (the batch-1 tower, the MRoPE tables, the
+    DeepStack maps), timed as the shim times its vision. The batch is the decoder's alone.
+    """
+    from ...vlm_batch import PreparedRow
+    from .qwen3vl_run import build_inputs
+
+    inputs = build_inputs(model, prompt, images=[model.fit_images(image)])
+    vision_inputs = model._vision_inputs(inputs["input_ids"][0], dict(inputs))
+    started = perf_counter()
+    context = model.pipeline.prepare_inputs(vision_inputs)
+    vision_s = perf_counter() - started
+    ids = [int(t) for t in np.asarray(context.input_ids).reshape(-1)]
+    return PreparedRow(ids=ids, context=context, vision_s=vision_s)
+
+
+def batch_handles(model) -> dict:
+    """The decoder pieces `vlm_batch.drive_rows` drives, off a loaded artifact."""
+    pipeline = model.pipeline
     return {
-        "prompt": prompt,
-        "response": _answer(model, inputs, generated),
-        "repo_id": model.pipeline.repo_id,
+        "impl": pipeline.impl,
+        "runtime": pipeline.text_runtime,
+        "tokenizer": pipeline.tokenizer,
+        "host_params": pipeline.host_params,
         "context_len": model.context_len,
-        "generation": model.pipeline.generation,
-        "cores": model.num_cores,
-        "image_size": list(model.pipeline.config.vision.image_shape),
-        "load_s": model.load_s,
-        "vision": vision,
-        "request": {
-            "prompt_tokens": stats.prompt_tokens,
-            "prefill_ms": stats.prefill_s * 1e3,
-            "ttft_ms": stats.ttft_s * 1e3,
-            "generated": stats.generated_tokens,
-            "decode_tok_s": stats.decode_tok_s,
-            "ms_per_token": stats.ms_per_token,
-            "end_to_end_tok_s": stats.end_to_end_tok_s,
-        },
-        "stats": dataclasses.asdict(stats),
     }
 
 
@@ -217,13 +202,9 @@ def benchmark_prompt_length(model, prompt_tokens: int, max_new_tokens: int) -> d
     `min_new_tokens` pins the decode step count: the filler is not a question, so an
     unpinned run stops wherever it likes and the per-token figures lose their sample size.
     """
-    room = model.context_len - prompt_tokens
-    if max_new_tokens > room:
-        raise ValueError(
-            f"{prompt_tokens} prompt + {max_new_tokens} answer exceeds the artifact's "
-            f"{model.context_len}-token context; at this prompt length the answer can be "
-            f"at most {room} tokens"
-        )
+    refused = size_refusal(prompt_tokens, max_new_tokens, model.context_len, ignore_eos=True)
+    if refused:
+        raise ValueError(refused)
     import torch
 
     ids = synthetic_ids(model, prompt_tokens)
@@ -274,12 +255,13 @@ def benchmark_lengths(model, lengths, max_new_tokens: int, warmup: bool = True) 
     return [benchmark_prompt_length(model, length, max_new_tokens) for length in lengths]
 
 
-def _report_lengths(rows: list[dict], context_len: int) -> None:
+def _report_lengths(rows: list[dict], context_len: int, chunk_len: int | None = None) -> None:
     """The sweep as a table, one line per prompt length.
 
-    `prefill` sits next to `prompt` on purpose: the prefill graph ingests the whole
+    `prefill` sits next to `prompt` on purpose. An unchunked prefill graph ingests the whole
     compiled context whatever the prompt's length, so that column stays flat while the
-    prompt grows tenfold.
+    prompt grows tenfold; a chunked one ingests whole chunks, so it steps up one chunk at a
+    time.
     """
     print(f"\nsynthetic prompts, greedy, into a {context_len}-token context")
     print(
@@ -297,11 +279,29 @@ def _report_lengths(rows: list[dict], context_len: int) -> None:
         first, last = rows[0], rows[-1]
         growth = last["prompt_tokens"] / max(first["prompt_tokens"], 1)
         change = last["prefill_ms"] / max(first["prefill_ms"], 1e-9)
-        print(
-            f"\n  {growth:.0f}x the prompt cost {change:.2f}x the prefill: the graph is "
-            f"compiled for {context_len} positions and the prompt is padded up to it, so "
-            "TTFT is a property of the artifact, not of the prompt."
-        )
+        if chunk_len:
+            why = (
+                f"the prompt is ingested in {chunk_len}-token chunks, the last one padded, so "
+                "TTFT grows a chunk at a time with the prompt."
+            )
+        else:
+            why = (
+                f"the graph is compiled for {context_len} positions and the prompt is padded "
+                "up to it, so TTFT is a property of the artifact, not of the prompt."
+            )
+        print(f"\n  {growth:.0f}x the prompt cost {change:.2f}x the prefill: {why}")
+    if chunk_len:
+        # Every chunk attends the full cache, so one costs about as much as a sixth of the
+        # whole-context prefill (measured on the 2B at 2048: ~207 ms against ~1320 ms). Past
+        # about three quarters of the context in chunks, the chunked build is the SLOWER one.
+        crossover = context_len // chunk_len * 3 // 4
+        long_rows = [r for r in rows if -(-r["prompt_tokens"] // chunk_len) > crossover]
+        if long_rows:
+            print(
+                f"\n  note: {len(long_rows)} prompt(s) needed more than {crossover} "
+                f"{chunk_len}-token chunks; past that a chunked prefill is expected to be "
+                "slower than one whole-context prefill (rebuild with --chunk-len 0 to compare)."
+            )
 
 
 def _kilo(tokens: int) -> str:
@@ -345,30 +345,25 @@ def _parser() -> argparse.ArgumentParser:
         help="frame to encode -- a path or an http(s) URL (default: synthetic grey)",
     )
     parser.add_argument("--prompt", default=_DEFAULT_PROMPT)
-    parser.add_argument("--max-new-tokens", type=int, default=64)
-    parser.add_argument("--iters", type=int, default=10, help="vision-tower repetitions")
+    bench.add_run_args(parser, max_new_tokens=64)
     parser.add_argument(
         "--no-warmup",
         action="store_true",
         help="time the first generation cold, one-time kernel setup included",
     )
-    parser.add_argument(
-        "--prompt-tokens",
-        default=None,
-        metavar="N[,N...]",
-        help="synthetic text prompt(s) of exactly N tokens -- the decode rate at a given "
-        "context occupancy, e.g. --prompt-tokens 1024 on a 4096-token artifact for "
-        "\"tok/s @1k of 4k\". A comma-separated list sweeps them in one run.",
-    )
-    parser.add_argument("--vision-only", action="store_true")
-    parser.add_argument("--text-only", action="store_true", help="decoder without an image")
     parser.add_argument("--json", action="store_true", help="emit the raw results as JSON")
     return parser
 
 
-def main(argv=None) -> int:
+def main(argv=None, *, prompt_tokens: tuple[int, ...] | None = None) -> int:
+    """`prompt_tokens`: the sizes the door parsed from `--prompt-tokens`, swept in one run."""
     args = _parser().parse_args(argv)
     logging.basicConfig(level=args.log_level, format="%(asctime)s %(levelname)s %(message)s")
+    bench.refuse_an_untimed_size(prompt_tokens, "--vision-only", args.vision_only)
+    default = not bench.typed(argv, "--max-new-tokens")
+    context_len = bench.compiled_context(args.artifact_dir) if prompt_tokens else None
+    if context_len is not None:  # every size, before the load and the vision timing
+        bench.refuse_sizes(prompt_tokens, args.max_new_tokens, context_len, default_answer=default)
 
     from .hf_model import AxQwen3VLForConditionalGeneration
     from .qwen3vl_run import build_inputs, print_performance
@@ -382,8 +377,11 @@ def main(argv=None) -> int:
     # A synthetic sweep is a decoder measurement: no picture, exact prompt lengths, a
     # pinned answer length. It answers "tok/s at N of the compiled context", which the
     # single-prompt path below cannot, its length being whatever the question tokenizes to.
-    if args.prompt_tokens:
-        lengths = [int(n) for n in str(args.prompt_tokens).split(",") if n.strip()]
+    if prompt_tokens:
+        bench.refuse_sizes(
+            prompt_tokens, args.max_new_tokens, model.context_len, default_answer=default
+        )
+        lengths = list(prompt_tokens)
         results = {
             "repo_id": model.pipeline.repo_id,
             "context_len": model.context_len,
@@ -411,7 +409,9 @@ def main(argv=None) -> int:
                 f"model: {results['repo_id']}  ({results['generation']}, "
                 f"context_len {results['context_len']}, {results['cores']} core(s))"
             )
-            _report_lengths(results["lengths"], model.context_len)
+            _report_lengths(
+                results["lengths"], model.context_len, getattr(model.pipeline, "chunk_len", None)
+            )
             _report_headline(results, model.context_len)
         return 0
 
@@ -432,18 +432,13 @@ def main(argv=None) -> int:
     if image is not None:
         results["vision"] = benchmark_vision(model.pipeline, image, args.iters)
     if not args.vision_only:
-        inputs = build_inputs(model, args.prompt, images=[image] if image is not None else None)
-        if not args.no_warmup:
-            # As evaluation.benchmark does for the other models: the first prefill and
-            # first decode step on a fresh instance pay one-time kernel setup that no
-            # second prompt sees. Two tokens primes both graphs; the timed run prefills
-            # from position 0 again, so the warmup cannot change what it answers.
-            model.generate(**inputs.to(model.device), max_new_tokens=2, do_sample=False)
-            model.history.clear()  # the warmup is not a run; keep it out of the averages
-        # Greedy: a benchmark that samples is not comparable with itself.
-        model.generate(
-            **inputs.to(model.device), max_new_tokens=args.max_new_tokens, do_sample=False
-        )
+        inputs = build_inputs(
+            model, args.prompt, images=[image] if image is not None else None
+        ).to(model.device)
+        if args.no_warmup:
+            model.generate(**inputs, max_new_tokens=args.max_new_tokens, do_sample=False)
+        else:
+            bench.timed_request(model, inputs, args.max_new_tokens)
         results["stats"] = dataclasses.asdict(model.stats)
         results["derived"] = {f"{s}.{m}": v for s, m, v in model.stats.rows()}
 

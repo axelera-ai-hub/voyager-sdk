@@ -30,9 +30,9 @@
     dmabuf_outputs: true
     num_children: 0
     preprocess0_lib: libtransform_resize_cl.so
-    preprocess0_options: width:840;height:840;padding:114;letterbox:1;scale_up:1;to_tensor:1;mean:0.407843,0.458824,0.482353;std:0.003922,0.003922,0.003922;quant_scale:0.01863;quant_zeropoint:-14;format:bgra
-    preprocess1_lib: libtransform_padding.so
-    preprocess1_options: padding:0,0,3,3,3,5,0,0;fill:-14
+    preprocess0_options: width:840;height:840;padding:114;letterbox:1;scale_up:1;to_tensor:1;mean:0.407843,0.458824,0.482353;std:0.003922,0.003922,0.003922;quant_scale:0.01863;quant_zeropoint:-14;format:bgra;aipu_padding:3,3,3,5;aipu_fill:242
+    preprocess1_lib: libtransform_tomodelinput.so
+    preprocess1_options: ''
     postprocess0_lib: libdecode_retinaface.so
     postprocess0_options: meta_key:detections;width:840;height:840;padding:0,0,0,0,0,0,0,56|0,0,0,0,0,0,0,56|0,0,0,0,0,0,0,56|0,0,0,0,0,0,0,60|0,0,0,0,0,0,0,60|0,0,0,0,0,0,0,60|0,0,0,0,0,0,0,44|0,0,0,0,0,0,0,44|0,0,0,0,0,0,0,44;scales:0.9,0.9,0.9,0.9,0.9,0.9,0.9,0.9;zero_points:0,0,0,0,0,0,0,0;transpose:1;confidence_threshold:0.4;steps:8,16,32;min_sizes:16,32|64,128|256,512;variances:0.1,0.2;clip:0;scale_up:1;decoder_name:FaceLandmarkLocalizationMeta;
     postprocess0_mode: read
@@ -67,9 +67,9 @@
     preprocess2_lib: libtransform_centrecropextra.so
     preprocess2_options: scale_width:192;scale_height:192;crop_width:160;crop_height:160
     preprocess3_lib: libtransform_resize_cl.so
-    preprocess3_options: width:160;height:160;to_tensor:1;mean:0.5,0.5,0.5,0.5;std:0.501961,0.501961,0.501961,0.501961;quant_scale:0.00787353515625;quant_zeropoint:-1.0;interpolation:2
-    preprocess4_lib: libtransform_padding.so
-    preprocess4_options: padding:0,0,0,0,0,0,0,0;fill:-1
+    preprocess3_options: width:160;height:160;to_tensor:1;mean:0.5,0.5,0.5,0.5;std:0.501961,0.501961,0.501961,0.501961;quant_scale:0.00787353515625;quant_zeropoint:-1.0;interpolation:2;aipu_padding:0,0,0,0;aipu_fill:255
+    preprocess4_lib: libtransform_tomodelinput.so
+    preprocess4_options: ''
     postprocess0_lib: libtransform_paddingdequantize.so
     postprocess0_options: padding:0,0,0,0,0,0,0,0;dequant_scale:0.01970456913113594;dequant_zeropoint:3;transpose:1;dequant_lut:1
     postprocess1_lib: libdecode_facenet.so

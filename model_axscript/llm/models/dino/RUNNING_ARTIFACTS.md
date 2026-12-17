@@ -7,7 +7,7 @@ transformer blocks + final LayerNorm, all on device).
 
 ## What you have
 
-A build dir, e.g. `dinov2-base-<hash>/`, containing:
+A build dir, e.g., `dinov2-base-<hash>/`, containing:
 - `model.json` — the graph spec (input/output names, dtypes, shapes). One graph: `encode`.
 - `dinov2.elf`, `_embed/ _block/ _finalnorm/`, `outlined_weights__graph_input/` — the compiled
   kernels + baked int8 weights (loaded automatically via `model.json`).
@@ -107,7 +107,7 @@ try:
     ordered = [np.ascontiguousarray(named[i["name"]], dtype=_NP[i["dtype"]]) for i in g["inputs"]]
     o = g["outputs"][0]
     out = np.zeros(tuple(o["shape"]), dtype=_NP[o["dtype"]])   # (1,320,12,64) float32
-    inst._run_graph(graph="encode", inputs=ordered, outputs=[out])
+    inst.run_graph(graph="encode", inputs=ordered, outputs=[out])
 
     # reshape (1,seq_pad,hidden) and drop padding -> HF last_hidden_state
     hidden = out.reshape(1, meta["seq_pad"], meta["hidden"])[:, : meta["seq_real"]]  # (1,257,768)
@@ -153,5 +153,5 @@ pixel_values = np.transpose(x, (2,0,1))[None]              # (1,3,224,224)
   before this change used a `(1,H,W,1,64)` zero-padded-conv layout — rebuild if in doubt.
 - All compute is on device; the host does only preprocess → im2col/int8 quantize → run → slice.
 - Inputs must be C-contiguous and the exact dtype from `model.json` (the script casts them).
-- The output is pre-allocated by the caller and filled in place by `_run_graph`.
+- The output is pre-allocated by the caller and filled in place by `run_graph`.
 ```

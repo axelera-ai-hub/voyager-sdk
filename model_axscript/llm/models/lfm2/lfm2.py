@@ -77,7 +77,7 @@ def smoothquant_groups(module: nn.Module) -> list[list["QuantLinear"]]:
     groups: list[list[QuantLinear]] = []
     for layer in module.modules():
         if isinstance(layer, Lfm2Attention):
-            groups.append([layer.q_proj, layer.k_proj, layer.v_proj])
+            groups.append(layer.shared_input_linears())
             groups.append([layer.out_proj])
         elif isinstance(layer, SwiGLUMLP):
             groups.append([layer.gate_proj, layer.up_proj])
@@ -202,7 +202,11 @@ class LFM2Config:
             block_auto_adjust_ff_dim=cfg.get("block_auto_adjust_ff_dim", True),
             max_position_embeddings=cfg["max_position_embeddings"],
             norm_eps=cfg.get("norm_eps", 1e-5),
-            rope_theta=cfg.get("rope_theta", cfg.get("theta", 1_000_000.0)),
+            # A transformers 5.x config keeps the theta in rope_parameters (see ``hf_rope``);
+            # reading only the flat keys would fall through to the 1e6 default.
+            rope_theta=(cfg.get("rope_parameters") or {}).get(
+                "rope_theta", cfg.get("rope_theta", cfg.get("theta", 1_000_000.0))
+            ),
             tie_word_embeddings=cfg.get("tie_word_embeddings", True),
         )
 
@@ -231,6 +235,10 @@ class Lfm2Attention(nn.Module):
         self.sdpa = QuantSDPA(
             self.head_dim, quantize=config.quantize_attention, bits=config.sdpa_quant_bits
         )
+
+    def shared_input_linears(self) -> list:
+        """The projections that read the normed layer input: one SmoothQuant group."""
+        return [self.q_proj, self.k_proj, self.v_proj]
 
     def forward(
         self,
@@ -413,12 +421,20 @@ def _remap_hf_key(key: str) -> str:
 
 
 class Lfm2ForCausalLM(nn.Module):
-    """LFM2 with a language-modeling head."""
+    """LFM2 with a language-modeling head.
+
+    A later LFM generation subclasses it and names its own config class, trunk and
+    checkpoint key mapping in the three class attributes.
+    """
+
+    config_cls = LFM2Config
+    model_cls = Lfm2Model
+    remap_hf_key = staticmethod(_remap_hf_key)
 
     def __init__(self, config: LFM2Config) -> None:
         super().__init__()
         self.config = config
-        self.model = Lfm2Model(config)
+        self.model = self.model_cls(config)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
         if config.tie_word_embeddings:
             self.lm_head.weight = self.model.embed_tokens.weight
@@ -452,13 +468,13 @@ class Lfm2ForCausalLM(nn.Module):
         from ...checkpoint import repo_file
 
         with open(repo_file(repo_id, "config.json")) as f:
-            config = LFM2Config.from_hf_dict(json.load(f))
+            config = cls.config_cls.from_hf_dict(json.load(f))
         if config_overrides:
             config = dataclasses.replace(config, **config_overrides)
 
         model = cls(config).to(device=device, dtype=dtype)
         state_dict = {
-            _remap_hf_key(k): v
+            cls.remap_hf_key(k): v
             for k, v in load_hf_safetensors(repo_id, device=device, dtype=dtype).items()
         }
 
@@ -490,15 +506,25 @@ class Lfm2Architecture(LLMArchitecture):
     """
 
     name = "lfm2"
+    model_cls = Lfm2ForCausalLM
 
     def load_pretrained(self, repo_id, **kwargs):
         # The only LFM2 Metis implementation (lfm2-metis-opt) runs the short-conv
         # block's in_proj/out_proj as W8A8, so quantize them by default for the
         # export/compile path (callers can still override).
         kwargs.setdefault("quantize_conv", True)
-        return Lfm2ForCausalLM.from_pretrained(repo_id, **kwargs)
+        return self.model_cls.from_pretrained(repo_id, **kwargs)
 
-    def quantize(self, model, calibration, *, smooth_alpha=0.8, qk_alpha=0.5):
+    def quantize(
+        self,
+        model,
+        calibration,
+        *,
+        smooth_alpha=0.8,
+        qk_alpha=0.5,
+        hessian_device=None,
+        hessian_dtype="float32",
+    ):
         quantize_model(model, calibration, smooth_alpha=smooth_alpha, qk_alpha=qk_alpha)
 
     def record_lut_ranges(self, model, calibration):
@@ -511,7 +537,7 @@ class Lfm2Architecture(LLMArchitecture):
         return asdict(model_config)
 
     def config_from_dict(self, data):
-        return LFM2Config(**data)
+        return self.model_cls.config_cls(**data)
 
     def export_host_io(self, model):
         return {

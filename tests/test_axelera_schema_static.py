@@ -3,6 +3,7 @@
 from collections import defaultdict
 import re
 import tempfile
+import textwrap
 
 import pytest
 import strictyaml as sy
@@ -1161,3 +1162,54 @@ datasets:
         compiled = _get_compiled("network", False)
         with pytest.raises(sy.exceptions.YAMLValidationError):
             yaml_load(yaml_str, compiled)
+
+
+def test_tracker_algo_params_accept_text():
+    """oc-sort's class_groups (and tracktrack's dataset_type) are text, not numbers."""
+    network = """\
+    name: n
+    description: d
+    pipeline:
+        - task1:
+            model_name: model1
+            template_path: $AXELERA_FRAMEWORK/test_templates/template.py
+            postprocess:
+                - tracker:
+                    algorithm: oc-sort
+                    algo_params:
+                        class_aware: True
+                        class_groups: "2,3,5,7"
+    models:
+        model1:
+            class: AxOnnxObjDetection
+            class_path: $AXELERA_FRAMEWORK/test_models/model.py
+            weight_path: test_weights/model_weights.onnx
+            weight_url: https://test.com/model_weights.onnx
+            weight_md5: a123456789
+            task_category: ObjectDetection
+            input_tensor_layout: NCHW
+            input_tensor_shape: [1, 3, 640, 640]
+            input_color_format: RGB
+            dataset: DatasetA
+    datasets:
+        DatasetA:
+            class: ObjDataAdapter
+            class_path: $AXELERA_FRAMEWORK/test_models/dataset.py
+    """
+    data = yaml_load(textwrap.dedent(network), _get_compiled('network', False))
+    tracker = data['pipeline'][0]['task1']['postprocess'][0]['tracker']
+    assert tracker['algo_params'] == {'class_aware': True, 'class_groups': '2,3,5,7'}
+
+
+def test_a_scalar_union_reads_0_and_1_as_numbers_whatever_order_typing_returns():
+    """typing may hand back Union[int, bool] as Union[bool, int]; Bool accepts 0 and 1."""
+    import typing
+
+    from axelera.app.schema import generated
+
+    schema = generated._to_type(
+        typing.Dict[str, typing.Union[bool, int, float, str]], allow_variable=False
+    )
+    parsed = sy.load("a: 0\nb: 1\nc: true\nd: 0.5\ne: 2,3\n", schema(True)).data
+    assert parsed == {'a': 0, 'b': 1, 'c': True, 'd': 0.5, 'e': '2,3'}
+    assert type(parsed['a']) is int and type(parsed['b']) is int

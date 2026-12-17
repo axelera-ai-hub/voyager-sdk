@@ -37,7 +37,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from ...checkpoint import load_hf_safetensors
+from ...checkpoint import (
+    load_hf_safetensors,
+    load_hf_safetensors_mmap,
+    materialize_derived_buffers,
+)
 from ...modules import QuantSDPA, RMSNorm, RotaryEmbedding, SwiGLUMLP, repeat_kv, rotate_half
 from ...quant import ActivationObserver, QuantConv1d, QuantLinear, RangeObserver
 from ...quant import quantize_model as _quantize_model
@@ -98,6 +102,18 @@ def set_decode_recording(module: nn.Module, recording: bool) -> None:
     for layer in module.modules():
         if isinstance(layer, GatedDeltaNet):
             layer.record_decode = recording
+
+
+def set_chunked_recurrence(module: nn.Module, enabled: bool) -> None:
+    """Route every GatedDeltaNet's PREFILL through the chunked recurrence.
+
+    Same arithmetic, reassociated (see chunk_gated_delta_rule), and ~2x faster on CPU.
+    The decode-scale and int8-recurrence diagnostics take precedence where they are
+    enabled -- both need the per-token state the chunked form skips.
+    """
+    for layer in module.modules():
+        if isinstance(layer, GatedDeltaNet):
+            layer.use_chunked_recurrence = enabled
 
 
 def set_int8_recurrence(module: nn.Module, enabled: bool) -> None:
@@ -190,6 +206,8 @@ class Qwen3_5Config:
     # cache is zero-initialised, so quantized-zero must be integer 0 for the causal left
     # padding to be right -- with a zero point the leading K-1 outputs are ~47% wrong.
     quantize_conv: bool = False
+    #: Decoder layers of the checkpoint's MTP drafter (0: none).
+    mtp_num_hidden_layers: int = 0
 
     @property
     def num_key_value_groups(self) -> int:
@@ -242,6 +260,7 @@ class Qwen3_5Config:
             tie_word_embeddings=cfg.get(
                 "tie_word_embeddings", text.get("tie_word_embeddings", True)
             ),
+            mtp_num_hidden_layers=text.get("mtp_num_hidden_layers", 0),
         )
 
 
@@ -376,12 +395,7 @@ def recurrent_gated_delta_rule(
             batch, num_heads, k_head_dim, v_head_dim, dtype=value.dtype, device=value.device
         )
         if initial_state is None
-        # .clone(): the loop below updates the state IN PLACE (mul_/baddbmm_), and
-        # .float() on a float32 tensor returns the SAME object -- so without a copy a
-        # caller's initial_state is destroyed by the call. .contiguous() because the state
-        # is later viewed as (batch*heads, k, v), which a non-contiguous input cannot do.
-        # (recurrent_gated_delta_rule_int8 rebinds `state` instead, so it needs no copy.)
-        else initial_state.float().clone().contiguous()
+        else initial_state.float()
     )
     state_absmax = torch.zeros((), dtype=value.dtype, device=value.device)
     # In place, and matvecs rather than broadcast-multiply-then-reduce. The naive form
@@ -411,6 +425,90 @@ def recurrent_gated_delta_rule(
 
     out = out.transpose(1, 2).contiguous().to(io_dtype)  # [batch, seq, heads, v_head_dim]
     return (out, state_absmax) if return_state_absmax else out
+
+
+def chunk_gated_delta_rule(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    chunk_size: int = 64,
+) -> torch.Tensor:
+    """Chunked gated delta rule: the same recurrence, as matmuls instead of a token loop.
+
+    Mathematically equivalent to ``recurrent_gated_delta_rule`` -- it is the standard
+    UT-transform factorisation used by the FLA kernel and by HuggingFace's
+    ``torch_chunk_gated_delta_rule`` -- but it advances the state once per CHUNK rather
+    than once per token, so a length-L prefill costs L/64 iterations of GEMMs instead of
+    L iterations of matvecs.
+
+    Measured 1.8-2.1x on this CPU at the 27B's shape (48 heads, k=v=128) across seq
+    512-4096, which is less than the change in loop count suggests: the sequential
+    scan's state is only 3 MB and stays in L3, so it was never bandwidth-bound, and what
+    the chunking actually removes is per-token operator dispatch. At 48 DeltaNet layers
+    that is still ~8s -> ~4s per 1024-token forward, on top of ~20s of GEMMs.
+
+    It differs from the sequential form only by reduction order (fp32 throughout, same
+    as there); measured agreement is 3e-7 relative, not bitwise.
+
+    Not a drop-in for the two diagnostic paths: it never materialises the per-token
+    state, so it cannot report ``state_absmax`` for the decode kernel's requant scale.
+    Those keep the sequential scan.
+    """
+    io_dtype = value.dtype
+    query, key = _l2norm(query), _l2norm(key)
+    query, key, value, beta, g = (
+        x.transpose(1, 2).contiguous().float() for x in (query, key, value, beta, g)
+    )
+    batch, heads, seq_len, k_head_dim = key.shape
+    v_head_dim = value.shape[-1]
+    pad = (chunk_size - seq_len % chunk_size) % chunk_size
+    if pad:
+        query, key, value = (F.pad(x, (0, 0, 0, pad)) for x in (query, key, value))
+        beta, g = (F.pad(x, (0, pad)) for x in (beta, g))
+    query = query * (k_head_dim**-0.5)
+
+    v_beta = value * beta.unsqueeze(-1)
+    k_beta = key * beta.unsqueeze(-1)
+    chunks = (seq_len + pad) // chunk_size
+    query, key, value, k_beta, v_beta = (
+        x.reshape(batch, heads, chunks, chunk_size, -1)
+        for x in (query, key, value, k_beta, v_beta)
+    )
+    g = g.reshape(batch, heads, chunks, chunk_size).cumsum(dim=-1)
+
+    # Within a chunk the delta rule is a lower-triangular linear system in the betas;
+    # inverting it by forward substitution turns the whole chunk into two GEMMs.
+    decay = (g.unsqueeze(-1) - g.unsqueeze(-2)).tril().exp().tril()
+    upper = torch.triu(
+        torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device), diagonal=0
+    )
+    attn = -((k_beta @ key.transpose(-1, -2)) * decay).masked_fill(upper, 0)
+    for i in range(1, chunk_size):
+        row = attn[..., i, :i].clone()
+        attn[..., i, :i] = row + (row.unsqueeze(-1) * attn[..., :i, :i]).sum(-2)
+    attn = attn + torch.eye(chunk_size, dtype=attn.dtype, device=attn.device)
+    value = attn @ v_beta
+    k_cumdecay = attn @ (k_beta * g.exp().unsqueeze(-1))
+
+    state = torch.zeros(batch, heads, k_head_dim, v_head_dim, device=query.device)
+    out = torch.zeros_like(value)
+    strict_upper = torch.triu(
+        torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device), diagonal=1
+    )
+    for i in range(chunks):
+        q_i, k_i, v_i, g_i = query[:, :, i], key[:, :, i], value[:, :, i], g[:, :, i]
+        intra = (q_i @ k_i.transpose(-1, -2) * decay[:, :, i]).masked_fill(strict_upper, 0)
+        v_new = v_i - k_cumdecay[:, :, i] @ state
+        out[:, :, i] = (q_i * g_i[..., None].exp()) @ state + intra @ v_new
+        state = (
+            state * g_i[:, :, -1, None, None].exp()
+            + (k_i * (g_i[:, :, -1, None] - g_i)[..., None].exp()).transpose(-1, -2) @ v_new
+        )
+
+    out = out.reshape(batch, heads, chunks * chunk_size, v_head_dim)[:, :, :seq_len]
+    return out.transpose(1, 2).contiguous().to(io_dtype)
 
 
 def recurrent_gated_delta_rule_int8(
@@ -596,6 +694,10 @@ class GatedDeltaNet(nn.Module):
         # (set_int8_recurrence) instead of fp, to isolate the int8-recurrence accuracy
         # cost. Requires the decode_* scales (set_decode_recording) to be populated.
         self.use_int8_recurrence = False
+        # Prefill through chunk_gated_delta_rule instead of the token loop. Off by
+        # default so existing results are untouched; set_chunked_recurrence turns it on
+        # where the sequential scan's cost matters (calibrating a 27B on CPU).
+        self.use_chunked_recurrence = False
 
     def forward(
         self,
@@ -661,6 +763,8 @@ class GatedDeltaNet(nn.Module):
                 s_k=float(self.decode_k_absmax) / qm,
                 s_S=float(self.decode_S_absmax) / qm,
             )
+        elif self.use_chunked_recurrence and seq_len > 1:
+            core = chunk_gated_delta_rule(query, key, value, g=g, beta=beta)
         else:
             core = recurrent_gated_delta_rule(query, key, value, g=g, beta=beta)
         core = self.norm(core.reshape(-1, self.head_v_dim), z.reshape(-1, self.head_v_dim))
@@ -789,8 +893,9 @@ class Qwen3_5ForCausalLM(nn.Module):
         cls,
         repo_id: str = "Qwen/Qwen3.5-2B",
         *,
-        dtype: torch.dtype = torch.float32,
+        dtype: torch.dtype | None = torch.float32,
         device: str | torch.device = "cpu",
+        low_memory: bool = False,
         **config_overrides,
     ) -> "Qwen3_5ForCausalLM":
         """Load a Qwen3.5 text model with weights from a HuggingFace checkpoint.
@@ -800,18 +905,48 @@ class Qwen3_5ForCausalLM(nn.Module):
         mtp.* head are ignored). The decoder RMSNorms are zero-centred
         (1 + weight); the +1 is folded into the shared RMSNorm weights
         after loading so the rest of the toolkit sees a plain weight * x norm.
+
+        ``low_memory`` builds the module on the meta device and rebinds it to
+        memory-mapped views of the checkpoint files, so the weights cost page cache
+        rather than anonymous memory and no full-size staging copy is ever made. It is
+        what makes a 27B bf16 model loadable on a 62 GB host, and it is CPU-only.
+        ``dtype=None`` then keeps each tensor exactly as the checkpoint stores it, which
+        for the Qwen3.5 releases is bf16 apart from a handful of fp32 DeltaNet
+        parameters (A_log, the gated-norm weight); a narrowing dtype costs a copy of
+        only the tensors not already in it, and float32 is refused outright because
+        widening the whole checkpoint is precisely what the mapping avoids.
+
+        One numerical difference from the eager path, at a narrowing dtype: ``.to()``
+        casts the rope inv_freq table with everything else, while the meta path rebuilds
+        it in fp32 (``RotaryEmbedding.reset_derived_buffers``). forward() upcasts it
+        anyway, so the meta path is the more accurate of the two, but a bf16 load is
+        bit-identical between them only if inv_freq is put back to fp32 first.
         """
         import dataclasses
         import json
 
         from ...checkpoint import repo_file
 
+        # repo_file, not hf_hub_download: load_hf_safetensors already takes either a hub
+        # id or a local directory, and resolving the config the other way made a local
+        # checkpoint fail on its very first line (as qwen3vl already found).
         with open(repo_file(repo_id, "config.json")) as f:
             config = Qwen3_5Config.from_hf_dict(json.load(f))
         if config_overrides:
             config = dataclasses.replace(config, **config_overrides)
 
-        model = cls(config).to(device=device, dtype=dtype)
+        if low_memory:
+            if str(device) != "cpu":
+                raise ValueError("low_memory loading is CPU-only")
+            if dtype is torch.float32:
+                raise ValueError(
+                    "low_memory cannot upcast to float32 -- that materialises the whole "
+                    "checkpoint. Pass dtype=None to keep it as stored, or torch.bfloat16."
+                )
+            with torch.device("meta"):
+                model = cls(config)
+        else:
+            model = cls(config).to(device=device, dtype=dtype)
 
         # Keep only the text tower and rewrite the model.language_model. prefix
         # to model. so the keys match this module's names.
@@ -835,11 +970,16 @@ class Qwen3_5ForCausalLM(nn.Module):
         # tower, so a prefix-only filter drops it -- and allowed_missing below used to
         # swallow that silently, leaving the head tied to the embedding.
         keep = lambda k: k.startswith(prefix) or k == "lm_head.weight"  # noqa: E731
+        loaded = (
+            load_hf_safetensors_mmap(repo_id, key_filter=keep)
+            if low_memory
+            else load_hf_safetensors(repo_id, device="cpu", dtype=dtype, key_filter=keep)
+        )
         state_dict = {
-            ("model." + k[len(prefix) :] if k.startswith(prefix) else k): v
-            for k, v in load_hf_safetensors(
-                repo_id, device="cpu", dtype=dtype, key_filter=keep
-            ).items()
+            ("model." + k[len(prefix) :] if k.startswith(prefix) else k): (
+                v if dtype is None else v.to(dtype)
+            )
+            for k, v in loaded.items()
         }
 
         # Fold the zero-centred RMSNorm (+1) offset into the weights before loading
@@ -851,7 +991,7 @@ class Qwen3_5ForCausalLM(nn.Module):
             if module_path in rmsnorm_paths:
                 state_dict[key] = state_dict[key] + 1.0
 
-        missing, unexpected = model.load_state_dict(state_dict, strict=False)
+        missing, unexpected = model.load_state_dict(state_dict, strict=False, assign=low_memory)
         # Only a tied checkpoint legitimately lacks lm_head.weight; for an untied one its
         # absence means the head never loaded, which must not pass silently.
         allowed_missing = ({"lm_head.weight"} if config.tie_word_embeddings else set()) | {
@@ -871,6 +1011,10 @@ class Qwen3_5ForCausalLM(nn.Module):
             # its init values.
             model.lm_head.weight = model.model.embed_tokens.weight
             model._untie_lm_head()
+        if low_memory:
+            # assign=True leaves every buffer the checkpoint does not carry on meta.
+            materialize_derived_buffers(model)
+            model.requires_grad_(False)
         return model.eval()
 
 
@@ -895,7 +1039,16 @@ class Qwen3_5Architecture(LLMArchitecture):
         kwargs.setdefault("quantize_conv", True)
         return Qwen3_5ForCausalLM.from_pretrained(repo_id, **kwargs)
 
-    def quantize(self, model, calibration, *, smooth_alpha=0.8, qk_alpha=0.5):
+    def quantize(
+        self,
+        model,
+        calibration,
+        *,
+        smooth_alpha=0.8,
+        qk_alpha=0.5,
+        hessian_device=None,
+        hessian_dtype="float32",
+    ):
         quantize_model(model, calibration, smooth_alpha=smooth_alpha, qk_alpha=qk_alpha)
 
     def record_lut_ranges(self, model, calibration):
@@ -948,7 +1101,26 @@ class Qwen3_5Architecture(LLMArchitecture):
         # qwen3's export, including undoing SmoothQuant's in-place weight fold, since the
         # host path feeds the head a plain hidden state with no matching x / s to cancel it.
         if not model.config.tie_word_embeddings:
+            from ...axq import rotate
+
             weight = model.lm_head.weight.detach().cpu().float()
+            # Every in-place fold the AxQ path left in the weight has to come back out, and
+            # the ROTATION is one of them: an _H tier holds the weight rotated
+            # (fake_quantize_ writes the rotated reconstruction back) and AxQLinear.forward
+            # rotates the ACTIVATION to match. The host head is a plain matmul against a
+            # hidden state nothing rotated, so a rotated weight there is not a small error
+            # -- the logits are uncorrelated with the right ones. rotate is its own inverse
+            # (orthonormal and symmetric, 1.8e-07 round trip at head_dim 256).
+            #
+            # Order is load-bearing: forward computes W_rot @ R @ diag(1/s) @ x, so the
+            # rotation comes out before the smoothing factor, not after.
+            block = (
+                getattr(model.lm_head, "rot_block", 0)
+                if getattr(model.lm_head, "axq_enabled", False)
+                else 0
+            )
+            if block:
+                weight = rotate(weight, block)
             if getattr(model.lm_head, "smoothing_enabled", False):
                 weight = weight / model.lm_head.smooth_scale.detach().cpu().float()
             host["lm_head_weight"] = weight.to(torch.float16).numpy()

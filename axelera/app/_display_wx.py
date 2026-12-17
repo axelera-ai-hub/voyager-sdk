@@ -59,6 +59,12 @@ class WxGLFrame(wx.Frame):
 
 
 class WxApp(display.App):
+    @classmethod
+    def capabilities(cls) -> display.Capabilities:
+        return display.Capabilities(
+            renderer='opengl', can_present=True, headless=False, features=frozenset()
+        )
+
     def __init__(self, *args, **kwargs):
         self.buffering = kwargs.pop('buffering', True)
         self.Frame = kwargs.pop('Frame', WxGLFrame)
@@ -75,13 +81,15 @@ class WxApp(display.App):
         self._frame = None  # created at runtime
         super().__init__(*args, **kwargs)
 
-    def _create_new_window(self, q, frame_sink, title, size):
-        del frame_sink
-        return GLWindow(q, title, size, self.buffering, None, hard_stop=False, borderless=True)
+    def _create_new_window(self, q, spec):
+        #  Extensions and layouts are refused by App before reaching here.
+        return GLWindow(
+            q, spec.title, spec.size, self.buffering, None, hard_stop=False, borderless=True
+        )
 
     def _run_background(self, interval=1 / 30):
         del interval
-        if self._running_in_main:
+        if self._waits_for_run():
             return
         raise RuntimeError(
             "Cannot run the wx renderer in the background, use display.App.run() instead."

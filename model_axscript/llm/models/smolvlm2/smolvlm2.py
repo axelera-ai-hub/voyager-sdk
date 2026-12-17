@@ -32,8 +32,8 @@ import torch.nn as nn
 
 from . import hf as _hf
 from ...quant import QuantLinear
-from ...quant import quantize_model as _quantize_model
 from ...quant import record_lut_ranges
+from ...vlm_quant import VlmQuantRecipe, calibrate_and_quantize
 from ..architecture import LLMArchitecture, register_architecture
 from ..llama.llama import LlamaConfig, LlamaForCausalLM, llama3_inv_freq
 from ..llama.llama import smoothquant_groups as llama_smoothquant_groups
@@ -252,6 +252,26 @@ def _check_text_state(text: LlamaForCausalLM, state: dict, tied: bool) -> None:
         raise RuntimeError(f"text checkpoint has unexpected key(s): {sorted(unexpected)}")
 
 
+def with_overrides(config: SmolVLM2Config, config_overrides: dict) -> SmolVLM2Config:
+    """`config` with `load_pretrained`'s keyword overrides applied.
+
+    Text-decoder quant knobs (e.g. quantize_attention=True, passed by
+    generate.export_quantized_model) live on the nested LlamaConfig, not on
+    SmolVLM2Config, so route them there. Default quantize_attention ON, matching the
+    multicore convention (the Llama SDPA packer needs the SDPA quant params); a caller's
+    own value wins, so passing it is not a duplicate keyword.
+    """
+    _text_keys = {"quantize_attention", "sdpa_quant_bits", "activation_quant_symmetric"}
+    config_overrides = dict(config_overrides)
+    text_overrides = {
+        k: config_overrides.pop(k) for k in list(config_overrides) if k in _text_keys
+    }
+    text_config = dataclasses.replace(
+        config.text_config, **{"quantize_attention": True, **text_overrides}
+    )
+    return dataclasses.replace(config, text_config=text_config, **config_overrides)
+
+
 @torch.no_grad()
 def load_pretrained(repo_id: str, *, dtype=torch.float32, device="cpu", **config_overrides):
     """Load a HF SmolVLM2 checkpoint into a SmolVLM2Reference.
@@ -261,19 +281,7 @@ def load_pretrained(repo_id: str, *, dtype=torch.float32, device="cpu", **config
     """
     # Load the full HF model on CPU, then build the config from its resolved object.
     hf_model = _hf.load_hf_vlm(repo_id, dtype=dtype)
-    config = SmolVLM2Config.from_hf_config(hf_model.config)
-    # Text-decoder quant knobs (e.g. quantize_attention=True, passed by
-    # generate.export_quantized_model) live on the nested LlamaConfig, not on
-    # SmolVLM2Config -- route them there. Default quantize_attention ON, matching the
-    # multicore convention (the Llama SDPA packer needs the SDPA quant params).
-    _text_keys = {"quantize_attention", "sdpa_quant_bits", "activation_quant_symmetric"}
-    text_overrides = {
-        k: config_overrides.pop(k) for k in list(config_overrides) if k in _text_keys
-    }
-    text_config = dataclasses.replace(
-        config.text_config, quantize_attention=True, **text_overrides
-    )
-    config = dataclasses.replace(config, text_config=text_config, **config_overrides)
+    config = with_overrides(SmolVLM2Config.from_hf_config(hf_model.config), config_overrides)
 
     ref = SmolVLM2Reference(config).to(device=device, dtype=dtype).eval()
 
@@ -291,6 +299,28 @@ def load_pretrained(repo_id: str, *, dtype=torch.float32, device="cpu", **config
 
     del hf_model
     return ref
+
+
+def smoothquant_groups(model: SmolVLM2Reference) -> list:
+    """Input-sharing linear groups: the vision blocks (q/k/v shared, o/fc1/fc2 alone), the
+    connector projection and the Llama text groups. The patch-embed conv is ungrouped
+    (symmetric per-tensor host pixel quant, as in dino)."""
+    return (
+        siglip_smoothquant_groups(model.vision_model)
+        + [[model.connector.proj]]
+        + llama_smoothquant_groups(model.text)
+    )
+
+
+#: How this family quantizes, for the shared `vlm_quant.calibrate_and_quantize` step: min/max
+#: observers throughout, SmoothQuant at 0.8, and no QK smoothing (SmolLM2 has no QK-Norm).
+QUANT_RECIPE = VlmQuantRecipe(
+    groups=smoothquant_groups,
+    architecture="smolvlm2",
+    vision=lambda model: model.vision_model,
+    smooth_alpha=0.8,
+    qk_alpha=None,
+)
 
 
 class SmolVLM2Architecture(LLMArchitecture):
@@ -319,11 +349,6 @@ class SmolVLM2Architecture(LLMArchitecture):
         + the Llama text groups. The patch-embed conv is ungrouped (symmetric per-tensor host
         pixel quant, as in dino). qk_alpha is forced None -- SmolLM2 has no QK-norm.
         """
-        groups = (
-            siglip_smoothquant_groups(model.vision_model)
-            + [[model.connector.proj]]
-            + llama_smoothquant_groups(model.text)
-        )
         print(
             f"[quant] calibrating {len(calibration)} multimodal samples "
             "(each forward runs the full vision+text pipeline -- slow)...",
@@ -335,8 +360,13 @@ class SmolVLM2Architecture(LLMArchitecture):
         model._fwd_count = 0
         model._quant_t0 = model._quant_t_last = time.perf_counter()
         try:
-            _quantize_model(
-                model, calibration, groups=groups, smooth_alpha=smooth_alpha, qk_alpha=None
+            # The build's own step, with this family's recipe; the LUT ranges are recorded by
+            # the caller (`record_lut_ranges`).
+            calibrate_and_quantize(
+                model,
+                calibration,
+                dataclasses.replace(QUANT_RECIPE, smooth_alpha=smooth_alpha, qk_alpha=None),
+                luts=None,
             )
         finally:
             model._quant_verbose = False

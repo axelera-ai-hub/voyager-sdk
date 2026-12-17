@@ -16,10 +16,10 @@ include_directories(
     ${GMODULE_INCLUDE_DIRS}
     ${GST_INCLUDE_DIRS}
     ${GST_BASE_INCLUDE_DIRS}
-    ${opencv4_INCLUDE_DIRS}
     ${GST_VIDEO_INCLUDE_DIRS}
     ${GST_ALLOCATORS_INCLUDE_DIRS}
 )
+include_directories(SYSTEM ${opencv4_INCLUDE_DIRS})
 
 
 set(SOURCE_FILES
@@ -70,3 +70,23 @@ set_target_properties(gstaxstreamer
     INSTALL_RPATH_USE_LINK_PATH TRUE
     INSTALL_RPATH "$ORIGIN"
 )
+
+# [tracy] Optional Tracy instrumentation, gated by the tree-wide AX_ENABLE_TRACY
+# option (see operators/CMakeLists.txt), which resolves Tracy::TracyClient.
+#
+# This MUST match axstreamer's configuration. AxStreamerUtils.hpp defines the
+# Loaded{Transform,InPlace,Decode} wrappers INLINE and this target instantiates
+# them (GstAxTransform.cpp, GstAxInPlace.cpp, GstAxDecode.cpp). If only axstreamer
+# defined AX_ENABLE_TRACY, the same inline method would be compiled instrumented
+# in one target and un-instrumented here: an ODR violation where the linker
+# picks one arbitrarily and the zones may silently not fire. This target also has
+# its own zones now (the three GstAx* per-frame entry points).
+#
+# Linked PRIVATE: Tracy stays an implementation detail of gstaxstreamer and does
+# not appear in its public link interface. The Tracy::TracyClient imported
+# target already propagates TRACY_ENABLE, so only AX_ENABLE_TRACY is added here.
+if(AX_ENABLE_TRACY)
+    target_link_libraries(gstaxstreamer PRIVATE Tracy::TracyClient)
+    target_compile_definitions(gstaxstreamer PRIVATE AX_ENABLE_TRACY)
+    message(STATUS "gstaxstreamer: Tracy instrumentation ENABLED")
+endif()

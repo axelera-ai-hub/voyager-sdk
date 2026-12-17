@@ -14,14 +14,18 @@ add_executable(${PROJECT_NAME} ${PROJECT_NAME}.cpp)
 target_compile_options(${PROJECT_NAME} PRIVATE
     -Wall
     -Werror
-    -Wno-sign-compare
-    -Wno-unused-variable
-    $<$<COMPILE_LANGUAGE:CXX>:-Wno-deprecated-enum-enum-conversion>
-    $<$<COMPILE_LANGUAGE:CXX>:-Wno-deprecated-declarations>
+)
+
+# The labels file beside this example, wherever the binary is run from
+target_compile_definitions(${PROJECT_NAME} PRIVATE
+    DEFAULT_LABELS="${CMAKE_CURRENT_SOURCE_DIR}/imagenet-labels.txt"
 )
 
 target_include_directories(${PROJECT_NAME} PRIVATE
     ${axruntime_INCLUDE_DIRS}
+)
+target_include_directories(${PROJECT_NAME}
+    SYSTEM PRIVATE
     ${opencv4_INCLUDE_DIRS}
 )
 target_link_libraries(${PROJECT_NAME} PUBLIC

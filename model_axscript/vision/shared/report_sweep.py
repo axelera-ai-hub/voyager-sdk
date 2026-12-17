@@ -13,10 +13,11 @@ The 1-core baseline and the shipped shard answer different questions and neither
 for the other.
 
 ACCURACY is not here and must not come back. A metric belongs to the zoo, keyed by task: a
-dataset iterator in `axelera/zoo/datasets` and an evaluator in `axelera/zoo/evaluators`, which
-`axzoo report` and `axzoo eval` both reach through `axelera/zoo/runner.py`. This module once
-dispatched to a harness per task inside `model_axscript`, and that gave one metric two
-implementations free to disagree about one card.
+dataset iterator in `axelera/evalsuite/vision/datasets` and an evaluator in
+`axelera/evalsuite/vision/evaluators`, which `axzoo report` and `axzoo eval` both reach
+through `axelera/zoo/runner.py`. This module once dispatched to a harness per task inside
+`model_axscript`, and that gave one metric two implementations free to disagree about one
+card.
 """
 
 from __future__ import annotations
@@ -33,9 +34,11 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any
 
+from model_axscript.shared.hardware import supported_generation
+
 from .build import timeit
-from .builder import artifact_exists, device_name
-from .config import EncoderConfig
+from .builder import device_name, is_built
+from .config import EncoderConfig, for_generation
 
 # Driver lines worth keeping with a failure: the ones that name a resource it could not get.
 _CAUSE = re.compile(r'^\s*(ERROR|FATAL)[:\s].*(pool|memory|core|L1|L2|DDR).*$', re.M | re.I)
@@ -62,7 +65,14 @@ class _Tee:
 _TRACEBACK_START = 'Traceback (most recent call last):'
 
 
-def _build_failure_note(exc: Exception) -> str:
+def _committable(text: str, artifact_dir: Path | None) -> str:
+    """`text` with paths inside the artifact written relative to it. `axzoo report` reduces any
+    other machine path to its file name when it files the row (`_reports.committable_note`).
+    """
+    return text if artifact_dir is None else text.replace(f'{artifact_dir}/', '')
+
+
+def _build_failure_note(exc: Exception, artifact_dir: Path | None = None) -> str:
     """What the build was doing and WHY it stopped, without the frames between the two.
 
     A compiler exception carries one or more nested worker tracebacks, and a report is a
@@ -75,7 +85,7 @@ def _build_failure_note(exc: Exception) -> str:
     attempts here were headed by "Traceback (most recent call last):" and then by
     "rv = local_pyfunc(*pyargs)", which are the frames, not the reason.
     """
-    text = str(exc)
+    text = _committable(str(exc), artifact_dir)
     if _TRACEBACK_START in text:
         context, _, frames = text.partition(_TRACEBACK_START)
         lines = [line.strip() for line in frames.splitlines() if line.strip()]
@@ -89,18 +99,41 @@ def _build_failure_note(exc: Exception) -> str:
     )
 
 
-def _failure_note(exc: Exception, captured: str) -> str:
-    """Return a note that says what failed AND the driver line explaining why, when there is one."""
+def _failure_note(exc: Exception, captured: str, artifact_dir: Path) -> str:
+    """Return a note that says what failed AND the driver line explaining why, when there is one.
+
+    Paths are written as `_committable` makes them: the note is committed, and the build root
+    is the measuring machine's, not the reader's.
+    """
+    captured = _committable(captured, artifact_dir)
     seen = list(dict.fromkeys(m.group(0).strip() for m in _CAUSE.finditer(captured)))
-    return f'run failed: {exc}' + (f' | driver: {"; ".join(seen)}' if seen else '')
+    reason = _committable(str(exc), artifact_dir)
+    return f'run failed: {reason}' + (f' | driver: {"; ".join(seen)}' if seen else '')
 
 
 class PreparationFailure(Exception):
     """The model could not be prepared, so no size was attempted and no row exists.
 
     Same meaning as the LLM sweep's: the checkpoint, its processor or its calibration set
-    reads no run size, so a failure there says nothing about the size being measured.
+    reads no run size, so a failure there says nothing about the size being measured. A device
+    another process holds is the same kind of failure, and aborts the run the same way.
     """
+
+
+def _is_refusal(exc: BaseException) -> bool:
+    """Is `exc` the runtime's refusal of a reservation, matched by TYPE?
+
+    The driver's reason is a stderr print and never part of the exception message. A driver
+    that reports a busy device raises `DeviceInUse`; an older one reports it as the same
+    builtin `ConnectionError` an unreachable device raises. Either way the connect never reached
+    the model, so neither says anything about the card. Only the builtin itself: its
+    subclasses (`ConnectionResetError`, `BrokenPipeError`) are a connection that dropped.
+    """
+    try:
+        from axelera.runtime import DeviceInUse
+    except ImportError:
+        DeviceInUse = ()
+    return isinstance(exc, DeviceInUse) or type(exc) is ConnectionError
 
 
 def shard_widths(config: EncoderConfig | None = None) -> tuple[int, ...]:
@@ -143,6 +176,22 @@ def _stages(artifact_dir: Path) -> list[str] | None:
     return placements if len(placements) > 1 else None
 
 
+def _build_identity(artifact_dir: Path) -> dict[str, Any]:
+    """How the artifact was compiled, read off its `pipeline.json` (`_reports.BUILD_KEYS`).
+
+    `axzoo report` carries a build time or a score onto a row only from a row built the same
+    way, so the row states the build it measured rather than the one the config asked for.
+    """
+    pipeline = json.loads((artifact_dir / 'pipeline.json').read_text())
+    identity = {
+        'implementation': pipeline.get('implementation'),
+        'dpu_unroll': bool(pipeline.get('dpu_unroll', False)),
+    }
+    if pipeline.get('sdpa_weights_zero_point'):
+        identity['sdpa_weights_zero_point'] = int(pipeline['sdpa_weights_zero_point'])
+    return identity
+
+
 def _sample_image(config) -> Any:
     """A deterministic image to time on: a mid-grey frame at the model's own input size.
 
@@ -156,17 +205,42 @@ def _sample_image(config) -> Any:
     return Image.new('RGB', (size, size), (114, 114, 114))
 
 
-def measure_one(stem: str, image_size: int, shard: int, device, out_root: Path, reuse: bool):
-    """Build (or reuse) one artifact at `image_size` x `shard`, and time it. Returns a row."""
+def artifact_dir_name(image_size: int, shard: int, generation: str) -> str:
+    """The directory one artifact is compiled into under `<out_root>/<stem>`.
+
+    Omega keeps the name every report cache was built under, so those caches stay valid. Any
+    other generation is suffixed, so a Europa run never finds an Omega build to reuse.
+    """
+    name = f'{image_size}px-c{shard}'
+    generation = supported_generation(generation)
+    return name if generation == 'OMEGA' else f'{name}-{generation.lower()}'
+
+
+def measure_one(
+    stem: str,
+    image_size: int,
+    shard: int,
+    device,
+    out_root: Path,
+    reuse: bool,
+    generation: str,
+):
+    """Build (or reuse) one artifact at `image_size` x `shard` for `generation`, and time it.
+
+    Returns a row.
+    """
     import os
 
     package = _package(stem)
-    artifact_dir = Path(out_root) / stem / f'{image_size}px-c{shard}'
+    artifact_dir = Path(out_root) / stem / artifact_dir_name(image_size, shard, generation)
     config = dataclasses.replace(
-        package.make_config(artifact_dir), shard=shard, image_size=image_size
+        package.make_config(artifact_dir),
+        shard=shard,
+        image_size=image_size,
+        generation=generation,
     )
-    # instances is fixed at 1 until a run-time replica count exists; ai_cores is the derived
-    # total a reader compares across rows without doing the multiplication themselves.
+    # One copy here; `measure_copies` is the row with several. ai_cores is the derived total a
+    # reader compares across rows without doing the multiplication themselves.
     row: dict[str, Any] = {
         'image_size': image_size,
         'shard': shard,
@@ -178,9 +252,9 @@ def measure_one(stem: str, image_size: int, shard: int, device, out_root: Path, 
 
     built = None
     # NOT model.json: an axten artifact keeps its graph model one directory down, so the old
-    # check saw no artifact there and rebuilt every card on every run. `artifact_exists` is the
-    # contract's own entry point and is where every builder writes it.
-    if not (reuse and artifact_exists(artifact_dir)):
+    # check saw no artifact there and rebuilt every card on every run. `is_built` reads the
+    # contract's own entry point, and also rebuilds an artifact compiled as another build.
+    if not (reuse and is_built(config)):
         started = perf_counter()
         try:
             # The card's own `build` seam, not a builder named here: two build paths exist
@@ -189,8 +263,13 @@ def measure_one(stem: str, image_size: int, shard: int, device, out_root: Path, 
             # that path started refusing what it cannot honour, refused to measure at all.
             package.build(config)
         except Exception as exc:  # noqa: BLE001 - a build failure is a ROW, not a crash
-            return row | {'status': 'FAILED', 'note': _build_failure_note(exc)}
+            return row | {'status': 'FAILED', 'note': _build_failure_note(exc, artifact_dir)}
         built = round(perf_counter() - started)
+    # Stated before the run can fail, so a failure row says which build it failed on.
+    try:
+        row |= _build_identity(artifact_dir)
+    except (OSError, ValueError) as exc:  # a build that left no readable pipeline.json
+        return row | {'status': 'FAILED', 'note': _build_failure_note(exc, artifact_dir)}
 
     driver = None
     measured_on = None
@@ -200,6 +279,7 @@ def measure_one(stem: str, image_size: int, shard: int, device, out_root: Path, 
     # sends the next reader to re-run the case to learn what this run already found out, so
     # the driver's own lines are captured and kept with the failure.
     driver_output = io.StringIO()
+    reserved = False
     try:
         # The family seams, so this measures whatever a card actually ships: `load_device`
         # finds the artifact already built above, and `prepare` is hoisted OUT of the timed
@@ -207,11 +287,25 @@ def measure_one(stem: str, image_size: int, shard: int, device, out_root: Path, 
         with contextlib.redirect_stderr(_Tee(sys.stderr, driver_output)):
             driver = package.load_device(config)
             prepared = package.prepare(_sample_image(config), config)
+            # axten reserves the part inside its first dispatch, so a refusal can come from
+            # here; after it, the part is held and any failure is the card's.
+            package.infer(driver, prepared)
+            reserved = True
             timing = timeit(lambda: package.infer(driver, prepared))
             # Read while the part is still held: the release below is what makes it unknowable.
             measured_on = device_name(config, driver)
     except Exception as exc:  # noqa: BLE001 - a device failure is a ROW, not a crash
-        return row | {'status': 'FAILED', 'note': _failure_note(exc, driver_output.getvalue())}
+        if not reserved and _is_refusal(exc):
+            raise PreparationFailure(
+                f'{device or "the default device"} could not be reserved ({type(exc).__name__}: '
+                f'{exc}), so nothing was measured and no row is recorded: a refused reservation '
+                f'says nothing about the card. Another process may hold it; free it or pass '
+                f'--device.'
+            ) from exc
+        return row | {
+            'status': 'FAILED',
+            'note': _failure_note(exc, driver_output.getvalue(), artifact_dir),
+        }
     finally:
         # The next core count reserves the same part, and the accuracy leg after it reserves
         # it again: a measurement that keeps its reservation makes the next one fail.
@@ -241,20 +335,138 @@ def _release(config, driver) -> None:
         release(config, driver)
 
 
+def load_copy(
+    stem: str, image_size: int, shard: int, out_root: str, device, generation: str = 'OMEGA'
+):
+    """One copy of the built `image_size` x `shard` artifact for `generation`, for
+    `shared.copies`: the timed call (the model alone, input prepared outside it, as
+    `measure_one` times it), the release that gives its reservation back, and the part it
+    opened, read back as `measure_one` reads it."""
+    import os
+
+    from .builder import is_built
+
+    artifact_dir = Path(out_root) / stem / artifact_dir_name(image_size, shard, generation)
+    package = _package(stem)
+    config = dataclasses.replace(
+        package.make_config(artifact_dir),
+        shard=shard,
+        image_size=image_size,
+        generation=generation,
+    )
+    # A copy loads; it never builds. A card's `load_device` compiles what `is_built` does not
+    # accept, and N copies compiling into one directory race, then leave a partial artifact.
+    if not is_built(config):
+        raise FileNotFoundError(f'no built artifact at {artifact_dir}; copies load, never build')
+    os.environ['AXELERA_METIS_DEVICE'] = str(device)
+    driver = package.load_device(config)
+    try:
+        prepared = package.prepare(_sample_image(config), config)
+        opened = device_name(config, driver)
+    except BaseException:
+        _release(config, driver)
+        raise
+    return (lambda: package.infer(driver, prepared)), (lambda: _release(config, driver)), opened
+
+
+def _chip_cores(device: str) -> int:
+    """The AI cores of the part `device` is, from the generation the runtime reports for it (the
+    report gate counts the same way), never from its name."""
+    from model_axscript.shared.hardware import CORES_PER_HARDWARE
+    from model_axscript.shared.runtime import selected_devices
+
+    return CORES_PER_HARDWARE[selected_devices([device]).hardware]
+
+
+def measure_copies(
+    stem: str,
+    image_size: int,
+    widths: tuple[int, ...],
+    device,
+    out_root: Path,
+    chip: int,
+    generation: str = 'OMEGA',
+) -> list[dict]:
+    """Measured builds run as many times as the chip holds them (`chip // shard` copies, one
+    per reservation, all at once): data parallel, so a build narrower than half the chip still
+    uses every core it can. Per-copy latency and rate under that load.
+
+    The widest measured build first (the card's own shard, replicated), then narrower ones,
+    until one loads. Every attempt is a row, failures included, so each attempted configuration
+    replaces the committed row of that configuration and none outlives a run that could not
+    repeat it. `device` is the part the single-copy rows were read back from: every copy is
+    pinned to it, and a copy that opened another part fails the row.
+    """
+    from model_axscript.shared.copies import CopiesFailed, time_copies
+
+    out_root = Path(out_root).resolve()  # a copy runs in the model tree, not this directory
+    rows = []
+    for shard in sorted((w for w in widths if chip // w > 1), reverse=True):
+        copies = chip // shard
+        row: dict[str, Any] = {
+            'image_size': image_size,
+            'shard': shard,
+            'instances': copies,
+            'ai_cores': shard * copies,
+        }
+        kwargs = {
+            'stem': stem,
+            'image_size': image_size,
+            'shard': shard,
+            'out_root': str(out_root),
+            'device': device,
+            'generation': generation,
+        }
+        try:
+            timing = time_copies(f'{__name__}:load_copy', kwargs, copies, device=device)
+        except CopiesFailed as exc:
+            rows.append(row | {'status': 'FAILED', 'note': str(exc)})
+            continue
+        rows.append(
+            row
+            | {'latency_ms': round(timing['ms'], 2), 'fps': round(timing['fps'], 1)}
+            | {'device_used': timing['devices'][0]}
+        )
+        break
+    return rows
+
+
 def sweep_one(
-    stem: str, image_size: int, device, out_root: Path, *, reuse_existing: bool = False
+    stem: str,
+    image_size: int,
+    device,
+    out_root: Path,
+    *,
+    reuse_existing: bool = False,
+    generation: str,
 ) -> dict:
-    """Measure one image size at every shard width the model ships. Returns a report block.
+    """Measure one image size at every shard width the model ships, built for `generation`.
+
+    Returns a report block.
 
     `{'runs': [...], 'device': ..., 'shard': ...}`, the shape `axzoo report` merges: one row
     per shard width, each carrying its own `shard`, so the two are never mistaken for one
-    measurement taken twice.
+    measurement taken twice. When no measured width already runs as many copies as the chip
+    holds (one copy of a build wider than half the chip), copies rows follow
+    (`measure_copies`, `bringup.allium` WholeChipIsAccounted).
     """
     package = _package(stem)
-    widths = shard_widths(package.make_config(Path(out_root) / stem))
+    widths = shard_widths(for_generation(package.make_config(Path(out_root) / stem), generation))
     rows = [
-        measure_one(stem, image_size, shard, device, out_root, reuse_existing) for shard in widths
+        measure_one(stem, image_size, shard, device, out_root, reuse_existing, generation)
+        for shard in widths
     ]
+    # On the part the rows were read back from: copies left to pick their own would each take
+    # whichever board answered first. With no such part (no row measured) there are no copies,
+    # and the report gate names the chip as unaccounted.
+    measured = tuple(w for w, row in zip(widths, rows) if 'status' not in row)
+    measured_on = next((row['device_used'] for row in rows if row.get('device_used')), None)
+    if measured and measured_on:
+        chip = _chip_cores(measured_on)
+        if not any(chip // w == 1 for w in measured):
+            rows.extend(
+                measure_copies(stem, image_size, measured, measured_on, out_root, chip, generation)
+            )
     # The device the rows were actually measured ON, lifted out of them: the block states one
     # part for one measurement. Reported rather than echoed from `device`, because a block that
     # repeats the request cannot show a request that was not honoured, and that is precisely how

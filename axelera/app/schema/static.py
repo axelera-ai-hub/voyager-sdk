@@ -270,6 +270,8 @@ internal_model_card = lambda operators, compilation_configs: {
     # Key metric used to evaluate the model card.
     Optional["license"]: Str,
     # License for the model card.
+    Optional["weights_license"]: Str,
+    # License of the weights file, only where the publisher states one that differs from license.
     Optional["dependencies"]: List[Str],
     Optional["runtime_dependencies"]: List[Str],
 }

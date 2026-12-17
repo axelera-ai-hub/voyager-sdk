@@ -70,6 +70,16 @@ def launch_gu_tile0(gate_up_w, gate_up_w1, pair_row0: int, pair_per_tile: int, s
     stream_shard(gate_up_w1, rows, slot, k_lo, core=core, channel=_LOAD_B1_CHANNEL, id=hi_id)
 
 
+def _output_expr(regs, out_fp16: bool):
+    """The pushed output: regs[0] + regs[7] (the zero point) cast to int8, or regs[0] cast
+    to float16. A dispatched function for the reason _silu_expr gives: an inline ``if``
+    inside the script would emit both arms."""
+    if out_fp16:
+        return A.cast(regs[0], "float16x64")
+    A.buffer_store(regs, regs[0] + regs[7], (0,))
+    return A.cast(regs[0], "int8x64")
+
+
 def _silu_expr(x, silu_consts, luts, n_luts, method, tmp, acc_lut, is_europa):
     """SiLU(x) emitted inside an existing ``A.DPU()`` block; returns the result expr.
 
@@ -87,11 +97,11 @@ def _silu_expr(x, silu_consts, luts, n_luts, method, tmp, acc_lut, is_europa):
     if is_europa:
         neg_log2e = A.cast(silu_consts[0], "float18x64")
         one = A.cast(silu_consts[1], "float18x64")
-        A.buffer_store(tmp, x * neg_log2e, [0])
-        A.buffer_store(tmp, A.dpu.ops.exp2(tmp[0]), [0])
-        A.buffer_store(tmp, tmp[0] + one, [0])
-        A.buffer_store(tmp, A.dpu.ops.recip(tmp[0]), [0])
-        return x * tmp[0]
+        A.buffer_store(tmp, x * neg_log2e)
+        A.buffer_store(tmp, A.dpu.ops.exp2(tmp))
+        A.buffer_store(tmp, tmp + one)
+        A.buffer_store(tmp, A.dpu.ops.recip(tmp))
+        return x * tmp
     return chained_lut_dpu(x, luts, n_luts, method, tmp, acc_lut)
 
 
@@ -208,13 +218,22 @@ class FusedGateUpSwiGLU(ScriptOp):
         kw=True,
         description="Chaining strategy for multi-LUT SiLU (typically ADDITIVE).",
     )
+    output_fp16 = Arg(
+        bool,
+        default=False,
+        kw=True,
+        description=(
+            "Write prod * down_qs in float16 instead of the int8 quantize (no zero point): "
+            "for a per-row (dynamic) quantize downstream, see llm.row_quantize."
+        ),
+    )
     output = Arg(
-        Int8x64[tir.Buffer, "..."] | BufferInfo,
+        Int8x64[tir.Buffer, "..."] | MetisFloats[tir.Buffer, "..."] | BufferInfo,
         default=None,
         is_output=True,
         kw=True,
         description=(
-            "int8 output in split-N layout: "
+            "int8 (float16 with output_fp16) output in split-N layout: "
             "(*batch, num_n_tiles, M, N_BLOCKS // num_n_tiles).  "
             "N_BLOCKS is half matrix_b.shape[-2] (one int8 per "
             "(gate, up) pair).  num_n_tiles is chosen by the n_outer "
@@ -397,6 +416,9 @@ class FusedGateUpSwiGLU(ScriptOp):
             for _ in range(self._b_slots())
         ]
 
+    def _out_dtype(self) -> str:
+        return "float16x64" if self.output_fp16 else "int8x64"
+
     def n_outer_tiles(self) -> tuple[int, int | None]:
         """(num_n_tiles, num_m_tiles) of the n_outer schedule, L1 reserved for the dq+q table.
 
@@ -421,7 +443,7 @@ class FusedGateUpSwiGLU(ScriptOp):
             pair_blocks,
             self.generation,
             force="n_outer",
-            out_dtype="int8x64",
+            out_dtype=self._out_dtype(),
             extra_l1_bytes=dq_bytes,
             min_n_per_tile=2,  # each (gate, up) pair must stay inside one tile
             b_slots=self._b_slots(),
@@ -453,7 +475,7 @@ class FusedGateUpSwiGLU(ScriptOp):
         m_int = _try_int(m)
         if num_m_tiles is not None or m_int is None:
             return 1
-        band_bytes = m_int * band_n_tiles * n_per_tile * get_dtype_size("int8x64")
+        band_bytes = m_int * band_n_tiles * n_per_tile * get_dtype_size(self._out_dtype())
         return band_n_tiles if band_bytes <= _BAND_FLUSH_MAX_BYTES else 1
 
     # ------------------------------------------------------------------ #
@@ -524,8 +546,8 @@ class FusedGateUpSwiGLU(ScriptOp):
                     f"dequant_params leading dims must all be 1; " f"dim {i} = {dim}."
                 )
 
-        if isinstance(self.output, tir.Buffer) and self.output.dtype != "int8x64":
-            raise ValueError(f"output dtype must be int8x64, got {self.output.dtype}.")
+        if isinstance(self.output, tir.Buffer) and self.output.dtype != self._out_dtype():
+            raise ValueError(f"output dtype must be {self._out_dtype()}, got {self.output.dtype}.")
 
         if self.luts is None or _try_int(self.luts.shape[0]) in (0, None):
             raise ValueError("luts is required for the SwiGLU SiLU activation.")
@@ -541,7 +563,7 @@ class FusedGateUpSwiGLU(ScriptOp):
         return {
             "output": BufferInfo(
                 shape=tuple(batch_dims) + (num_n_tiles, m, n_per_tile),
-                dtype="int8x64",
+                dtype=self._out_dtype(),
                 scope=self.matrix_a.scope(),
             )
         }
@@ -641,7 +663,7 @@ class FusedGateUpSwiGLU(ScriptOp):
         flush_tiles = self._band_flush_tiles(m, num_n_tiles, num_m_tiles, n_per_tile)
         out_l1 = A.alloc_buffer(
             (flush_tiles * m, n_per_tile),
-            dtype="int8x64",
+            dtype=self._out_dtype(),
             scope=A.L1,
         )
 
@@ -812,7 +834,7 @@ class FusedGateUpSwiGLU(ScriptOp):
             A.waits(gu_pre_ids(core)[1])
         a_l1 = A.alloc_buffer((m, k_blocks), dtype=self.matrix_a.dtype, scope=A.L1)
         flush_tiles = self._band_flush_tiles(m, band_n_tiles, num_m_tiles, n_per_tile)
-        out_l1 = A.alloc_buffer((flush_tiles * m, n_per_tile), dtype="int8x64", scope=A.L1)
+        out_l1 = A.alloc_buffer((flush_tiles * m, n_per_tile), dtype=self._out_dtype(), scope=A.L1)
         dq_l1 = A.alloc_buffer((band_nblk * 6,), dtype=self.dequant_params.dtype, scope=A.L1)
         # Fresh per-core dq band (offset 0 in L1) — _fused_inner indexes it
         # band-relative via out_base = n_tile.base // 2.
@@ -1214,6 +1236,7 @@ class FusedGateUpSwiGLU(ScriptOp):
         # in the combined dq buffer, where out_base is the logical column
         # offset of the current N tile (matmul-output base // 2).
         out_base = n_tile.base // 2
+        out_dtype, out_fp16 = self._out_dtype(), bool(self.output_fp16)
 
         with A.script():
             for m in A.serial(m_tile_size):
@@ -1221,7 +1244,7 @@ class FusedGateUpSwiGLU(ScriptOp):
                     ifd0_stream = A.decl_stream("int8x64")
                     ifd1_stream = A.decl_stream(dq_tile.dtype)
                     matmul_stream = A.decl_stream("int32x64")
-                    dpu_stream = A.decl_stream("int8x64")
+                    dpu_stream = A.decl_stream(out_dtype)
 
                     # IFD0: stream the M row's a_tile values.
                     for n, r in A.grid(n_per_tile_pair, k_blocks):
@@ -1269,8 +1292,8 @@ class FusedGateUpSwiGLU(ScriptOp):
                                 luts,
                                 n_luts,
                                 method,
-                                tmp.buffer,
-                                acc_lut.buffer,
+                                tmp,
+                                acc_lut,
                                 is_europa,
                             )
                             # up dequant: (up - up_dz) * up_ds.
@@ -1278,12 +1301,12 @@ class FusedGateUpSwiGLU(ScriptOp):
                             regs[1] = regs[1] * regs[5]
                             # SwiGLU product.
                             regs[0] = regs[0] * regs[1]
-                            # Final quantize: prod * down_qs + down_qz, cast int8.
+                            # Final quantize: prod * down_qs + down_qz, cast int8 (or
+                            # prod * down_qs in float16, the zero point unused).
                             regs[6] = A.cast(ifd1_stream.pop(), "float18x64")  # qs
                             regs[7] = A.cast(ifd1_stream.pop(), "float18x64")  # qz
                             regs[0] = regs[0] * regs[6]
-                            regs[0] = regs[0] + regs[7]
-                            dpu_stream.push(A.cast(regs[0], "int8x64"))
+                            dpu_stream.push(_output_expr(regs, out_fp16))
 
                     for j in A.serial(out_per_tile):
                         with A.ODR():
@@ -1390,10 +1413,13 @@ class FusedGateUpSwiGLU(ScriptOp):
         # SwiGLU product.
         prod = emu.rf18(gate_silu * up_dq)
 
-        # Final quantize: prod * qs + qz, cast int8.
+        # Final quantize: prod * qs + qz, cast int8 (float16: prod * qs).
         scaled = emu.rf18(prod * qs_f)
-        shifted = emu.rf18(scaled + qz_f)
-        int8 = emu.round_clip_cast(shifted.astype(np.float32))
+        if self.output_fp16:
+            int8 = scaled.astype(np.float16)
+        else:
+            shifted = emu.rf18(scaled + qz_f)
+            int8 = emu.round_clip_cast(shifted.astype(np.float32))
 
         # Reshape (..., M, N=N_BLOCKS*PWORD) -> split layout
         # (..., num_n_tiles, M, N_per_tile_BLOCKS, PWORD) to match the

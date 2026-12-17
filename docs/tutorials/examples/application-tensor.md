@@ -3,6 +3,12 @@ title: "Raw Tensor Output with Custom Postprocessing"
 ---
 # Raw Tensor Output with Custom Postprocessing
 
+> [!WARNING]
+> **Deprecated:** the YAML pipeline flow (`deploy.py`, `inference.py`, YAML network files and
+> `InferenceStream`). Build new applications with the
+> [Pipeline Builder](../../reference/pipeline-builder/README.md), starting from a Model Zoo recipe.
+> [Moving from YAML pipelines](../../reference/pipeline-builder/README.md#moving-from-yaml-pipelines) gives the replacement for each step.
+
 This example shows how to access raw output tensors from the neural network and perform your own postprocessing in Python. Instead of using the SDK's built-in detection pipeline, it retrieves the YOLOv8 output tensor as a NumPy array, decodes bounding boxes manually, and renders them with OpenCV.
 
 Use this when you need full control over postprocessing logic, want to implement a custom decoder, or are working with a model whose output format is not yet supported by the built-in task handlers.
@@ -39,7 +45,7 @@ from axelera.app.stream import create_inference_stream
 stream = create_inference_stream(
     network="yolov8n-output-tensor",
     sources=[
-        str(config.env.framework / "media/traffic1_1080p.mp4"),
+        str(config.env.framework / "media/h265/traffic1_1080p.mp4"),
     ],
 )
 

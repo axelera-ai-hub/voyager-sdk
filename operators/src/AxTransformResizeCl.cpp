@@ -10,6 +10,15 @@
 #include "AxPlugin.hpp"
 #include "AxStreamerUtils.hpp"
 #include "AxUtils.hpp"
+#include "AxVulkanFrame.hpp"
+
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <optional>
+#include <utility>
+#include <variant>
 
 enum class Interpolation { nearest = 0, bilinear = 1, pillow_bilinear = 2 };
 
@@ -54,15 +63,16 @@ __kernel void resize_kernel_cl(%s__global %s *out, int4 image_dims,
 
 )##";
 
-// Letterbox padding and AIPU input-shape padding must both be colour/
+// Letterbox padding, and AIPU padding when not normalising, must be colour/
 // normalisation-converted exactly like a real sampled pixel (see the
 // corresponding gray/rgba_output[_norm]_cl snippets below) so that, e.g. with
 // a quantization zero-point baked into color_matrix (to_tensor +
-// mean/std/quant_scale/quant_zeropoint), the padded border ends up at the
+// mean/std/quant_scale/quant_zeropoint), the letterbox border ends up at the
 // same quantized "neutral gray" value the model saw at training time,
 // instead of the raw uint8 `border_fill` byte. `border_fill` resolves to
 // either the letterbox `fill` or the AIPU `aipu_fill`, whichever border the
 // pixel falls in -- see the aipu_pad-vs-roi nesting where these are used.
+// With normalisation, the AIPU border is written raw (aipu_fill_write_*_norm).
 //
 // The %s placeholders take the chroma channels of the pre-conversion pixel:
 // for YUV-family inputs this must be the neutral chroma "128, 128" (matching
@@ -87,6 +97,22 @@ const char *fill_write_rgba_plain = R"##(
 const char *fill_write_rgba_norm = R"##(
         advance_uchar4_ptr(out, row * strides.w)[col] = convert_uchar4(convert_char4_sat_rte(
             color_convert_float((uchar4)(border_fill, %s, 255), color_matrix)));
+)##";
+
+//  A quantized output's AIPU border is the model's zero point, already a byte,
+//  so it is written as it is in every channel, as the padding op it replaces does.
+const char *aipu_fill_write_gray_norm = R"##(
+        if (in_aipu_pad) {
+            advance_uchar_ptr(out, row * strides.w)[col] = aipu_fill;
+            return;
+        }
+)##";
+
+const char *aipu_fill_write_rgba_norm = R"##(
+        if (in_aipu_pad) {
+            advance_uchar4_ptr(out, row * strides.w)[col] = (uchar4)(aipu_fill);
+            return;
+        }
 )##";
 
 bool
@@ -138,9 +164,12 @@ add_alpha(AxVideoFormat format)
   return format;
 }
 
-ax_utils::CLProgram::ax_kernel
-build_kernel(ax_utils::CLProgram &program, AxVideoFormat in_format,
-    AxVideoFormat out_format, int flip_type, const resize_properties &prop, int num_planes)
+//  Composing the kernel text is separate from compiling it, because the two
+//  backends compile their own source: this one for the OpenCL driver, and the
+//  GLSL in AxGlslKernels.cpp for Vulkan.
+std::string
+build_kernel_source(AxVideoFormat in_format, AxVideoFormat out_format,
+    int flip_type, const resize_properties &prop, int num_planes, bool has_fp16)
 {
   auto interpolation = prop.interpolation == Interpolation::pillow_bilinear ?
                            ax_utils::Interpolation::pillow_bilinear :
@@ -184,6 +213,10 @@ build_kernel(ax_utils::CLProgram &program, AxVideoFormat in_format,
             || col >= image_dims.z - aipu_pad.s3 || row >= image_dims.w - aipu_pad.s1;
         uchar border_fill = in_aipu_pad ? aipu_fill : fill;
 )##";
+  if (prop.normalization_active) {
+    final_kernel += out_format == AxVideoFormat::GRAY8 ? aipu_fill_write_gray_norm :
+                                                         aipu_fill_write_rgba_norm;
+  }
   final_kernel += fill_write_buf.data();
   final_kernel += R"##(
         return;
@@ -193,18 +226,124 @@ build_kernel(ax_utils::CLProgram &program, AxVideoFormat in_format,
   final_kernel += resize_kernel_coord;
   final_kernel += sampler_code;
   final_kernel += output_code;
-  bool use_fp16 = (interpolation == ax_utils::Interpolation::bilinear)
-                  && program.has_fp16();
-  final_kernel = ax_utils::get_kernel_utils(flip_type, use_fp16) + final_kernel;
+  bool use_fp16 = (interpolation == ax_utils::Interpolation::bilinear) && has_fp16;
+  return ax_utils::get_kernel_utils(flip_type, use_fp16) + final_kernel;
+}
 
-  return program.build_kernel_from_source(final_kernel, "resize_kernel_cl");
+//  The same kernel in GLSL, for the Vulkan compute path. Assembled from the
+//  same decisions as the OpenCL above -- input format, interpolation, plane
+//  count, normalisation, precision -- so the two stay variant-for-variant in
+//  step; what differs is only how each fragment is spelled.
+//
+//  The uniform block is declared in the OpenCL kernel's parameter order, so
+//  the host binds by the same ordinals it always did and nothing here needs a
+//  mapping table.
+std::string
+build_glsl_kernel_source(AxVideoFormat in_format, AxVideoFormat out_format,
+    const resize_properties &prop, int num_planes, bool has_fp16)
+{
+  auto interpolation = prop.interpolation == Interpolation::pillow_bilinear ?
+                           ax_utils::Interpolation::pillow_bilinear :
+                       prop.interpolation == Interpolation::nearest ?
+                           ax_utils::Interpolation::nearest :
+                           ax_utils::Interpolation::bilinear;
+  const bool use_fp16 = (interpolation == ax_utils::Interpolation::bilinear) && has_fp16;
+
+  const auto input = ax_utils::get_glsl_input_details(in_format, interpolation, num_planes);
+  const auto output = ax_utils::get_glsl_output_details(
+      in_format, out_format, prop.normalization_active);
+
+  std::string src = ax_utils::get_glsl_kernel_utils(use_fp16);
+  src += ax_utils::get_glsl_buffer_declarations(in_format, num_planes);
+  //  In the OpenCL kernel's parameter order, so member index is the argument
+  //  ordinal and the host needs no mapping table.
+  src += ax_utils::get_glsl_params_block(in_format, num_planes, R"##(    ivec4 image_dims;
+    ivec4 strides;
+    ivec4 offsets;
+    ivec4 roi;
+    int   crop_x;
+    int   crop_y;
+    uint  fill;
+    vec4  color_matrix_r0;
+    vec4  color_matrix_r1;
+    vec4  color_matrix_r2;
+    vec4  color_matrix_r3;
+    vec4  transform_matrix_r0;
+    vec4  transform_matrix_r1;
+    vec4  transform_matrix_r2;
+    vec4  transform_matrix_r3;
+    ivec4 aipu_pad;
+    uint  aipu_fill;
+)##");
+  src += ax_utils::get_glsl_image_description({ "p.image_dims.x", "p.image_dims.y", "p.crop_x",
+      "p.crop_y", "p.fill", "p.transform_matrix_r0.x", "p.transform_matrix_r1.y" });
+  src += ax_utils::get_glsl_common_utils();
+  src += input.input_params;
+  src += output.input_params;
+
+  //  Same nesting as the OpenCL: a pixel outside the ROI is either letterbox
+  //  border or the AIPU's outer padding, and neither needs any sampling work.
+  src += R"##(
+void main() {
+    int col = int(gl_GlobalInvocationID.x);
+    int row = int(gl_GlobalInvocationID.y);
+    if (row >= p.image_dims.w || col >= p.image_dims.z) {
+        return;
+    }
+
+    if (col < p.roi.x || row < p.roi.y || col >= p.roi.x + p.roi.z
+        || row >= p.roi.y + p.roi.w) {
+        bool in_aipu_pad = col < p.aipu_pad.z || row < p.aipu_pad.x
+            || col >= p.image_dims.z - p.aipu_pad.w
+            || row >= p.image_dims.w - p.aipu_pad.y;
+        uint border_fill = in_aipu_pad ? p.aipu_fill : p.fill;
+)##";
+  if (prop.normalization_active) {
+    src += out_format == AxVideoFormat::GRAY8 ?
+               "        if (in_aipu_pad) {\n"
+               "            store_gray(col, row, p.aipu_fill);\n"
+               "            return;\n"
+               "        }\n" :
+               "        if (in_aipu_pad) {\n"
+               "            store_pixel(col, row, uvec4(p.aipu_fill));\n"
+               "            return;\n"
+               "        }\n";
+  }
+  src += ax_utils::get_glsl_border_write(in_format, out_format, prop.normalization_active);
+  src += R"##(        return;
+    }
+
+    float col_c = float(col) + 0.5;
+    float row_c = float(row) + 0.5;
+    vec2 corrected = vec2(
+        p.transform_matrix_r0.x * col_c + p.transform_matrix_r0.y * row_c
+            + p.transform_matrix_r0.z,
+        p.transform_matrix_r1.x * col_c + p.transform_matrix_r1.y * row_c
+            + p.transform_matrix_r1.z);
+
+)##";
+  src += input.sampler;
+  src += output.sampler;
+  src += "}\n";
+  return src;
+}
+
+ax_utils::CLProgram::ax_kernel
+build_kernel(ax_utils::CLProgram &program, AxVideoFormat in_format,
+    AxVideoFormat out_format, int flip_type, const resize_properties &prop, int num_planes)
+{
+  auto source = build_kernel_source(
+      in_format, out_format, flip_type, prop, num_planes, program.has_fp16());
+  return program.build_kernel_from_source(source, "resize_kernel_cl");
 }
 
 class CLResize
 {
   public:
   CLResize(opencl_details *display, Ax::Logger &logger)
-      : program("", display, logger)
+      : cl_context(display ? std::optional<ax_utils::opencl_details>(*display) : std::nullopt),
+        cl_logger(logger),
+        vk_frames(logger, "resize_cl")
   {
   }
 
@@ -226,13 +365,12 @@ class CLResize
 
   ax_utils::CLProgram::ax_buffer create_buffer(const buffer_details &info, cl_mem_flags flags)
   {
-    return program.create_buffer(info, flags);
+    return cl().create_buffer(info, flags);
   }
 
   int run(const buffer_details &in, const buffer_details &out, const resize_properties &prop)
   {
     auto num_planes = ax_utils::get_num_planes(in);
-    auto converter = get_converter(program, in.format, out.format, 0, prop, num_planes);
     bool start_flush = prop.downstream_supports_opencl == 0;
     //  aipu_padding, when set, is an extra border (independent of letterboxing)
     //  added around the resized/letterboxed content to satisfy the AIPU's
@@ -291,24 +429,91 @@ class CLResize
     cl_int4 aipu_pad = { pad_top, pad_bottom, pad_left, pad_right };
     cl_uchar aipu_fill = prop.aipu_fill;
     auto image_dims = ax_utils::image_dims_for_crop(in, out);
-    auto outbuf = program.create_buffer(out, CL_MEM_WRITE_ONLY | CL_MEM_USE_HOST_PTR);
-    auto ri = prop.normalization_active ?
-                  ax_utils::prepare_run_inputs(program, in, out, num_planes, mul_, add_) :
-                  ax_utils::prepare_run_inputs(program, in, out, num_planes);
 
-    program.set_kernel_args(converter, 0, ri.in_bufs, *outbuf, image_dims,
+    if (auto frame = vk_frames.frame(in, out)) {
+      //  The same argument list, in the same order, against the same host
+      //  allocations; only the strides and colour matrix have to be recomputed
+      //  because prepare_run_inputs also creates cl_mem, which this path does
+      //  not want.
+      auto &vk_kernel
+          = vk_converter(*frame->program, in.format, out.format, 0, prop, num_planes);
+      const auto color_matrix
+          = prop.normalization_active ?
+                ax_utils::get_color_conversion_matrix_with_norm(
+                    in.format, out.format, mul_, add_) :
+                ax_utils::get_color_conversion_matrix(in.format, out.format);
+      frame->program->set_kernel_args(vk_kernel, 0, frame->in, frame->out,
+          image_dims, ax_utils::build_strides(in, out),
+          ax_utils::build_offsets(in, out, num_planes), roi, (cl_int) in.crop_x,
+          (cl_int) in.crop_y, fill, ax_utils::VkProgram::Mat34Rows{ color_matrix.s },
+          ax_utils::VkProgram::Mat34Rows{ transform.s }, aipu_pad, aipu_fill);
+      ax_utils::dispatch_vulkan(*frame->program, vk_kernel, out.width, out.height, in, out);
+      return 0;
+    }
+
+    //  Everything below this point builds or touches OpenCL, so it all sits
+    //  after the Vulkan decision: on a machine with no OpenCL device, asking
+    //  for one is fatal rather than merely wasteful.
+    auto converter = get_converter(cl(), in.format, out.format, 0, prop, num_planes);
+    auto outbuf = cl().create_buffer(out, CL_MEM_WRITE_ONLY | CL_MEM_USE_HOST_PTR);
+    auto ri = prop.normalization_active ?
+                  ax_utils::prepare_run_inputs(cl(), in, out, num_planes, mul_, add_) :
+                  ax_utils::prepare_run_inputs(cl(), in, out, num_planes);
+
+    cl().set_kernel_args(converter, 0, ri.in_bufs, *outbuf, image_dims,
         ri.strides, ri.offsets, roi, (cl_int) in.crop_x, (cl_int) in.crop_y,
         fill, ri.color_matrix, transform, aipu_pad, aipu_fill);
-    return run_kernel(program, converter, in, out, ri.in_bufs[0], outbuf, start_flush);
+    return run_kernel(cl(), converter, in, out, ri.in_bufs[0], outbuf, start_flush);
   }
 
   bool can_use_dmabuf() const
   {
-    return program.can_use_dmabuf();
+    //  Asked during caps negotiation, before any frame. With Vulkan requested
+    //  it must not build an OpenCL device to answer; the Vulkan device does.
+    return vk_frames.requested() ? ax_utils::vulkan_compute_can_import_dmabuf() :
+                                   cl().can_use_dmabuf();
+  }
+
+  //  The `vulkan` property: how a pipeline asks this operator to run its
+  //  kernel on Vulkan rather than OpenCL.
+  void request_vulkan(bool requested)
+  {
+    vk_frames.request(requested);
+  }
+
+  //  Built on first OpenCL use, never at construction: a run whose every frame
+  //  goes to Vulkan must work on a box that has no OpenCL device at all, and
+  //  CLProgram's constructor needs one.
+  ax_utils::CLProgram &cl() const
+  {
+    if (!cl_program) {
+      cl_program.emplace("", cl_context ? &*cl_context : nullptr, cl_logger);
+    }
+    return *cl_program;
   }
 
   private:
-  CLProgram program;
+  //  Everything the Vulkan path needs for one frame, or nothing when this
+  //  frame has to stay on OpenCL.
+  ax_utils::VkProgram::Kernel &vk_converter(ax_utils::VkProgram &vk,
+      AxVideoFormat in_format, AxVideoFormat out_format, int flip_type,
+      const resize_properties &prop, int num_planes)
+  {
+    //  VkProgram caches on the source text, so recomposing it per frame costs
+    //  the string build and no compilation.
+    (void) flip_type;
+    auto source = build_glsl_kernel_source(
+        in_format, out_format, prop, num_planes, vk.has_fp16());
+    return vk.build_kernel_from_source(source, "main");
+  }
+
+  //  A copy, not the caller's pointer: the handle behind it is destroyed when
+  //  initialisation returns, while the device may not be built until the
+  //  first frame that needs one.
+  mutable std::optional<ax_utils::opencl_details> cl_context;
+  Ax::Logger &cl_logger;
+  mutable std::optional<ax_utils::CLProgram> cl_program;
+  ax_utils::VulkanFrames vk_frames;
   int error{};
   std::vector<cl_float> mul_{ 1.0F, 1.0F, 1.0F, 1.0F };
   std::vector<cl_float> add_{ 0.0F, 0.0F, 0.0F, 0.0F };
@@ -337,6 +542,8 @@ allowed_properties()
     //  For fusing the AIPU's extra input-shape padding into this kernel
     "aipu_padding",
     "aipu_fill",
+    //  Run this operator's kernel on Vulkan compute rather than OpenCL.
+    "vulkan",
 
   };
   return allowed_properties;
@@ -349,6 +556,8 @@ init_and_set_static_properties_with_context(
   auto prop = std::make_shared<resize_properties>();
   prop->resize = std::make_unique<CLResize>(
       static_cast<ax_utils::opencl_details *>(context), logger);
+  prop->resize->request_vulkan(
+      Ax::get_property(input, "vulkan", "resize_cl_static_properties", false));
   prop->size = Ax::get_property(input, "size", "resize_cl_static_properties", prop->size);
   prop->width = Ax::get_property(input, "width", "resize_cl_static_properties", prop->width);
   prop->height

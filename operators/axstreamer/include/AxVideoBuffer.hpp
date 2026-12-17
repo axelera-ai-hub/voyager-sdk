@@ -9,6 +9,24 @@
 namespace Ax
 {
 
+/// @brief A 4:2:0 or 4:2:2 frame's natural row width: an odd width padded to even.
+///
+/// Chroma covers every pixel, so an odd frame has (width + 1) / 2 chroma
+/// columns; padding the width keeps an NV12 or NV16 chroma row whole UV pairs
+/// and an I420 or Y42B chroma row exactly half a luma row.
+inline int
+padded_chroma_width(int width)
+{
+  return width + (width & 1);
+}
+
+/// @brief A 4:2:0 frame's chroma rows: (height + 1) / 2, so an odd height keeps its last.
+inline int
+chroma_420_rows(int height)
+{
+  return (height + 1) / 2;
+}
+
 /// @brief A buffer wrapper for contiguous planar YUV video data
 /// This class manages a contiguous buffer for video frames and provides
 /// conversion utilities to cv::Mat and AxVideoInterface
@@ -126,7 +144,8 @@ class VideoBuffer
     return strides_.size() > 2 ? strides_[2] : 0;
   }
 
-  /// @brief Convert to cv::Mat (single-channel, height * 1.5)
+  /// @brief Convert to cv::Mat (single-channel: for 4:2:0 and 4:2:2, height
+  /// plus its chroma rows by padded_chroma_width)
   /// The returned Mat references the internal buffer (no copy)
   /// @return cv::Mat wrapping the buffer
   cv::Mat to_cvmat();
@@ -137,13 +156,19 @@ class VideoBuffer
   AxVideoInterface to_video_interface();
 
   /// @brief Create VideoBuffer from existing AxVideoInterface
-  /// This performs a copy if the source is not contiguous
+  /// This performs a copy if the source is not contiguous. A 4:2:0 or 4:2:2
+  /// source holds (width + 1) / 2 chroma columns, so an NV12 or NV16 chroma row
+  /// is padded_chroma_width(width) bytes, and a 4:2:0 one
+  /// chroma_420_rows(height) chroma rows.
   /// @param video Source video interface
   /// @return New VideoBuffer with copied data
   static VideoBuffer from_video_interface(const AxVideoInterface &video);
 
   /// @brief Wrap external buffer without taking ownership
-  /// The external buffer must remain valid for the lifetime of this VideoBuffer
+  /// The external buffer must remain valid for the lifetime of this
+  /// VideoBuffer. Without strides it must hold get_buffer_size(width, height,
+  /// format) bytes: an odd 4:2:0 or 4:2:2 frame is padded_chroma_width(width)
+  /// wide, and a 4:2:0 one has chroma_420_rows(height) chroma rows.
   /// @param data Pointer to buffer (contiguous or strided)
   /// @param width Frame width
   /// @param height Frame height
@@ -186,20 +211,24 @@ class VideoBuffer
 
   size_t y_plane_size() const
   {
+    if (format_ == AxVideoFormat::I420 || format_ == AxVideoFormat::NV12
+        || format_ == AxVideoFormat::Y42B || format_ == AxVideoFormat::NV16) {
+      return static_cast<size_t>(padded_chroma_width(width_)) * height_;
+    }
     return width_ * height_;
   }
 
   size_t uv_plane_size() const
   {
     if (format_ == AxVideoFormat::I420) {
-      return (width_ / 2) * (height_ / 2);
+      return static_cast<size_t>(padded_chroma_width(width_) / 2) * chroma_420_rows(height_);
     } else if (format_ == AxVideoFormat::NV12) {
-      return width_ * (height_ / 2);
+      return static_cast<size_t>(padded_chroma_width(width_)) * chroma_420_rows(height_);
     } else if (format_ == AxVideoFormat::NV16) {
-      return width_ * height_;
+      return static_cast<size_t>(padded_chroma_width(width_)) * height_;
     } else if (format_ == AxVideoFormat::Y42B) {
       // 4:2:2 planar: chroma is half width, full height
-      return (width_ / 2) * height_;
+      return static_cast<size_t>(padded_chroma_width(width_) / 2) * height_;
     } else if (format_ == AxVideoFormat::Y444) {
       return width_ * height_;
     }

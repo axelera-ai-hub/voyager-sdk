@@ -10,8 +10,9 @@ that head's output quant params and a P@V launch. This op keeps the core op's da
 per row (same DPU programs, same arithmetic, same register footprint) but feeds all
 ``kv_groups`` heads of the core's band through one launch of each stage: the query band is
 the M dimension of the QK+softmax datapath, the cast covers the band, and P@V streams the
-band's output quant params per (row, block) through IFD1. Decode only (batch 1, seq_len 1),
-GQA, additive LUT chains. Bit-identical to the core op; ``emulate`` delegates to its
+band's output quant params per (row, block) through IFD1. Decode only (seq_len 1),
+GQA, additive LUT chains. At batch > 1 the band runs one (row, KV head) pair at a time with
+the K/V of the next pair prefetched into a second L1 slot (``SDPABand._rows``). Bit-identical to the core op; ``emulate`` delegates to its
 reference. The op runs one core's band of KV heads inside a region the caller has opened
 (``band=(core, kv_lo, kv_hi)``); the caller partitions the heads and places the barriers.
 
@@ -50,6 +51,8 @@ _tensor: Any = MetisTypes[tir.Buffer, "..."]
 
 _LOAD_K_CHANNEL = 0
 _LOAD_V_CHANNEL = 1
+# K/V L1 slots of the batched band (3 measured no faster: the pair is compute-bound).
+_ROW_KV_SLOTS = 2
 # The packed softmax program needs one DPU register more than the core op's, which is at the
 # limit at 64 context blocks; wider contexts stage the separate constants.
 PACKED_MAX_BLOCKS = 32
@@ -275,7 +278,11 @@ class SDPABand(ScriptOp):
     attention_output_dequantizer_scale = Arg(_tensor, description="fq_scale * v_scale.")
     query_quantizer_zero_point = Arg(_tensor, description="Must be zero.")
     value_quantizer_zero_point = Arg(_tensor, description="Must be zero.")
-    attention_mask = Arg(_tensor, description="(1, 1, 1, context_len_blocks), broadcast.")
+    attention_mask = Arg(
+        _tensor,
+        description="(batch, 1, 1, context_len_blocks): one mask row per batch row, broadcast "
+        "over the heads; a (1, 1, 1, context_len_blocks) mask is shared by every row.",
+    )
     attention_output_quantizer = Arg(
         _tensor,
         description="Interleaved per-channel [scale, zp] params of the int8 output.",
@@ -329,8 +336,9 @@ class SDPABand(ScriptOp):
             num_query_heads=int(self.query.shape[1]),
             num_kv_heads=int(self.key.shape[1]),
         )
-        if int(self.query.shape[2]) != 1 or int(self.query.shape[0]) != 1:
-            raise NotImplementedError("sdpa_band is the decode (batch 1, seq_len 1) schedule")
+        if int(self.query.shape[2]) != 1:
+            raise NotImplementedError("sdpa_band is the decode (seq_len 1) schedule")
+        batch = int(self.query.shape[0])
         context_len = int(self.key.shape[2])
         if context_len % PWORD != 0:
             raise NotImplementedError(
@@ -338,8 +346,11 @@ class SDPABand(ScriptOp):
             )
         if int(self.attention_mask.shape[-1]) != context_len // PWORD:
             raise NotImplementedError("sdpa_band needs a mask spanning the full context")
-        if any(int(s) != 1 for s in self.attention_mask.shape[:-1]):
-            raise NotImplementedError("sdpa_band needs a broadcast (1, 1, 1, blocks) mask")
+        mask_lead = [int(s) for s in self.attention_mask.shape[:-1]]
+        if any(s != 1 for s in mask_lead[1:]) or mask_lead[0] not in (1, batch):
+            raise NotImplementedError(
+                "sdpa_band needs a (1 or batch, 1, 1, blocks) mask, broadcast over the heads"
+            )
         if len(tuple(self.band)) != 3:
             raise ValueError("band must be (core, kv_lo, kv_hi)")
         if self.packed_consts is not None:
@@ -408,21 +419,29 @@ class SDPABand(ScriptOp):
                 (context_len_blocks, dv_blocks), weightset_offset=half_ws, n_weightsets=half_ws
             ),
         )
-        key_l1 = A.alloc_buffer((context_len, head_dim_blocks), dtype=key.dtype, scope=A.L1)
+        batch_size = int(query.shape[0])
         key_T = A.alloc_buffer(
             (head_dim_blocks * PWORD, context_len_blocks), dtype=key.dtype, scope=A.L1
         )
-        value_l1 = A.alloc_buffer((context_len, dv_blocks), dtype=value.dtype, scope=A.L1)
-        mask_l1 = A.alloc_buffer((1, context_len_blocks), dtype=attention_mask.dtype, scope=A.L1)
         scores_with_stats = A.alloc_buffer(
             (kv_groups, context_len_blocks + 1), "float16x64", scope=A.L1
         )
         quantized_scores = A.alloc_buffer((kv_groups, context_len_blocks), "int8x64", scope=A.L1)
-        query_band_l1 = A.alloc_buffer(
-            (kv_groups, 1, head_dim_blocks), dtype=query.dtype, scope=A.L1
-        )
-        output_band_l1 = A.alloc_buffer((kv_groups, 1, dv_blocks), dtype=output.dtype, scope=A.L1)
-        oq_l1 = A.alloc_buffer((2 * kv_groups * dv_blocks,), output_quantizer.dtype, scope=A.L1)
+        if batch_size == 1:
+            key_l1 = A.alloc_buffer((context_len, head_dim_blocks), dtype=key.dtype, scope=A.L1)
+            value_l1 = A.alloc_buffer((context_len, dv_blocks), dtype=value.dtype, scope=A.L1)
+            mask_l1 = A.alloc_buffer(
+                (1, context_len_blocks), dtype=attention_mask.dtype, scope=A.L1
+            )
+            query_band_l1 = A.alloc_buffer(
+                (kv_groups, 1, head_dim_blocks), dtype=query.dtype, scope=A.L1
+            )
+            output_band_l1 = A.alloc_buffer(
+                (kv_groups, 1, dv_blocks), dtype=output.dtype, scope=A.L1
+            )
+            oq_l1 = A.alloc_buffer(
+                (2 * kv_groups * dv_blocks,), output_quantizer.dtype, scope=A.L1
+            )
 
         # Straight-line (batch 1): a loop over batch would let the loop-invariant
         # operand loads and the K/V sync be hoisted apart from the K/V loads.
@@ -479,6 +498,25 @@ class SDPABand(ScriptOp):
                 )
                 return consts, (_flat(out_dq_l1), 0)
 
+            if batch_size > 1:
+                self._rows(
+                    core,
+                    kv_lo,
+                    kv_hi,
+                    kv_groups,
+                    _consts,
+                    imc_k,
+                    imc_v,
+                    key_T,
+                    oq_flat,
+                    scores_with_stats,
+                    quantized_scores,
+                    generation,
+                    before_kv,
+                    kv_landed,
+                    end,
+                )
+                return
             mask_src = attention_mask[(0,) * n_mask_leading + (slice(None), slice(None))]
             atomic.copy(mask_src, output=mask_l1, core=core)
             k_id, v_id = f"sdpa_band_k_{core}", f"sdpa_band_v_{core}"
@@ -554,6 +592,148 @@ class SDPABand(ScriptOp):
                 atomic.copy(
                     output_band_l1, output=output[batch, head_base:head_end, :, :], core=core
                 )
+
+    def _rows(
+        self,
+        core,
+        kv_lo,
+        kv_hi,
+        kv_groups,
+        consts_fn,
+        imc_k,
+        imc_v,
+        key_T,
+        oq_flat,
+        scores_with_stats,
+        quantized_scores,
+        generation,
+        before_kv,
+        kv_landed,
+        end,
+    ) -> None:
+        """The batched band (batch > 1): every row's query band, mask row and the band's output
+        quant params staged once, then one (row, KV head) pair at a time with its K/V in one
+        of two L1 slots (pair i+1 is launched as soon as pair i's K/V have landed), and the
+        rows' outputs written back in one copy. ``before_kv`` runs before the first K/V
+        launch, ``kv_landed`` after the first pair landed, ``end`` before the output copy; a
+        caller streaming its own DMAs must keep them waited between those hooks, since every
+        pair's wait retires the oldest launch on its channel."""
+        query, key, value, output = self.query, self.key, self.value, self.output
+        attention_mask = self.attention_mask
+        batch = int(query.shape[0])
+        context_len = int(key.shape[2])
+        context_len_blocks = context_len // PWORD
+        head_dim_blocks = int(key.shape[3])
+        dv_blocks = int(output.shape[-1])
+        n_exp_luts = int(self.neg_exp_lut.shape[0])
+        n_inv_luts = int(self.inv_lut.shape[0])
+        head_base, head_end = kv_lo * kv_groups, kv_hi * kv_groups
+        band_heads = head_end - head_base
+
+        pairs = [(b, kv_h) for b in range(batch) for kv_h in range(kv_lo, kv_hi)]
+        n_slots = min(_ROW_KV_SLOTS, len(pairs))
+        slots = [
+            (
+                A.alloc_buffer((context_len, head_dim_blocks), dtype=key.dtype, scope=A.L1),
+                A.alloc_buffer((context_len, dv_blocks), dtype=value.dtype, scope=A.L1),
+            )
+            for _ in range(n_slots)
+        ]
+        mask_rows = int(attention_mask.shape[0])
+        mask_rows_l1 = A.alloc_buffer(
+            (mask_rows, context_len_blocks), dtype=attention_mask.dtype, scope=A.L1
+        )
+        query_rows_l1 = A.alloc_buffer(
+            (batch, band_heads, 1, head_dim_blocks), dtype=query.dtype, scope=A.L1
+        )
+        output_rows_l1 = A.alloc_buffer(
+            (batch, band_heads, 1, dv_blocks), dtype=output.dtype, scope=A.L1
+        )
+        # One buffer per KV head: _pv_band re-views its operand from offset 0.
+        oq_l1 = [
+            A.alloc_buffer(
+                (2 * kv_groups * dv_blocks,), self.attention_output_quantizer.dtype, scope=A.L1
+            )
+            for _ in range(kv_lo, kv_hi)
+        ]
+
+        def ids(slot):
+            return f"sdpa_band_k_{core}_{slot}", f"sdpa_band_v_{core}_{slot}"
+
+        def issue(slot, b, kv_h):
+            key_dst, value_dst = slots[slot]
+            k_id, v_id = ids(slot)
+            atomic.copy(
+                key[b, kv_h, :, :], output=key_dst, core=core, channel=_LOAD_K_CHANNEL, id=k_id
+            )
+            atomic.copy(
+                value[b, kv_h, :, :],
+                output=value_dst,
+                core=core,
+                channel=_LOAD_V_CHANNEL,
+                id=v_id,
+            )
+
+        # The small operands staged first (each copy waited by the compiler: the strided
+        # query copy lowers to several DMAs, which one software wait would not retire).
+        atomic.copy(
+            _alias(attention_mask, (mask_rows, context_len_blocks)), output=mask_rows_l1, core=core
+        )
+        atomic.copy(query[:, head_base:head_end, :, :], output=query_rows_l1, core=core)
+        for j, kv_h in enumerate(range(kv_lo, kv_hi)):
+            atomic.copy(
+                oq_flat[tir.Ramp(2 * kv_h * kv_groups * dv_blocks, 1, 2 * kv_groups * dv_blocks)],
+                output=oq_l1[j],
+                core=core,
+            )
+        before_kv()
+        for i in range(n_slots - 1):
+            issue(i, *pairs[i])
+        for i, (b, kv_h) in enumerate(pairs):
+            slot = i % n_slots
+            # Keep n_slots - 1 pairs in flight: the slot pair i + n_slots - 1 lands in is the
+            # one pair i - 1 just finished with.
+            if i + n_slots - 1 < len(pairs):
+                issue((i + n_slots - 1) % n_slots, *pairs[i + n_slots - 1])
+            A.waits(*ids(slot))
+            if i == 0:
+                kv_landed()
+            key_src, value_src = slots[slot]
+            axcore.transpose(key_src, (1, 0), key_T)
+            atomic.load_imc(key_T, imc_k, core=core, generation=generation)
+            atomic.load_imc(value_src, imc_v, core=core, generation=generation)
+
+            g0 = (kv_h - kv_lo) * kv_groups
+            heads = tir.Ramp(g0, 1, kv_groups)
+            consts, out_dq = consts_fn()
+            _qk_softmax_band(
+                bs(query_rows_l1, b, heads, 0, tir.Ramp(0, 1, head_dim_blocks)),
+                imc_k,
+                bs(
+                    mask_rows_l1,
+                    tir.Ramp(b if mask_rows > 1 else 0, 1, 1),
+                    tir.Ramp(0, 1, context_len_blocks),
+                ),
+                scores_with_stats,
+                n_exp_luts,
+                n_inv_luts,
+                **consts,
+            )
+            atomic.dpu_cast(
+                scores_with_stats[0:kv_groups, 0:context_len_blocks],
+                quantized_scores,
+                core=core,
+            )
+            _pv_band(
+                quantized_scores,
+                imc_v,
+                scores_with_stats,
+                oq_l1[kv_h - kv_lo],
+                bs(output_rows_l1, b, heads, 0, tir.Ramp(0, 1, dv_blocks)),
+                out_dq,
+            )
+        end()
+        atomic.copy(output_rows_l1, output=output[:, head_base:head_end, :, :], core=core)
 
     def emulate(self) -> None:  # type: ignore[override]
         additive = ChainedLUTMethod.ADDITIVE.value

@@ -225,7 +225,8 @@ video_from_cvmat(const cv::Mat &mat, AxVideoFormat format)
   video.data = mat.data;
 
   // For planar YUV formats (NV12, I420), the cv::Mat is stored as a single-channel
-  // image with height * 1.5, where width is the actual frame width
+  // image with height * 1.5 rows. VideoBuffer::to_cvmat pads an odd width to even,
+  // so width comes back padded; VideoBuffer::to_video_interface keeps the real one.
   if (format == AxVideoFormat::NV12 || format == AxVideoFormat::I420) {
     video.info.width = mat.cols;
     video.info.height = mat.rows * 2 / 3; // Actual frame height
@@ -245,7 +246,7 @@ video_from_cvmat(const cv::Mat &mat, AxVideoFormat format)
       video.strides = { y_stride, u_stride, v_stride };
 
       size_t y_size = y_stride * video.info.height;
-      size_t u_size = (u_stride / 2) * (video.info.height / 2);
+      size_t u_size = u_stride * chroma_420_rows(video.info.height);
       video.offsets = { 0, y_size, y_size + u_size };
     }
   } else {

@@ -30,9 +30,15 @@ def _declared(init_path: Path, name: str):
     learn by executing the package is not a declaration this promises to see.
     """
     for node in ast.parse(init_path.read_text()).body:
-        if not isinstance(node, ast.Assign):
+        # `NAME: type = value` declares as plainly as `NAME = value`; skipping it would read
+        # an annotated declaration as no declaration at all.
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets = [node.target]
+        else:
             continue
-        for target in node.targets:
+        for target in targets:
             if isinstance(target, ast.Name) and target.id == name:
                 try:
                     return ast.literal_eval(node.value)
@@ -91,7 +97,7 @@ def _address(tag: str) -> tuple[str, ...]:
 
 
 def family(tag: str) -> str:
-    """The driver family the model belongs to (`llm`, `vision`).
+    """The driver family the model belongs to (`llm`, `vlm`, `vision`, `decision`).
 
     The FIRST component below `model_axscript`, not the parent directory: where a family
     groups its models by task the parent is the task, and it is the family that selects
@@ -116,19 +122,62 @@ def task(tag: str) -> str:
     return address[1]
 
 
+def declared(tag: str, name: str):
+    """The literal the model `tag`'s `__init__.py` assigns to `name`, or None; never imported.
+
+    For a door that must agree with a driver on a card's plain declaration (`EVAL_ENGINE`)
+    without paying for the import the driver itself does.
+    """
+    return _declared(model_dir(tag) / "__init__.py", name)
+
+
+def supported_generations(tag: str) -> tuple[str, ...] | None:
+    """The hardware generations the model `tag` may be built for, upper-cased, or None for all.
+
+    A model whose kernels exist on one part only declares it in its `__init__.py`, e.g.
+    `SUPPORTED_GENERATIONS = ("EUROPA",)`; the door refuses every other `--generation` before
+    anything is downloaded or calibrated. Undeclared means every generation. Read rather than
+    imported, like `MODEL_TAG`, so the refusal costs nothing.
+    """
+    from model_axscript.shared.hardware import supported_generation
+
+    init_path = model_dir(tag) / "__init__.py"
+    declared = _declared(init_path, "SUPPORTED_GENERATIONS")
+    if declared is None:
+        return None
+    # Refused rather than coerced: a bare "EUROPA" would iterate as six one-letter names, and
+    # an empty tuple would refuse every build. Both are a typo in the card, not a choice.
+    if isinstance(declared, str):
+        raise ValueError(
+            f"SUPPORTED_GENERATIONS in {init_path} must be a tuple of generation names, not a "
+            f"single string: write ({declared!r},)"
+        )
+    if not declared:
+        raise ValueError(f"SUPPORTED_GENERATIONS in {init_path} is empty; leave it out instead")
+    return tuple(supported_generation(generation) for generation in declared)
+
+
+def required_device_memory_gib(tag: str) -> float | None:
+    """The device DDR in GiB the model `tag` needs to load, or None when any card will do.
+
+    A model whose weights only fit a larger card declares it in its `__init__.py`, e.g.
+    `REQUIRED_DEVICE_MEMORY_GIB = 64`, compared against the DDR `axdevice` prints beside the
+    card (the runtime's `max_memory`). The door refuses a smaller card before it loads
+    anything. Read rather than imported, like `MODEL_TAG`.
+    """
+    init_path = model_dir(tag) / "__init__.py"
+    declared = _declared(init_path, "REQUIRED_DEVICE_MEMORY_GIB")
+    if declared is None:
+        return None
+    # bool is an int, and True would read as a 1 GiB floor: a typo, not a size.
+    if isinstance(declared, bool) or not isinstance(declared, (int, float)) or declared <= 0:
+        raise ValueError(
+            f"REQUIRED_DEVICE_MEMORY_GIB in {init_path} must be a positive number of GiB, "
+            f"got {declared!r}"
+        )
+    return declared
+
+
 def package(tag: str) -> str:
     """The importable package path of the model `tag` names."""
     return ".".join((_ROOT.name, *_address(tag)))
-
-
-def declares(tag: str, name: str, default=None):
-    """What the model `tag` declares for `name` at module scope, or `default`.
-
-    The generalisation of the `MODEL_TAG` read, for the handful of facts the front door
-    needs BEFORE deciding what to run -- and so before it can afford to import anything.
-    `DRIVER` is the one today: a model whose verbs are answered by a driver other than its
-    family's default names it, and the family driver hands every verb to that one. A
-    two-tower VLM declares `vl_entry` this way.
-    """
-    value = _declared(model_dir(tag) / "__init__.py", name)
-    return default if value is None else value

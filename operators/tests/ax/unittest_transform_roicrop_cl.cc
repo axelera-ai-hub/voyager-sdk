@@ -1,8 +1,6 @@
 // Copyright Axelera AI, 2026
 #include "unittest_ax_common.h"
 
-extern bool has_opencl_platform();
-
 namespace
 {
 const auto crop_cl_lib = "roicrop_cl";
@@ -11,7 +9,7 @@ const auto crop_cl_lib = "roicrop_cl";
 
 TEST(roicrop_cl, meta_and_cropping_x_fails)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -23,7 +21,7 @@ TEST(roicrop_cl, meta_and_cropping_x_fails)
 
 TEST(roicrop_cl, meta_and_cropping_y_fails)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -35,7 +33,7 @@ TEST(roicrop_cl, meta_and_cropping_y_fails)
 
 TEST(roicrop_cl, meta_and_cropping_width_fails)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -47,7 +45,7 @@ TEST(roicrop_cl, meta_and_cropping_width_fails)
 
 TEST(roicrop_cl, meta_and_cropping_height_fails)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -59,7 +57,7 @@ TEST(roicrop_cl, meta_and_cropping_height_fails)
 
 TEST(roicrop_cl, no_meta_missing_coords_fails)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -73,7 +71,7 @@ TEST(roicrop_cl, no_meta_missing_coords_fails)
 
 TEST(roicrop_cl, crop_box)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -97,7 +95,7 @@ TEST(roicrop_cl, crop_box)
 
 TEST(roicrop_cl, x_bounds)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -116,7 +114,7 @@ TEST(roicrop_cl, x_bounds)
 
 TEST(roicrop_cl, y_bounds)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -135,7 +133,7 @@ TEST(roicrop_cl, y_bounds)
 
 TEST(roicrop_cl, width_clipped)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -159,7 +157,7 @@ TEST(roicrop_cl, width_clipped)
 
 TEST(roicrop_cl, height_clipped)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> input = {
@@ -203,7 +201,7 @@ make_rgba_image(int width, int height)
 
 TEST(roicrop_cl, transform_crops_correct_pixels)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
 
@@ -248,7 +246,7 @@ TEST(roicrop_cl, transform_crops_correct_pixels)
 
 TEST(roicrop_cl, transform_out_of_bounds_fills_black)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
 
@@ -308,7 +306,7 @@ TEST(roicrop_cl, transform_out_of_bounds_fills_black)
 // output, not exact per-plane byte values.
 TEST(roicrop_cl, y444_crop_to_rgba)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
 
@@ -353,7 +351,7 @@ TEST(roicrop_cl, y444_crop_to_rgba)
 
 TEST(roicrop_cl, query_supports_opencl_buffers)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> props = {
@@ -372,7 +370,7 @@ TEST(roicrop_cl, query_supports_opencl_buffers)
 // Without a format option, RGB input → RGBA output (add_alpha).
 TEST(roicrop_cl, oob_crop_rgb_input_defaults_to_rgba)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   // left=-4 puts the ROI partially outside the left edge.
@@ -396,7 +394,7 @@ TEST(roicrop_cl, oob_crop_rgb_input_defaults_to_rgba)
 // format is applied to the output.
 TEST(roicrop_cl, oob_crop_explicit_format_bgra)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> props = {
@@ -420,7 +418,7 @@ TEST(roicrop_cl, oob_crop_explicit_format_bgra)
 // output format matches the input format.
 TEST(roicrop_cl, inbounds_crop_ignores_format_option)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> props = {
@@ -444,7 +442,7 @@ TEST(roicrop_cl, inbounds_crop_ignores_format_option)
 // set_output_interface_from_meta time when the crop is OOB.
 TEST(roicrop_cl, invalid_format_option_throws)
 {
-  if (!has_opencl_platform()) {
+  if (!have_backend_for_cl_operators()) {
     GTEST_SKIP();
   }
   std::unordered_map<std::string, std::string> props = {

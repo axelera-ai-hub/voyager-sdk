@@ -3,6 +3,12 @@ title: "Directional Vehicle Line-Cross Counting"
 ---
 # Directional Vehicle Line-Cross Counting
 
+> [!WARNING]
+> **Deprecated:** the YAML pipeline flow (`deploy.py`, `inference.py`, YAML network files and
+> `InferenceStream`). Build new applications with the
+> [Pipeline Builder](../../reference/pipeline-builder/README.md), starting from a Model Zoo recipe.
+> [Moving from YAML pipelines](../../reference/pipeline-builder/README.md#moving-from-yaml-pipelines) gives the replacement for each step.
+
 This example demonstrates how to count vehicles crossing a virtual line drawn across the video frame, distinguishing between upward and downward directions. It uses the YOLOv5 tracker to detect and track vehicles (cars, buses, trucks), then applies geometry to determine when a tracked object's trajectory crosses the counting line.
 
 Use this for traffic monitoring, entrance/exit counting, or any scenario where you need to count objects passing through a defined boundary.
@@ -31,11 +37,17 @@ Use this for traffic monitoring, entrance/exit counting, or any scenario where y
 
 ```python
 #!/usr/bin/env python
-# Copyright Axelera AI, 2025
+# Copyright Axelera AI, 2024
 # Sample demo application of counting vehicles crossing a line
 # The tracker metadata usage is demonstrated in this example
-
+import os
+import sys
 import cv2
+
+if __name__ == '__main__':
+    # Application Framework is not a package, so add it to the path to import it
+    sys.path.append(os.path.dirname(os.path.dirname(__file__)))
+
 
 from axelera import types
 from axelera.app import config, logging_utils
@@ -43,7 +55,7 @@ from axelera.app.display import App
 from axelera.app.stream import create_inference_stream
 
 network = "yolov5m-v7-coco-tracker"
-source = config.env.framework / "media/traffic1_480p.mp4"
+source = config.env.framework / "media/h265/traffic1_480p.mp4"
 
 vehicles = [2, 5, 7]  # car, bus, truck
 
@@ -80,7 +92,7 @@ def main(window, stream):
     for frame_result in stream:
         frame_count += 1  # Increment frame counter for each new frame
 
-        image = frame_result.image.asarray().copy()  # Make a writable copy
+        image = frame_result.image.asarray(types.ColorFormat.BGR).copy()
         if mid_line_slope is None or mid_line_intercept is None:
             height, width, _ = image.shape
             mid_line_start = (0, (3 * height) // 4)
@@ -146,7 +158,7 @@ def main(window, stream):
             f"Vehicles Crossed Down: {crossed_car_down} ({', '.join([str(id) for id, _ in crossed_ids_down_the_last_nframes])})"
         )
         window.show(
-            types.Image.fromarray(image, frame_result.image.color_format),
+            types.Image.fromarray(image, types.ColorFormat.BGR),
             frame_result.meta,
             frame_result.stream_id,
         )
@@ -155,10 +167,13 @@ def main(window, stream):
             break
 
 
-with App(renderer=True, opengl=stream.hardware_caps.opengl) as app:
-    wnd = app.create_window("Directional Line Cross Count", (900, 600))
-    app.start_thread(main, (wnd, stream), name='InferenceThread')
-    app.run()
+try:
+    with App(renderer=True, opengl=stream.hardware_caps.opengl) as app:
+        wnd = app.create_window("Directional Line Cross Count", (900, 600))
+        app.start_thread(main, (wnd, stream), name='InferenceThread')
+        app.run()
+finally:
+    stream.stop()
 ```
 
 ## Key concepts
@@ -167,7 +182,7 @@ with App(renderer=True, opengl=stream.hardware_caps.opengl) as app:
 
 **Track history** is accessed via `veh.history`, which contains an array of bounding boxes over time. Each box is `[x1, y1, x2, y2]`, and the center point is computed for line-crossing calculations. The `already_counted_ids` set prevents double-counting the same vehicle, while a sliding window (`n_frames = 90`) keeps only recent crossings in the on-screen display.
 
-**Custom frame modification** is demonstrated by converting the frame to a writable NumPy array with `frame_result.image.asarray().copy()`, drawing the counting line with `cv2.line`, and then wrapping the modified array back into a `types.Image` for the display system. This pattern lets you mix OpenCV drawing with the SDK's built-in renderer.
+**Custom frame modification** is demonstrated by converting the frame to a writable BGR NumPy array with `frame_result.image.asarray(types.ColorFormat.BGR).copy()`, drawing the counting line with `cv2.line`, and then wrapping the modified array back into a `types.Image` (tagged `ColorFormat.BGR`) for the display system. This pattern lets you mix OpenCV drawing with the SDK's built-in renderer.
 
 **Dynamic text overlays** use `window.text()` to create persistent labels that update every frame by assigning to `up["text"]` and `down["text"]`. The overlays show both the cumulative count and the track IDs of recently-crossed vehicles.
 

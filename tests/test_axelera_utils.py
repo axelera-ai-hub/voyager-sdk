@@ -17,6 +17,7 @@ from unittest.mock import MagicMock, call, patch
 import zipfile
 
 import numpy as np
+import psutil
 import pyopencl
 import pytest
 from strictyaml import Any
@@ -358,6 +359,48 @@ def test_catch_resources_current_process(mock_process):
     assert monitor.peak_cpu == 60.0
 
 
+def test_catch_resources_counts_the_memory_of_a_child_process():
+    # A launcher that runs its work in a child, as `axzoo build` runs a recipe: sampling the
+    # launcher alone reads as its own small footprint, not the work.
+    child = 'b = bytearray(200 * 1024 * 1024); import time; time.sleep(3)'
+    parent = f'import subprocess, sys; subprocess.run([sys.executable, "-c", {child!r}])'
+    process = subprocess.Popen([sys.executable, '-c', parent])
+    try:
+        with utils.catch_resources(process.pid, interval=0.05) as monitor:
+            process.wait()
+    finally:
+        process.kill()
+    assert monitor.peak_memory > 200
+
+
+def test_catch_resources_takes_no_zero_sample_after_the_process_exits():
+    # perf-report keeps the monitor open after the process exits; a tick then reads nothing,
+    # and a zero recorded there would pull the averages down.
+    process = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(0.5)'])
+    with utils.catch_resources(process.pid, interval=0.05) as monitor:
+        process.wait()
+        time.sleep(0.3)
+    assert monitor.memory_snapshots and 0.0 not in monitor.memory_snapshots
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='zombie processes are a POSIX notion')
+def test_catch_resources_takes_no_sample_from_an_exited_unreaped_process():
+    # Between a child's exit and its parent's wait() it is a zombie, and psutil reports a
+    # zombie's rss as 0 instead of raising, so a tick landing there recorded a 0.0. Hold the
+    # child in that state for the whole monitored window, so the race is not left to timing.
+    process = subprocess.Popen([sys.executable, '-c', 'pass'])
+    deadline = time.monotonic() + 10
+    while psutil.Process(process.pid).status() != psutil.STATUS_ZOMBIE:
+        assert time.monotonic() < deadline, 'the child never exited'
+        time.sleep(0.01)
+    try:
+        with utils.catch_resources(process.pid, interval=0.02) as monitor:
+            time.sleep(0.2)
+    finally:
+        process.wait()
+    assert 0.0 not in monitor.memory_snapshots
+
+
 @patch('axelera.app.utils.SystemResourceMonitor')
 def test_catch_resources_with_logger(mock_monitor_class):
     mock_logger = MagicMock()
@@ -623,6 +666,66 @@ def test_is_opencl_available(caplog, platforms, expected, expected_msgs):
         assert utils.is_opencl_available() == expected
     for expected_msg in expected_msgs:
         assert expected_msg in caplog.text
+    #  One line, so a run that goes on to use Vulkan is not buried in OpenCL advice.
+    assert len(caplog.records) == (0 if expected else 1)
+
+
+@pytest.mark.parametrize(
+    'platforms, expected',
+    [
+        ([], False),
+        ([[CPU]], True),
+        ([[GPU]], True),
+        ([[ACC]], False),
+        (RuntimeError('spam'), False),
+    ],
+)
+def test_opencl_unavailable_reason_accepts_a_cpu_device(platforms, expected):
+    #  --enable-opencl is how a CPU device is forced, so only no device at all fails.
+    class Mod:
+        device_type = pyopencl.device_type
+
+        def get_platforms(self):
+            if isinstance(platforms, Exception):
+                raise platforms
+            return [Platform(devices) for devices in platforms]
+
+    class Platform:
+        name = 'plat'
+
+        def __init__(self, devices):
+            self.devices = devices
+
+        def get_devices(self, dtype):
+            return [Device() for d in self.devices if (d & dtype) != 0]
+
+    class Device:
+        name = 'dev'
+
+    with patch.dict(sys.modules, {'pyopencl': Mod()}):
+        assert (utils.opencl_unavailable_reason() == '') == expected
+
+
+def test_opencl_unavailable_reason_trusts_the_flag_without_pyopencl():
+    #  Detection cannot run, so --enable-opencl is how its false negative is overridden.
+    with patch.dict(sys.modules, {'pyopencl': None}):
+        assert utils.opencl_unavailable_reason() == ''
+
+
+def test_is_vulkan_available_with_a_library_that_predates_the_probe():
+    with patch('ctypes.CDLL', return_value=MagicMock(spec=[])):
+        assert utils.is_vulkan_available() is False
+
+
+@pytest.mark.parametrize(
+    'hardware_only, symbol',
+    [(False, 'ax_vulkan_compute_available'), (True, 'ax_vulkan_compute_on_hardware')],
+)
+def test_is_vulkan_available_asks_for_hardware_only_when_told(hardware_only, symbol):
+    lib = MagicMock(spec=[symbol])
+    getattr(lib, symbol).return_value = True
+    with patch('ctypes.CDLL', return_value=lib):
+        assert utils.is_vulkan_available(hardware_only=hardware_only) is True
 
 
 def test_is_opencl_available_import_error():

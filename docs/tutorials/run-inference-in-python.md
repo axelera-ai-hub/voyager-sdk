@@ -1,6 +1,15 @@
+---
+title: "Run Inference in Python"
+---
 # Run Inference in Python
 
-Integrate Metis inference into your own Python application. You'll have a working detection loop in about 20 lines of code.
+> [!WARNING]
+> **Deprecated:** the YAML pipeline flow (`deploy.py`, `inference.py`, YAML network files and
+> `InferenceStream`). Build new applications with the
+> [Pipeline Builder](../reference/pipeline-builder/README.md), starting from a Model Zoo recipe.
+> [Moving from YAML pipelines](../reference/pipeline-builder/README.md#moving-from-yaml-pipelines) gives the replacement for each step.
+
+Integrate AIPU inference into your own Python application. You'll have a working detection loop in about ten lines of code.
 
 ## Quickstart
 
@@ -9,7 +18,7 @@ from axelera.app.stream import create_inference_stream
 
 stream = create_inference_stream(
     network="yolov5s-v7-coco",
-    sources=["media/traffic1_1080p.mp4"],
+    sources=["media/h265/traffic1_1080p.mp4"],
 )
 
 for frame_result in stream:
@@ -23,13 +32,13 @@ stream.stop()
 
 ## Prerequisites
 
-- SDK installed and virtual environment activated (see [Install the SDK](../user-guides/sdk-install.md))
+- SDK installed and virtual environment activated (see [Install the Voyager SDK](../user-guides/sdk-install.md))
 - You can run `inference.py` successfully (see [First Inference](../user-guides/first-inference.md))
 
 > [!CAUTION]
 > **Before every session**
 > ```bash
-> source venv/bin/activate
+> source venv_<version>/bin/activate   # or axelera-env/bin/activate after a pip install
 > ```
 
 
@@ -46,8 +55,8 @@ from axelera.app.stream import create_inference_stream
 stream = create_inference_stream(
     network="yolov5m-v7-coco-tracker",
     sources=[
-        str(config.env.framework / "media/traffic1_1080p.mp4"),
-        str(config.env.framework / "media/traffic2_1080p.mp4"),
+        str(config.env.framework / "media/h265/traffic1_1080p.mp4"),
+        str(config.env.framework / "media/h265/traffic2_1080p.mp4"),
     ],
 )
 ```
@@ -58,7 +67,7 @@ stream = create_inference_stream(
 
 | Source | Example |
 |--------|---------|
-| Video file | `"media/traffic1_1080p.mp4"` |
+| Video file | `"media/h265/traffic1_1080p.mp4"` |
 | USB camera | `"usb:0"` |
 | RTSP stream | `"rtsp://user:pwd@192.168.1.10:8554/stream"` |
 
@@ -116,7 +125,7 @@ from axelera.app.stream import create_inference_stream
 
 stream = create_inference_stream(
     network="yolov5m-v7-coco-tracker",
-    sources=["media/traffic1_1080p.mp4"],
+    sources=["media/h265/traffic1_1080p.mp4"],
 )
 
 def main(window, stream):
@@ -159,16 +168,14 @@ Overlays created with `window.text()` and `window.image()` are updated in place 
 
 ## Step 4: Run headless (no display)
 
-For server deployments or batch processing without a screen:
+For server deployments or batch processing without a screen, iterate the stream without creating a `display.App`; the stream itself needs no display:
 
 ```python
-from axelera.app import display
-
-display.set_backend("empty")
+from axelera.app.stream import create_inference_stream
 
 stream = create_inference_stream(
     network="yolov5s-v7-coco",
-    sources=["media/traffic1_1080p.mp4"],
+    sources=["media/h265/traffic1_1080p.mp4"],
 )
 
 for frame_result in stream:
@@ -182,20 +189,45 @@ stream.stop()
 
 ## Step 5: Save rendered output
 
-To save frames with visualizations to disk or a video file, use `create_surface` instead of `create_window`:
+To save frames with visualizations to disk or a video file, use `create_surface` instead of `create_window`. `surface.render()` draws a frame and returns it once it is drawn. As in Step 3, the pipeline runs in a thread started with `app.start_thread` while `app.run()` drives the renderer:
 
 ```python
-with display.App(renderer=True) as app:
-    surface = app.create_surface((1280, 720))
+import cv2
+from axelera.app import display
+from axelera.app.stream import create_inference_stream
+from axelera.runtime2 import img
 
-    for frame_result in stream:
-        rendered = surface.render(
-            frame_result.image,
-            frame_result.meta,
-            frame_result.stream_id,
-        )
-        rendered.save("output_frame.jpg")
+SIZE = (1280, 720)
+
+stream = create_inference_stream(
+    network="yolov5m-v7-coco-tracker",
+    sources=["media/h265/traffic1_1080p.mp4"],
+)
+
+def save(surface, stream):
+    writer = cv2.VideoWriter("output.mp4", cv2.VideoWriter_fourcc(*"mp4v"), 30, SIZE)
+    try:
+        for frame_result in stream:
+            rendered = surface.render(
+                frame_result.image,
+                frame_result.meta,
+                frame_result.stream_id,
+            )
+            writer.write(img.Image.from_any(rendered).convert("BGR").to_numpy())
+    finally:
+        writer.release()
+
+with display.App(renderer=True) as app:
+    surface = app.create_surface(SIZE)
+    app.start_thread(save, (surface, stream), name="SaveThread")
+    app.run()
+
+stream.stop()
 ```
+
+Set the writer's frame rate (30 here) to your source's. The OpenGL renderer returns frames as a different image type from the other renderers; `img.Image.from_any()` takes either. To save single images instead, pass the same array to `cv2.imwrite`.
+
+This writes one video frame per frame rendered, so with several sources the video plays too fast. `examples/render_to_video.py` renders one source's frames and sends the others with `surface.push()`.
 
 ---
 
@@ -209,6 +241,20 @@ All options from `inference.py` can also be passed to `create_inference_stream`.
 | `log_level` | constant | `INFO` | Verbosity: `logging_utils.INFO`, `DEBUG`, `TRACE` |
 | `specified_frame_rate` | int | `0` | Frame rate control — see table below |
 | `rtsp_latency` | int | `500` | RTSP buffer latency in ms — see note below |
+
+They are keyword arguments to `create_inference_stream`:
+
+```python
+from axelera.app import logging_utils
+
+stream = create_inference_stream(
+    network="yolov5m-v7-coco-tracker",
+    sources=["usb:0"],
+    pipe_type="gst",
+    log_level=logging_utils.DEBUG,
+    specified_frame_rate=15,
+)
+```
 
 ### Frame rate control
 
@@ -225,10 +271,10 @@ RTSP streams buffer incoming packets to handle network jitter. The `rtsp_latency
 - **Too low** → frames arrive before they are buffered, causing choppy playback or dropped frames on unstable networks
 - **Too high** → introduces end-to-end delay between the physical scene and your application's view
 
-500 ms is a safe default for most networks. For low-latency applications over reliable LAN, try 50–100 ms. For streams over WAN or WiFi with significant jitter, increase to 1000–2000 ms.
+500 ms is a safe default for most networks. For low-latency applications over reliable LAN, try 50–100 ms. For streams over WAN or Wi-Fi with significant jitter, increase to 1000–2000 ms.
 
 > [!NOTE]
-> High jitter is often a sign of network congestion or poor WiFi signal rather than a buffer size problem. If increasing `rtsp_latency` doesn't help, investigate the network path first.
+> High jitter is often a sign of network congestion or poor Wi-Fi signal rather than a buffer size problem. If increasing `rtsp_latency` doesn't help, investigate the network path first.
 
 
 ### Hardware accelerator control
@@ -250,7 +296,7 @@ caps.vaapi = False
 
 stream = create_inference_stream(
     network="yolov5s-v7-coco",
-    sources=["media/traffic1_1080p.mp4"],
+    sources=["media/h265/traffic1_1080p.mp4"],
     hardware_caps=caps,
 )
 ```
@@ -268,20 +314,7 @@ for frame_result in stream:
 ```
 
 > [!WARNING]
-> The raw tensor path bypasses the decoder (NMS, bbox scaling, etc.) and returns the model's quantized int8 output. Dequantise using the scale and zero_point from the tensor metadata. This path is **slower** than the high-level `frame_result.detections` API because it forces data to be copied across the device boundary on every frame. Only use it if you need the raw values.
-
-
-```python
-from axelera.app import logging_utils
-
-stream = create_inference_stream(
-    network="yolov5m-v7-coco-tracker",
-    sources=["usb:0"],
-    pipe_type="gst",
-    log_level=logging_utils.DEBUG,
-    specified_frame_rate=15,
-)
-```
+> The raw tensor path bypasses the decoder (NMS, bbox scaling, etc.) and returns the model's quantized int8 output. Dequantize using the scale and zero_point from the tensor metadata. This path is **slower** than the high-level `frame_result.detections` API because it forces data to be copied across the device boundary on every frame. Only use it if you need the raw values.
 
 ### Accessing live metrics
 
@@ -307,12 +340,12 @@ tracers = inf_tracers.create_tracers("end_to_end_fps", "core_temp", "cpu_usage")
 
 stream = create_inference_stream(
     network="yolov5m-v7-coco-tracker",
-    sources=["media/traffic1_1080p.mp4"],
+    sources=["media/h265/traffic1_1080p.mp4"],
     tracers=tracers,
 )
 ```
 
-Available tracers: `end_to_end_fps`, `core_temp`, `cpu_usage`, `stream_timing`.
+Available tracers: `end_to_end_fps`, `core_temp`, `cpu_usage`, `latency`, `device_log`.
 
 ---
 
@@ -327,9 +360,9 @@ The SDK ships ready-to-run examples in `examples/`:
 | `examples/application_tensor.py` | Access raw output tensors alongside high-level results |
 | `examples/cross_line_count.py` | Cross-line vehicle counting using tracker history |
 | `examples/remote_cross_line_monitor.py` | Cross-line counting with remote monitoring over the network |
-| `examples/fruit_demo.py` | Classification demo with custom result rendering |
+| `examples/pipeline_builder/fruit_demo.py` | Classification demo with custom result rendering |
 | `examples/render_to_video.py` | Save rendered output to a video file |
-| `examples/render_to_ui.py` | Integrate into a wxPython UI |
+| `examples/render_to_wxpython.py` | Integrate into a wxPython UI |
 
 Run any example from inside the SDK directory with the virtual environment active:
 
@@ -343,9 +376,9 @@ python examples/application.py
 
 | Symptom | Fix |
 |---------|-----|
-| `ModuleNotFoundError: axelera` | Activate the virtual environment: `source venv/bin/activate` |
+| `ModuleNotFoundError: axelera` | Activate the virtual environment: `source venv_<version>/bin/activate` |
 | `No Axelera device found` | Run `axdevice` to check hardware. See [Verify Setup](../getting-started/verify-setup.md) |
-| Window doesn't appear | Check your display server; or run headless with `display.set_backend("empty")` |
+| Window doesn't appear | Check your display server, or run without a display as in Step 4 |
 | High CPU usage | Set `specified_frame_rate=-1` (downstream-leaky mode) to prevent queue buildup |
 
 ---
@@ -355,4 +388,4 @@ python examples/application.py
 - [InferenceStream API](../reference/apis/inference-stream.md) — full reference for `create_inference_stream`, `FrameResult`, and metadata types
 - [Video Sources](video-sources.md) — cameras, files, RTSP, multi-source
 - [Measure Accuracy](measure-accuracy.md) — benchmark your model
-- [Model Zoo](../reference/models/model-zoo.md) — all available models and their task categories
+- [Model Zoo](https://docs.axelera.ai/sdk/reference/models/model-zoo/) — all available models and their task categories

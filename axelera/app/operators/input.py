@@ -266,7 +266,7 @@ class InputFromROI(AxOperator):
                 f'{classes_to_keep_str}',
             )
 
-        opencl = gst.getconfig() is not None and gst.getconfig().opencl
+        opencl = gst.getconfig() is not None and gst.getconfig().cl_operators
         # OpenCL inserts the color conversion into the preprocessing for fusion
         if self._need_color_convert and not opencl:
             vaapi = gst.getconfig() is not None and gst.getconfig().vaapi
@@ -274,15 +274,20 @@ class InputFromROI(AxOperator):
 
         gst.start_axinference()
         gst.distributor(meta=str(self._association), margin=self.margin)
-        lib = "libtransform_roicrop_cl.so" if gst.getconfig().opencl else "libtransform_roicrop.so"
+        lib = (
+            "libtransform_roicrop_cl.so"
+            if gst.getconfig().cl_operators
+            else "libtransform_roicrop.so"
+        )
         conv = (
             f';format:{utils.add_alpha_channel(self.color_format)}'
-            if gst.getconfig().opencl
+            if gst.getconfig().cl_operators
             else ""
         )
+        vulkan = utils.vulkan_option(gst) if gst.getconfig().cl_operators else ''
         gst.axtransform(
             lib=lib,
-            options=f'meta_key:{self._association}{conv}',
+            options=f'meta_key:{self._association}{conv}' + vulkan,
         )
 
         for op in self.image_processing_on_roi:

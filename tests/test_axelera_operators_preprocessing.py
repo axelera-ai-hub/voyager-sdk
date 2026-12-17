@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from axelera import types
-from axelera.app import gst_builder, operators
+from axelera.app import config, gst_builder, operators
 
 torch = pytest.importorskip("torch")
 pytest.importorskip("torchvision")
@@ -705,8 +705,8 @@ def test_center_crop():
     assert _gen_gst(op) == [
         {
             'instance': 'axtransform',
-            'lib': 'transform_centrecropextra.so',
-            'options': 'crop_width:6,crop_height:8',
+            'lib': 'libtransform_centrecropextra.so',
+            'options': 'crop_width:6;crop_height:8',
         },
     ]
 
@@ -1137,3 +1137,31 @@ class TestNormalizeCombineNormalizations:
 
         # Should be equivalent
         np.testing.assert_array_almost_equal(result_combined, result_twostep, decimal=5)
+
+
+def test_resize_gst_reports_interpolation_it_cannot_honour(caplog):
+    op = operators.Resize(width=20, height=10, interpolation='bicubic')
+    assert _gen_gst(op) == [
+        {
+            'instance': 'axtransform',
+            'lib': 'libtransform_resize.so',
+            'options': 'width:20;height:10;letterbox:0',
+        }
+    ]
+    assert 'bicubic' in caplog.text
+
+
+def test_videoflip_torch_warns_only_once(caplog):
+    op = operators.VideoFlip(method=config.VideoFlipMethod.clockwise)
+    data = img.fromany(np.zeros((4, 4, 3), dtype=np.uint8))
+    for _ in range(3):
+        assert op.exec_torch(data) is data
+    assert caplog.text.count('not implemented for torch pipeline') == 1
+
+
+def test_add_tiles_torch_is_a_noop_that_warns_once(caplog):
+    op = operators.custom_preprocessing._AddTiles(tiling=config.TilingConfig(size=640))
+    data = img.fromany(np.zeros((4, 4, 3), dtype=np.uint8))
+    for _ in range(3):
+        assert op.exec_torch(data) is data
+    assert caplog.text.count('Tiling is not implemented for torch pipeline') == 1

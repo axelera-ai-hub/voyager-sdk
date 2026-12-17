@@ -30,13 +30,12 @@ To get started, you can either train the model yourself or use a pre-trained mod
 Under the Voyager SDK root directory, run the training script:
 
 ```bash
-cd ${AXELERA_FRAMEWORK}
 python ax_models/tutorials/resnet34_fruit360.py
 ```
 
 This script will:
 
-- Download the Fruits-360 dataset from GitHub and save it to `$AXELERA_FRAMEWORK/data/fruits-360-100x100`. The dataset includes both training and validation sets and requires approximately 1.4GB of disk space.
+- Download the Fruits-360 dataset from GitHub and save it to `data/fruits-360-100x100` under the SDK root. The dataset includes both training and validation sets and requires approximately 1.4GB of disk space.
 - Save the pre-trained weights to `~/.cache/axelera/weights/tutorials/resnet34_fruits360.pth`.
 - Export the ONNX model to `~/.cache/axelera/weights/tutorials/resnet34_fruits360.onnx`.
 
@@ -50,9 +49,9 @@ a. Download the dataset:
 
 You can download the test dataset by running the following command:
 ```bash
-wget --show-progress -P $AXELERA_FRAMEWORK/data/ https://media.axelera.ai/artifacts/tutorials/fruits-360-100x100-testset.zip && \
-unzip -q $AXELERA_FRAMEWORK/data/fruits-360-100x100-testset.zip -d $AXELERA_FRAMEWORK/data/ && \
-rm $AXELERA_FRAMEWORK/data/fruits-360-100x100-testset.zip
+wget --show-progress -P data/ https://media.axelera.ai/artifacts/tutorials/fruits-360-100x100-testset.zip && \
+unzip -q data/fruits-360-100x100-testset.zip -d data/ && \
+rm data/fruits-360-100x100-testset.zip
 ```
 
 Alternatively, you can download the full dataset by running:
@@ -79,7 +78,7 @@ We randomly sample 186 images from the validation set to use as representative i
 
 ```bash
 wget --show-progress -P ~/.cache/axelera/fruits-360-100x100/ https://media.axelera.ai/artifacts/tutorials/fruits-360-100x100-repr200.zip && \
-unzip -q ~/.cache/axelera/fruits-360-100x100/fruits-360-100x100-repr200.zip -d $AXELERA_FRAMEWORK/data && \
+unzip -q ~/.cache/axelera/fruits-360-100x100/fruits-360-100x100-repr200.zip -d data/ && \
 rm ~/.cache/axelera/fruits-360-100x100/fruits-360-100x100-repr200.zip
 ```
 

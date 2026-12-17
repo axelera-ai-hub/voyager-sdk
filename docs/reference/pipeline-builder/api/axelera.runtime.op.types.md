@@ -11,6 +11,7 @@ Data types for the op package: BBox, DetectedObject, TrackedObject, Classificati
 | Name | Description |
 |------|-------------|
 | [BBox](#bbox) | Bounding box in XYXY format (x0, y0, x1, y1). |
+| [BoxedRow](#boxedrow) | A raw row the caller described, with the frame box it names. |
 | [Classification](#classification) | A classification result with class ID and confidence score. |
 | [CoordFormat](#coordformat) | Coordinate format for bounding boxes. |
 | [CoordSpace](#coordspace) | Coordinate space for bounding box values. |
@@ -33,9 +34,10 @@ Bounding box in XYXY format (x0, y0, x1, y1).
 The internal storage is always XYXY. Use the format methods to get
 coordinates in other formats without modifying the instance.
 
-Coordinates are normalized [0,1] relative to the local region.
-Use `to_pixels(w, h)` for pixel conversion within the local region,
-or `frame_pixels(w, h)` for frame-level pixel coordinates when nested.
+Coordinates are normalized [0,1] relative to the FRAME, at every cascade
+depth: a result composes into the frame when it is built. There is one
+coordinate system, so `area` and a size predicate mean the same thing
+wherever the detection came from.
 
 **Constructor:**
 
@@ -48,7 +50,7 @@ __init__(x0: float, y0: float, x1: float, y1: float)
 - **`width`** (`float`)
 - **`height`** (`float`)
 - **`area`** (`float`)
-- **`center_distance`** (`float`) — Euclidean distance from the bbox centre to the image centre (0.5, 0.5).
+- **`center_distance`** (`float`): Euclidean distance from the bbox center to the image center (0.5, 0.5).
 
 **Methods:**
 
@@ -61,7 +63,19 @@ in_frame_of(parent: BBox) -> BBox
 Map local normalized coordinates into the parent's coordinate space.
 
 Pure arithmetic composition: `parent.x0 + self.x0 * parent.width`.
-The returned BBox carries no frame-space box (caller decides what to attach).
+Pure arithmetic; the result is in the parent's coordinates.
+
+#### point_in_frame
+
+```python
+point_in_frame(x: float, y: float) -> tuple[float, float]
+```
+
+Map a normalized point inside this box into the parent's space.
+
+The point counterpart of `in_frame_of`, so the composition arithmetic
+lives in one place: a keypoint and a box must move identically or a
+skeleton drifts off its own detection.
 
 #### to_pixels
 
@@ -77,10 +91,10 @@ Convert normalized [0,1] coordinates to clamped pixel values.
 frame_pixels(w: int, h: int) -> tuple[int, int, int, int]
 ```
 
-Return frame-space pixel coordinates.
+Frame-space pixel coordinates. Identical to `to_pixels`.
 
-Uses the frame-space box recorded when the object came from a crop (inside
-`op.for_each`), otherwise this box's own coordinates.
+Kept because callers use the name. Coordinates are frame coordinates at
+every depth now, so there is nothing left to distinguish.
 
 #### xyxy
 
@@ -124,6 +138,28 @@ Create BBox from left-top-width-height format.
 
 ---
 
+### BoxedRow
+
+A raw row the caller described, with the frame box it names.
+
+Made by `op.to_boxes` from rows the caller keeps as numpy. `bbox` is in
+frame coordinates like every result's, so `op.for_each` places what its
+body builds the same way it does for a `DetectedObject`; `row` is the
+caller's row itself, a view, with every column it had.
+
+**Attributes:**
+
+- **bbox** (`BBox | None`): Bounding box with normalized [0,1] frame coordinates.
+- **row** (`np.ndarray | None`): The row the box was read from.
+
+**Constructor:**
+
+```python
+__init__(bbox: BBox | None = None, row: np.ndarray | None = field(default=None, repr=False))
+```
+
+---
+
 ### Classification
 
 A classification result with class ID and confidence score.
@@ -139,6 +175,20 @@ A classification result with class ID and confidence score.
 __init__(class_id: int, score: float)
 ```
 
+**Methods:**
+
+#### draw_row
+
+```python
+draw_row(draw, line)
+```
+
+Draw this result as row `line` of a list of classifications.
+
+Row 0 draws the labeled frame box, each other row only its label, `line` label
+rows down. `display.draw_recursive` draws the classifications sharing a list
+this way, best score first.
+
 ---
 
 ### CoordFormat
@@ -149,11 +199,11 @@ XYXY: (x0, y0, x1, y1) - top-left and bottom-right corners (exclusive)
 XYWH: (x_center, y_center, width, height) - center point with dimensions
 LTWH: (left, top, width, height) - top-left corner with dimensions
 
-**Constructor:**
+**Members:**
 
-```python
-__init__(XYXY='xyxy', XYWH='xywh', LTWH='ltwh')
-```
+- `XYXY` = `'xyxy'`
+- `XYWH` = `'xywh'`
+- `LTWH` = `'ltwh'`
 
 ---
 
@@ -169,11 +219,11 @@ IMAGE_PIXEL: Pixel coordinates in original image space.
     Produced by fc.map_bbox() for power-user raw-tensor workflows;
     pipeline operators output NORMALIZED instead.
 
-**Constructor:**
+**Members:**
 
-```python
-__init__(NORMALIZED='normalized', MODEL_PIXEL='model_pixel', IMAGE_PIXEL='image_pixel')
-```
+- `NORMALIZED` = `'normalized'`
+- `MODEL_PIXEL` = `'model_pixel'`
+- `IMAGE_PIXEL` = `'image_pixel'`
 
 ---
 
@@ -181,14 +231,15 @@ __init__(NORMALIZED='normalized', MODEL_PIXEL='model_pixel', IMAGE_PIXEL='image_
 
 A depth estimation result holding a 2D depth array.
 
-The depth array is stored at model output resolution (e.g., 224x224).
+The depth array is stored at the resolution the pipeline delivers: the model's
+output, or the frame after `op.warp_to_image_space`.
 Measurement/evaluation accesses the raw array directly via `depth`.
 Rendering (via `draw()`) handles normalization and resize to canvas
 using the INFERNO colormap.
 
 **Attributes:**
 
-- **depth** (`np.ndarray`): 2D float32 array (H, W) of depth values at model resolution.
+- **depth** (`np.ndarray`): 2D float32 array (H, W) of depth values.
 
 **Constructor:**
 
@@ -206,7 +257,7 @@ A detected object with bounding box and classification.
 
 - **index** (`int`): Sequential index of this detection in the current frame.
 - **class_id** (`int | enum.Enum | None`): Class identifier (int or enum like CocoClasses).
-- **bbox** (`BBox | None`): Bounding box with normalized [0,1] coordinates.   Use `bbox.to_pixels(w, h)` for local pixel coords or   `bbox.frame_pixels(w, h)` for frame-level pixel coords.
+- **bbox** (`BBox | None`): Bounding box with normalized [0,1] frame coordinates, at every cascade depth. Use `bbox.to_pixels(w, h)` (or its alias `bbox.frame_pixels(w, h)`) for frame pixel coordinates.
 - **score** (`float | None`): Detection confidence score [0-1].
 
 **Constructor:**
@@ -221,9 +272,8 @@ __init__(index: int = 0, class_id: int | enum.Enum | None = None, bbox: BBox | N
 
 A single keypoint with position and confidence.
 
-Coordinates are normalized [0,1] relative to the image region.
-Use `frame_x(w)` and `frame_y(h)` for frame-level pixel coordinates
-when nested inside a ForEach cascade.
+Coordinates are normalized [0,1] relative to the FRAME, at every cascade
+depth. Use `frame_x(w)` and `frame_y(h)` for frame pixel coordinates.
 
 **Attributes:**
 
@@ -246,7 +296,7 @@ __init__(x: float, y: float, confidence: float)
 frame_x(w: int) -> int
 ```
 
-Return frame-level pixel x, using the frame-space position from a crop if recorded.
+Frame-space pixel x. Coordinates are frame coordinates at every depth.
 
 #### frame_y
 
@@ -254,7 +304,7 @@ Return frame-level pixel x, using the frame-space position from a crop if record
 frame_y(h: int) -> int
 ```
 
-Return frame-level pixel y, using the frame-space position from a crop if recorded.
+Frame-space pixel y. Coordinates are frame coordinates at every depth.
 
 ---
 
@@ -266,9 +316,9 @@ Separate from DetectedObject because OBB geometry is fundamentally different:
 center-format boxes with rotation angle, no xyxy corners. Downstream operators
 that assume xyxy (crop_roi, tracker) cannot work with OBB.
 
-Coordinates are normalized [0,1] relative to the local region.
-Use `to_corners_pixels(w, h)` for pixel conversion within the local region,
-or `frame_corners(w, h)` for frame-level pixel coordinates when nested.
+Coordinates are normalized [0,1] relative to the FRAME, at every cascade
+depth. Use `to_corners_pixels(w, h)` (or its alias `frame_corners(w, h)`)
+for frame pixel corners.
 
 **Attributes:**
 
@@ -289,9 +339,9 @@ __init__(index: int = 0, class_id: int | enum.Enum | None = None, cx: float = 0.
 
 **Properties:**
 
-- **`xywhr`** (`tuple[float, float, float, float, float]`) — Return box as (cx, cy, w, h, angle) tuple.
-- **`corners`** (`list[tuple[float, float]]`) — Compute 4 corner points of the rotated rectangle in normalized coords.
-- **`bbox`** (`BBox`) — Axis-aligned bounding box (AABB) enclosing the rotated rectangle.
+- **`xywhr`** (`tuple[float, float, float, float, float]`): Return box as (cx, cy, w, h, angle) tuple.
+- **`corners`** (`list[tuple[float, float]]`): Compute 4 corner points of the rotated rectangle in normalized coords.
+- **`bbox`** (`BBox`): Axis-aligned bounding box (AABB) enclosing the rotated rectangle.
 
 **Methods:**
 
@@ -314,12 +364,29 @@ the box into a parallelogram.
 frame_corners(w: int, h: int) -> list[tuple[int, int]]
 ```
 
-Return frame-level pixel corners.
+Frame-level pixel corners. Identical to `to_corners_pixels`.
 
-When nested inside a ForEach, the OBB's normalized coords are relative
-to the crop region. This method maps them to the original frame by
-composing through the parent's frame box. Rotation is applied in
-pixel space (see to_corners_pixels) for the same reason.
+The center and extent are composed into the frame when the object is
+built, so there is no parent left to map through.
+
+#### rebase
+
+```python
+rebase(frame: BBox) -> None
+```
+
+Compose the center and the extent into `frame`. The angle does not move.
+
+`bbox` here is a derived hull with no setter, so the default cannot be
+used and this writes the stored geometry instead, for the same reason
+`TrackedObject` overrides it. The composition is the one `AxObb`
+already applies when a parent is in scope, so a tile and a nested crop
+move an oriented box identically.
+
+The angle is untouched because `w` and `h` are normalized per axis but
+read as pixel extents, as `to_corners_pixels` documents, and a tile is a
+crop at source scale: the map into the frame is a translation in pixel
+space, which leaves both the rectangle and its rotation alone.
 
 ---
 
@@ -370,7 +437,8 @@ __init__(index: int = 0, class_id: int | enum.Enum | None = None, mask: np.ndarr
 
 A semantic segmentation result holding a 2D class-id map.
 
-The class map is stored at model output resolution (e.g., 768x1024).
+The class map is stored at the resolution the pipeline delivers: the model's
+output, or the frame after `op.warp_to_image_space`.
 Measurement/evaluation accesses the raw array directly via `class_map`.
 Rendering (via `draw()`) delegates to the renderer's `class_map_mask`
 primitive with the shared `plot_utils.colormap` palette.
@@ -396,22 +464,36 @@ A tracked object with persistent track ID and lifecycle state.
 - **track_id** (`int`): Unique identifier for this track, persistent across frames.
 - **predicted_bbox** (`BBox`): Kalman-filtered predicted bounding box.
 - **state** (`TrackedObjectState`): Current lifecycle state (new, tracked, lost, removed).
-- **tracked** (`DetectedObject`): The DetectedObject this track is associated with.
+- **tracked** (`DetectedObject | None`): The DetectedObject this track is associated with.
 - **latest_det_id** (`int`): Index into the CURRENT frame's detection list. - >= 0: Valid index, can be used to access detections[latest_det_id] - -1: No detection in current frame (lost/removed track) Note: This refers to the current frame only. For lost/removed tracks, this is -1 because there is no matching detection in this frame.
+- **embedding** (`np.ndarray | None`): The track's running average of its re-ID embeddings, unit-norm (zero if re-ID gave a zero vector), as the tracker uses it for association. Steadier than a single detection's embedding, so suited to deciding whether a track id seen later is the same object. None unless the tracker is OC-SORT with a `reid` pipeline and `report_embedding=True`.
+- **merged_from** (`tuple[int, ...]`): Track ids this track replaced in this frame, when OC-SORT ID recovery found they were the same object as this one: anything keyed by one of them now belongs to `track_id`. Each is reported once. A track renamed in the frame it is first returned replaces an id no TrackedObject has carried. Empty otherwise.
 
 **Constructor:**
 
 ```python
-__init__(track_id: int, predicted_bbox: BBox, state: TrackedObjectState, tracked: DetectedObject, latest_det_id: int = -1)
+__init__(track_id: int, predicted_bbox: BBox, state: TrackedObjectState, tracked: DetectedObject | None, latest_det_id: int = -1, embedding: np.ndarray | None = None, merged_from: tuple[int, ...] = ())
 ```
 
 **Properties:**
 
-- **`bbox`** (`BBox | None`) — Return predicted_bbox for protocol compatibility with Filter/Split.
-- **`class_id`** (`int | enum.Enum | None`) — Return class_id from tracked detection for protocol compatibility.
-- **`score`** (`float | None`) — Return score from tracked detection for protocol compatibility.
+- **`bbox`** (`BBox | None`): Return predicted_bbox for protocol compatibility with Filter/Split.
+- **`class_id`** (`int | enum.Enum | None`): Return class_id from tracked detection for protocol compatibility.
+- **`score`** (`float | None`): Return score from tracked detection for protocol compatibility.
 
 **Methods:**
+
+#### rebase
+
+```python
+rebase(frame: BBox) -> None
+```
+
+Move the predicted box and, when there is one, the tracked detection.
+
+`bbox` here returns `predicted_bbox` and has no setter, so the default
+cannot be used: the Kalman prediction is moved here and the detection is
+asked to move itself. A lost or removed track has no detection to move.
 
 #### draw
 
@@ -441,8 +523,9 @@ Lifecycle state of a tracked object across video frames.
 - **lost**: Track had no matching detection this frame; held alive for recovery. Only returned when return_all_states=True.
 - **removed**: Track was lost for too long and will no longer be returned. Only returned when return_all_states=True.
 
-**Constructor:**
+**Members:**
 
-```python
-__init__(new=0, tracked=1, lost=2, removed=3)
-```
+- `new` = `0`
+- `tracked` = `1`
+- `lost` = `2`
+- `removed` = `3`

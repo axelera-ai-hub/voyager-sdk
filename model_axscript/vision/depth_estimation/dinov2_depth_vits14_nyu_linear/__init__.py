@@ -23,9 +23,13 @@ from ...shared.depth import (  # noqa: F401 - the seams the vision driver calls
     load_reference,
     prepare,
     report_run,
+    undo_prepare,
 )
 
 MODEL_TAG = "dinov2_depth_vits14_nyu_linear"
+
+# The licence the checkpoint's publisher states (the card's `license`).
+LICENSE = "Apache-2.0"
 
 #: The backbone this head was trained on. Names both the checkpoint and the head file.
 _BACKBONE = "vits14"

@@ -26,8 +26,8 @@ After the run completes, `axrunmodel` reports:
 
 | Metric | What it means |
 |--------|---------------|
-| **Device FPS** | 1 / execution_time at the device level, including data transfer. Not a throughput number — closer to "max instantaneous rate". |
-| **Host FPS** | 1 / execution_time at the host level, including PCIe transfer overhead |
+| **Device FPS** | 1 / per-inference latency measured on the device by the AIPU tracer (model execution only). Not a throughput number — closer to "max instantaneous rate". |
+| **Host FPS** | 1 / per-inference latency measured on the host by the host tracer, so including PCIe transfer overhead |
 | **System FPS** | total_frames / total_time — the meaningful throughput number |
 
 ---
@@ -38,7 +38,7 @@ After the run completes, `axrunmodel` reports:
 |--------|---------|-------------|
 | `-d N`, `--devices N` | all | Comma-separated device indices to use (e.g., `-d 0,1`). Run `axdevice` to list device indices. |
 | `--seconds N` | `10` | Run for N seconds |
-| `--aipu-cores N` | all (4) | Number of AIPU cores to use. Reduce to test single-core or leave headroom for other models. |
+| `--aipu-cores N` | `4` | Number of AIPU cores to use per device (a Metis device has 4, a Europa device 8). Reduce to test single-core or leave headroom for other models. |
 | `--throttle-fps N` | none | Cap System FPS at N frames per second |
 | `--double-buffer` / `--no-double-buffer` | enabled | Enable/disable double-buffering optimization |
 | `--input-dmabuf` / `--no-input-dmabuf` | enabled | Enable/disable DMA input buffers |

@@ -709,11 +709,20 @@ make_plugin_name(std::string n)
 template <typename PluginType, typename PluginBase>
 Ax::LoadedPlugin<PluginType, PluginBase>::LoadedPlugin(Ax::Logger &logger,
     Ax::SharedLib &&shared, std::string options, AxAllocationContext *context,
-    std::string mode)
+    std::string mode, [[maybe_unused]] std::string phase)
     : logger(logger),
       shared_(std::move(shared)),
       name_(make_plugin_name(shared_.libname())),
       mode_(mode)
+#if defined(AX_ENABLE_TRACY)
+      // [tracy] "?" rather than a guess: on the standalone GStreamer element
+      // path the phase is genuinely unknown here, and the operator's library
+      // name is not a usable proxy (transform_resize is pre,
+      // transform_dequantize is post; inplace_normalize is pre, inplace_nms is
+      // post). Without the option the label stays empty: nothing reads it.
+      ,
+      tracy_label_(Ax::tracy_zone_label(phase, name_))
+#endif
 {
   Ax::load_v1_plugin(shared, fns);
   if (fns.allowed_properties) {
@@ -894,7 +903,7 @@ Ax::BatchedBuffer::update_views()
 
 std::unique_ptr<Ax::Plugin>
 Ax::load_plugin(Logger &logger, const std::string &name, const std::string &options,
-    AxAllocationContext *context, const std::string &mode)
+    AxAllocationContext *context, const std::string &mode, const std::string &phase)
 {
   const auto plugin_path = Ax::get_env("AX_SUBPLUGIN_PATH", "");
   auto libname = fs::path{ name };
@@ -907,11 +916,13 @@ Ax::load_plugin(Logger &logger, const std::string &name, const std::string &opti
   Ax::SharedLib shared(logger, Ax::libname(libname));
   if (shared.has_symbol("transform")) {
     return std::make_unique<LoadedTransform>(
-        logger, std::move(shared), options, context, mode);
+        logger, std::move(shared), options, context, mode, phase);
   } else if (shared.has_symbol("inplace")) {
-    return std::make_unique<LoadedInPlace>(logger, std::move(shared), options, context, mode);
+    return std::make_unique<LoadedInPlace>(
+        logger, std::move(shared), options, context, mode, phase);
   } else if (shared.has_symbol("decode_to_meta")) {
-    return std::make_unique<LoadedDecode>(logger, std::move(shared), options, context, mode);
+    return std::make_unique<LoadedDecode>(
+        logger, std::move(shared), options, context, mode, phase);
   } else {
     throw std::runtime_error(
         "Unknown plugin type in library " + libname.string()

@@ -27,6 +27,7 @@ runs the binary.
 | Name | Description |
 |------|-------------|
 | [board_models](#board_models) | Every board model a `DeviceConfig` may name, from `axdevice`'s own table. |
+| [firmware_owns_settings](#firmware_owns_settings) | Whether the device's firmware owns the clock and MVM settings. |
 | [BoardConfig](#boardconfig) | Settings a model wants on one board model; one field per `SETTINGS` entry. |
 | [DeviceConfig](#deviceconfig) | Settings a model wants, per board model. |
 | [Setting](#setting) | One setting's meaning, written once and rendered into generated recipes. |
@@ -49,13 +50,32 @@ could not act on them anyway.
 
 ---
 
+### firmware_owns_settings
+
+```python
+firmware_owns_settings(device) -> bool
+```
+
+Whether the device's firmware owns the clock and MVM settings.
+
+True where the board reports no host MVM limit: its power control loop
+caps MVM utilization itself and the host does not get a say (today the
+Europa boards running the active power control loop). Asked of the board's
+capabilities rather than its model or generation, so it holds per board,
+chip-down ones included; the YAML/GStreamer path decides the same way
+(`axelera.app.device_manager._configure_boards`). A runtime that cannot
+report capabilities is a broken install and fails here rather than
+silently picking a policy.
+
+---
+
 ### BoardConfig
 
 Settings a model wants on one board model; one field per `SETTINGS` entry.
 
 **Args:**
 
-- **mvm_limitation**: see `SETTINGS`. Hardware quantises to ~1.5% steps.
+- **mvm_limitation**: see `SETTINGS`. Hardware quantizes to ~1.5% steps.
 
 **Constructor:**
 

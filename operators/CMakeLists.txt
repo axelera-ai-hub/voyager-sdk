@@ -1,6 +1,12 @@
 # Option to enable sanitizer
 option(ENABLE_SANITIZER "Enable address+undefined sanitizer" OFF)
 
+# [tracy] Optional Tracy profiler instrumentation for the operator libraries.
+# Default OFF: with this off the AX_ZONE_* macros compile away and no Tracy
+# dependency is produced. Enable with `make operators AX_ENABLE_TRACY=ON`
+# (docs/tutorials/tracy-profiling.md). AxTracy.cmake says where the client comes from.
+option(AX_ENABLE_TRACY "Build with Tracy profiler instrumentation" OFF)
+
 # Copyright Axelera AI, 2025
 cmake_minimum_required(VERSION 3.12)
 project(axsubplugins LANGUAGES C CXX VERSION 0.8)
@@ -10,6 +16,11 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(ENABLE_CUSTOMER_COMPONENTS ON CACHE BOOL "Enable customer-specific components")
 set(CMAKE_INSTALL_MESSAGE NEVER)
+
+# Before the -Werror options below, which Tracy is not built against.
+if(AX_ENABLE_TRACY)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/AxTracy.cmake)
+endif()
 
 # Compiler-specific flags
 add_compile_options(
@@ -22,9 +33,6 @@ add_compile_options(
     $<$<COMPILE_LANGUAGE:CXX>:-Wno-deprecated-enum-enum-conversion>
     $<$<COMPILE_LANGUAGE:CXX>:-Wno-deprecated-anon-enum-enum-conversion>
     $<$<COMPILE_LANGUAGE:CXX>:-Wno-return-type-c-linkage>
-    $<$<COMPILE_LANGUAGE:CXX>:-Wno-pessimizing-move>
-    $<$<COMPILE_LANGUAGE:CXX>:-Wno-maybe-uninitialized>
-    $<$<COMPILE_LANGUAGE:CXX>:-Wno-error=class-memaccess>
 )
 if(ENABLE_SANITIZER)
     add_compile_options(-fsanitize=address,undefined)
@@ -36,6 +44,11 @@ pkg_check_modules(OpenCL OpenCL)
 pkg_check_modules(opencv4 REQUIRED opencv4)
 pkg_check_modules(nlohmann_json REQUIRED nlohmann_json)
 pkg_check_modules(libva libva)
+if (ONNX_RUNTIME_SYSTEM)
+    # Finds an ONNX Runtime outside the system folders. Without a .pc file,
+    # the default search paths apply.
+    pkg_check_modules(onnxruntime libonnxruntime)
+endif()
 if (OpenCL_FOUND)
     add_compile_definitions(HAVE_OPENCL)
 endif()
@@ -80,12 +93,16 @@ function(create_shared_library target sources)
     add_library(${target} SHARED ${sources})
     set(shared_libs ${shared_libs} ${target} PARENT_SCOPE)
     target_include_directories(${target}
+        SYSTEM PRIVATE
+        ${opencv4_INCLUDE_DIRS}
+    )
+    target_include_directories(${target}
         PRIVATE
         ${CMAKE_SOURCE_DIR}/include
         ${CMAKE_SOURCE_DIR}/src
-        ${opencv4_INCLUDE_DIRS}
         ${nlohmann_json_INCLUDE_DIRS}
         ${CMAKE_SOURCE_DIR}/onnxruntime/onnxruntime/include
+        ${onnxruntime_INCLUDE_DIRS}
         axstreamer
     )
     target_link_libraries(${target}
@@ -101,6 +118,7 @@ function(create_shared_library target sources)
         PRIVATE
         ${opencv4_LIBRARY_DIRS}
         ${CMAKE_SOURCE_DIR}/onnxruntime/onnxruntime/lib
+        ${onnxruntime_LIBRARY_DIRS}
         )
     if (LINUX)
       set_target_properties(
@@ -153,6 +171,7 @@ create_shared_library(transform_padding src/AxTransformPadding.cpp)
 create_shared_library(transform_paddingdequantize src/AxTransformPaddingDequantize.cpp)
 create_shared_library(transform_resize src/AxTransformResize.cpp)
 create_shared_library(transform_roicrop "src/AxTransformRoiCrop.cpp;src/AxRoiCropCommon.cpp")
+create_shared_library(transform_tomodelinput src/AxTransformToModelInput.cpp)
 create_shared_library(transform_totensor src/AxTransformToTensor.cpp)
 create_shared_library(transform_postamble "src/AxTransformPostamble.cpp;src/AxOnnxRuntimeHelper.cpp")
 create_shared_library(transform_yolopreproc src/AxTransformYoloPreProc.cpp)
@@ -171,10 +190,22 @@ if (OpenCL_FOUND)
     create_shared_library(transform_polar_cl src/AxTransformPolarCl.cpp)
 endif()
 
-add_compile_options(-march=native)
+# GCC for RISC-V rejects -march=native.
+include(CheckCXXCompilerFlag)
+check_cxx_compiler_flag(-march=native HAVE_MARCH_NATIVE)
+if(HAVE_MARCH_NATIVE)
+    add_compile_options(-march=native)
+endif()
 create_shared_library(inplace_normalize src/AxInPlaceNormalize.cpp)
 create_shared_library(transform_resizeratiocropexcess src/AxTransformResizeRatioCropExcess.cpp)
 create_shared_library(inplace_tracker src/AxInPlaceTracker.cpp)
+# [tracy] The tracker's TrackerCallback (axstreamer/include/AxMetaTracker.hpp) opens
+# the zones of its filter and attribute sub-plugins, and is instantiated here, not
+# in axstreamer, so this library takes the option too.
+if(AX_ENABLE_TRACY)
+    target_link_libraries(inplace_tracker PRIVATE Tracy::TracyClient)
+    target_compile_definitions(inplace_tracker PRIVATE AX_ENABLE_TRACY)
+endif()
 create_shared_library(decode_yolov5 src/AxDecodeYolo5.cpp)
 create_shared_library(decode_yolov8 src/AxDecodeYolo8.cpp)
 create_shared_library(decode_yolact src/AxDecodeYolact.cpp)
@@ -270,6 +301,9 @@ if (GMODULE_FOUND AND GLIB_FOUND AND GST_FOUND AND GST_VIDEO_FOUND AND GTEST_FOU
     )
 
     find_package(OpenCL REQUIRED)
+    #  Found again here rather than relied on from the axstreamer subdirectory,
+    #  whose variables do not reach this scope.
+    find_package(Vulkan QUIET)
 
     if (OpenCL_FOUND)
     set(OPENCL_TEST_FILES
@@ -282,6 +316,11 @@ if (GMODULE_FOUND AND GLIB_FOUND AND GST_FOUND AND GST_VIDEO_FOUND AND GTEST_FOU
         tests/ax/unittest_transform_roicrop_cl.cc
         tests/ax/unittest_transform_polar_cl.cc
     )
+    #  The Vulkan compute backend runs the same generated kernels through
+    #  glslang, and its tests check it against the OpenCL path, so they need both.
+    if (Vulkan_FOUND)
+        list(APPEND OPENCL_TEST_FILES tests/ax/unittest_vulkan_compute.cc)
+    endif()
     else()
         set(OPENCL_TEST_FILES "")
     endif()
@@ -319,6 +358,7 @@ if (GMODULE_FOUND AND GLIB_FOUND AND GST_FOUND AND GST_VIDEO_FOUND AND GTEST_FOU
         tests/ax/unittest_transform_postamble.cc
         tests/ax/unittest_transform_resize.cc
         tests/ax/unittest_transform_resizeratiocropexcess.cc
+        tests/ax/unittest_transform_tomodelinput.cc
         tests/ax/unittest_transform_facealign.cc
         tests/ax/unittest_transform_roicrop.cc
         tests/ax/unittest_utils.cc
@@ -332,6 +372,7 @@ if (GMODULE_FOUND AND GLIB_FOUND AND GST_FOUND AND GST_VIDEO_FOUND AND GTEST_FOU
         ${nlohmann_json_INCLUDE_DIRS}
         ${GST_INCLUDE_DIRS}
         ${CMAKE_SOURCE_DIR}/onnxruntime/onnxruntime/include
+        ${onnxruntime_INCLUDE_DIRS}
     )
 
     target_link_directories(unittest_ax
@@ -340,6 +381,7 @@ if (GMODULE_FOUND AND GLIB_FOUND AND GST_FOUND AND GST_VIDEO_FOUND AND GTEST_FOU
         ${GMOCK_LIBRARY_DIRS}
         ${libva_LIBRARY_DIRS}
         ${CMAKE_SOURCE_DIR}/onnxruntime/onnxruntime/lib
+        ${onnxruntime_LIBRARY_DIRS}
     )
 
     target_link_libraries(unittest_ax
@@ -357,6 +399,34 @@ if (GMODULE_FOUND AND GLIB_FOUND AND GST_FOUND AND GST_VIDEO_FOUND AND GTEST_FOU
     install(TARGETS unittest_ax DESTINATION ${unittest_install_dir})
 
     add_test(NAME unittest_ax COMMAND unittest_ax)
+
+    #  The CL operators again, with every kernel on Vulkan compute instead of
+    #  OpenCL. Without this the Vulkan backend is only ever exercised by hand:
+    #  the tests above run the same operators, but on OpenCL.
+    #
+    #  The multi-plane cases are excluded because that path deliberately
+    #  refuses a frame whose planes arrive in separate memories, rather than
+    #  falling back, so they fail by design here; the run above covers them.
+    #  One of them spells the count out, hence the third pattern, and one
+    #  sweeps every split in a single test, hence the fourth.
+    #
+    #  The suites are named one by one because a gtest filter matches the whole
+    #  Suite.Test name, and most of these suites are named for what they cover
+    #  rather than for the backend: matching on "_cl" alone quietly dropped
+    #  barrel correction, polar and nearly all of colour convert, and the run
+    #  still reported green. Adding a suite here is what makes it run on Vulkan.
+    #
+    #  The CPU colour-convert tests share the Conversion and Conversions suite
+    #  names with the CL ones, so a dozen of them run a second time here. They
+    #  cannot be told apart by filter, and they pass either way.
+    add_test(NAME unittest_ax_vulkan COMMAND unittest_ax
+        --gtest_filter=*normalize_cl.*:*resize_cl.*:*roicrop_cl.*:*perspective_cl.*:*barrel_correction.*:*Conversion*.*:*PassthroughFixture.*:*ColorFormatFixture.*:*PolarTransform*.*-*_2_planes:*_3_planes:*_two_planes:*every_multi_plane_*)
+    #  unittest_ax returns this when the machine has no Vulkan compute, so a
+    #  developer without it sees "Skipped" and the reason rather than 184
+    #  failures.
+    set_tests_properties(unittest_ax_vulkan PROPERTIES
+        ENVIRONMENT "AX_TEST_VULKAN=1"
+        SKIP_RETURN_CODE 77)
 
     set(_ctest_lib_path ${CMAKE_CURRENT_BINARY_DIR}:${CMAKE_CURRENT_BINARY_DIR}/axstreamer:${CMAKE_CURRENT_BINARY_DIR}/gstaxstreamer:$ENV{LD_LIBRARY_PATH})
     if (ENABLE_SANITIZER)

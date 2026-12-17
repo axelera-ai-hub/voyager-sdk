@@ -19,11 +19,10 @@ Usage:
     python axruntime_quickstart.py <model_path> <image_path> [--cores 4] [--labels labels.txt]
 
 Example:
-    python axruntime_quickstart.py build/resnet50/model.json test.jpg --labels imagenet_labels.txt
+    python axruntime_quickstart.py build/resnet50/model.json test.jpg
 """
 
 import argparse
-import os
 from pathlib import Path
 import cv2
 import numpy as np
@@ -261,7 +260,8 @@ def postprocess_imagenet(
     """
     # Depad and dequantize
     depadded = int8_output[tuple(slice(b, -e if e else None) for b, e in output_info.padding)]
-    depadded = depadded.squeeze()
+    # A submission repeats one image across the batch, so read the first.
+    depadded = depadded[0].reshape(-1)
     float_output = (depadded.astype(np.float32) - output_info.zero_point) * output_info.scale
 
     # Top-1 classification
@@ -290,9 +290,7 @@ def main():
     parser.add_argument('--cores', type=int, default=4, help='Number of AIPU cores (default: 4)')
 
     # Default labels path
-    default_labels = os.path.expandvars(
-        "$AXELERA_FRAMEWORK/ax_datasets/labels/imagenet1000_clsidx_to_labels.txt"
-    )
+    default_labels = Path(__file__).resolve().parent.parent / 'imagenet-labels.txt'
     parser.add_argument(
         '--labels',
         type=Path,

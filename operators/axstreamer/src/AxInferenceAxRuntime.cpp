@@ -1,6 +1,7 @@
 // Copyright Axelera AI, 2024
 #include "AxInference.hpp"
 #include "AxStreamerUtils.hpp"
+#include "AxTracy.hpp" // [tracy] AX_ZONE(); no-op unless AX_ENABLE_TRACY
 
 #include <algorithm>
 #include <axruntime/axruntime.hpp>
@@ -151,6 +152,10 @@ class AxRuntimeInference : public AxRuntimeConnectionBase, public Ax::BasicInfer
 
   Ax::InferenceParams execute(Ax::InferenceParams p) override
   {
+    // [tracy] Synchronous operator-level submit. Brackets argument population
+    // plus the blocking runtime call, so this zone is the accelerator block as
+    // seen from the GStreamer element. The axruntime zones nest inside it.
+    AX_ZONE(DISPATCH, "[gst] AxRuntimeInference::execute");
     populate_args(input_args, output_args, p);
     auto res = axr_run_model_instance(instance.get(), input_args.data(),
         input_args.size(), output_args.data(), output_args.size());

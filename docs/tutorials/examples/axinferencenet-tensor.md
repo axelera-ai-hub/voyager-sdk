@@ -15,15 +15,16 @@ This example demonstrates how to use `AxInferenceNet` to obtain raw tensor outpu
 ## Prerequisites
 
 - Voyager SDK installed and activated
-- C++ compiler with C++17 support
+- C++ compiler with C++20 support
 - OpenCV development libraries (including `opencv2/dnn` for NMS)
 - FFmpeg development libraries (or OpenCV video decoder as alternative)
 - A model deployed with raw tensor output (e.g., `yolov8n-output-tensor`)
 
 ## Building
 
+From the SDK root:
+
 ```bash
-cd $AXELERA_FRAMEWORK
 make examples
 ```
 
@@ -60,8 +61,7 @@ make examples
 #include "AxOpenCVRender.hpp"
 #include "AxOpenCVVideoDecoder.hpp"
 
-using namespace std::string_literals;
-constexpr auto DEFAULT_LABELS = "ax_datasets/labels/coco.names";
+// DEFAULT_LABELS (ax_datasets/labels/coco.names in the SDK) is set by CMakeLists.txt
 
 namespace
 {
@@ -125,8 +125,7 @@ parse_args(int argc, char **argv)
     std::exit(1);
   }
   if (labels.empty()) {
-    const auto root = std::getenv("AXELERA_FRAMEWORK");
-    labels = read_labels(root[0] == '\0' ? DEFAULT_LABELS : root + "/"s + DEFAULT_LABELS);
+    labels = read_labels(DEFAULT_LABELS);
   }
 
   return { model_properties, labels, input };
@@ -311,7 +310,7 @@ main(int argc, char **argv)
 
 The key difference from the basic example is the use of **`AxMetaRawTensor`** instead of `AxMetaObjDetection`. When a model is deployed with raw tensor output (e.g., using the `yolov8n-output-tensor` pipeline), `AxInferenceNet` skips built-in postprocessing and delivers the network's raw output tensors. The tensor data and shape are accessed via `get_tensor_data<float>()` and `get_tensor_shape()`, giving you a pointer to the raw float buffer and its dimensions.
 
-The `postprocess_yolov8()` function shows a complete custom postprocessing pipeline. The YOLOv8 output tensor has shape `[1, num_channels, num_anchors]` where the first 4 channels are bounding box coordinates (center x, center y, width, height) and the remaining channels are class probabilities. The function transposes this matrix, iterates over anchors, finds the highest-scoring class per anchor, and filters by a probability threshold.
+The `postprocess_yolov8()` function shows a complete custom postprocessing pipeline. The YOLOv8 output tensor arrives as a 4-D shape `[1, batch, num_channels, num_anchors]` (the function returns no detections for any other rank or for a batch other than 1), where the first 4 channels are bounding box coordinates (center x, center y, width, height) and the remaining channels are class probabilities. The function transposes this matrix, iterates over anchors, finds the highest-scoring class per anchor, and filters by a probability threshold.
 
 A critical detail is **letterbox correction**. When the model uses letterbox preprocessing (padding to maintain aspect ratio), the raw coordinates are in the padded model-input space. The code calculates the scale factor and padding offsets, then reverses the transformation to map coordinates back to original image dimensions. The alternative simple-resize path is also provided for models that stretch the input without preserving aspect ratio. After coordinate transformation, OpenCV's `cv::dnn::NMSBoxes` performs non-maximum suppression to eliminate duplicate detections.
 

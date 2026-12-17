@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """The five driver seams shared by every plain-ViT ImageNet classification card.
 
-The device side is the DINOv2 implementation every vision card shares (patch embed + N fused
-blocks + final LayerNorm, one dispatch), authored from the CARD's shapes and the CARD's weights
-(`timm_vit.TimmViTSource`). No new ALTO kernel: the block kernel is shape-driven, and a plain
-ViT is the LayerScale-free case of the same block. So ViT-S/16, ViT-B/16 and ViT-L/16 differ
+The device side is one ViT encoder (patch embed + N blocks + final LayerNorm, one dispatch),
+built from the CARD's shapes and the CARD's weights (`timm_vit.TimmViTSource`) by the builder
+the card's `implementation` names: the in-tree DINOv2 implementation or axten. No new ALTO kernel
+either way: the in-tree block kernel is shape-driven, and a plain ViT is the LayerScale-free
+case of the same block. So ViT-S/16, ViT-B/16 and ViT-L/16 differ
 only in the checkpoint their `EncoderConfig` names, and the seams live here once rather than
 once per package.
 

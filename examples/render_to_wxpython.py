@@ -34,8 +34,6 @@ except ImportError:
         "Please install it via 'pip install wxpython'."
     )
 
-from axelera import types
-
 if __name__ == '__main__':
     # Application Framework is not a package, so add it to the path to import it
     sys.path.append(os.path.dirname(os.path.dirname(__file__)))
@@ -96,15 +94,14 @@ _FRAMEWORK_DIR = Path(__file__).parent.parent.resolve()
 
 
 def _enum_media_sources() -> list[tuple[str, str]]:
-    """Return (display_name, source_string) pairs for mp4 files in media/."""
-    results = []
-    try:
-        for f in sorted(os.listdir(_FRAMEWORK_DIR / 'media')):
-            if f.endswith('.mp4'):
-                results.append((f, str(_FRAMEWORK_DIR / 'media' / f) + '@auto'))
-    except FileNotFoundError:
-        pass
-    return results
+    """Return (display_name, source_string) pairs for mp4 files under media/."""
+    media_dir = _FRAMEWORK_DIR / 'media'
+    if not media_dir.is_dir():
+        return []
+    return [
+        (f.relative_to(media_dir).as_posix(), str(f) + '@auto')
+        for f in sorted(media_dir.rglob('*.mp4'))
+    ]
 
 
 def _check_model_deployed(name: str) -> bool:
@@ -650,7 +647,7 @@ class SlotPanel(wx.Panel):
             self._set_status(f'{info.network} | {_display_source(info.source)}')
 
         if frame_image is not None:
-            np_img = frame_image.asarray(types.ColorFormat.RGB)
+            np_img = frame_image.convert('RGB').to_numpy()
             h, w, _ = np_img.shape
             bmp = wx.Bitmap.FromBuffer(w, h, np_img)
             self._bmp.SetBitmap(bmp)
@@ -662,8 +659,11 @@ def _display_source(source: str) -> str:
     s = source
     if s.endswith('@auto'):
         s = s[: -len('@auto')]
-    s = os.path.basename(s)
-    return s
+    path = Path(s)
+    media_dir = _FRAMEWORK_DIR / 'media'
+    if path.is_relative_to(media_dir):
+        return path.relative_to(media_dir).as_posix()
+    return os.path.basename(s)
 
 
 # Custom event for slot selection

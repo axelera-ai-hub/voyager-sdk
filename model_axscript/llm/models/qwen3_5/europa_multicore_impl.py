@@ -1,7 +1,5 @@
-#
 # Copyright Axelera AI, 2026
 # SPDX-License-Identifier: Apache-2.0
-#
 """EUROPA multicore implementation for the Qwen3.5 hybrid decoder.
 
 Cloned from deltanet_impl.py (qwen3.5-metis), then adapted for EUROPA. The
@@ -48,13 +46,14 @@ seq=512 with C=6144, K=4, the DPU path costs 106.7M cycles against 2.3M, and the
 result is the closer of the two to an exact conv (2.1e-04 vs 3.8e-04) because the DPU
 carries only 10 mantissa bits. That needs the reference model to quantize the conv too, so
 Qwen3_5 defaults quantize_conv=True and the scales come from QuantConv1d via
-export_conv_quant_params -- the same path LFM2's conv block uses. A bundle without them is
-rejected rather than papered over with a guessed scale.
+export_conv_quant_params -- the same path LFM2's conv block uses. The float-DPU conv binds the
+taps the calibrated model ran (`export.conv_taps`), so qwen3.5-metis binds the same bundle.
 
 The companion full_attention kind (gated dense attention layer + query/gate split +
 partial RoPE + sigmoid output gate) is make_full_attention_layer_kernel. The impl
 is registered as qwen3.5-europa-multicore.
 """
+
 # flake8: noqa: F821  -- A.Buffer dtype-string annotations look like F821 names
 from functools import partial
 from typing import TYPE_CHECKING
@@ -123,6 +122,12 @@ def _nshard_gate_up(cores, a, w, dq, **kw):
 # SmoothQuant group and therefore the same scale), so the fold targets that buffer.
 DELTANET_INPUT_NORM_FOLD = NormFold("qkv_proj_qparams", "input_layernorm")
 
+#: sdpa_flash_europa's P quantized against each tile's own max. Off, the stats datapath
+#: addresses a sixth register of its five-register DPU array and the full-attention kernel
+#: does not compile ("Register 5 is out of range"); on, it compiles. It applies to every
+#: Qwen3.5 Europa build, whatever the card.
+PER_TILE_P_SCALE = True
+
 
 # linear_attention (gated DeltaNet) layer kernel
 def make_deltanet_layer_kernel(
@@ -171,13 +176,9 @@ def make_deltanet_layer_kernel(
     # in seq and chunks internally. Must be a multiple of PWORD, as the IMC Gram
     # output is lane-packed.
     RVV_CHUNK = 64
-    # _compile_phase traces this kernel inside alto_config_context(generation=...), so an
-    # unset generation Arg resolves to the AMBIENT generation, not to the OMEGA default an
-    # earlier revision of this file relied on. The shared DPU ops all register for
-    # [OMEGA, EUROPA], so they resolve either way; the RVV ops are EUROPA-only and say so at
-    # the call site regardless, which is what keeps this kernel independent of the ambient
-    # value. NB the projections built through _nshard_qma do NOT pass generation and so now
-    # bind EUROPA here where they once bound OMEGA -- see _compile_phase's own note.
+    # Every axop in this kernel is traced before an AltoConfig exists, so an unset
+    # generation Arg resolves to the OMEGA default -- which is what lets the shared DPU
+    # ops run here. The RVV ops are EUROPA-only and must say so at the call site.
     EUROPA = HardwareGeneration.EUROPA
 
     PWORD = 64
@@ -233,11 +234,9 @@ def make_deltanet_layer_kernel(
     # their traffic is a small fraction of the rest. Applies to BOTH phases: the
     # authoring pipeline packs one constant per (layer, buffer name) shared by every
     # phase declaring it, so a decode-only split would bind prefill's same-named w_qkv
-    # to decode's half-width tensor. A.DDR1 directly rather than upper_shard_scope(): this
-    # kernel is only ever built for EUROPA, so naming the region is exact and needs no
-    # generation lookup at all. (upper_shard_scope() would now resolve correctly, since the
-    # trace runs inside alto_config_context -- but it did not when this was written, and
-    # returning plain DDR silently collapsed both shards into one region.)
+    # to decode's half-width tensor. A.DDR1 directly, NOT upper_shard_scope(), which
+    # resolves the generation at trace time -- before any AltoConfig exists -- and so
+    # returns plain DDR, silently collapsing both shards into one region.
     _ddr1 = A.DDR1
     qkv_k_lo = HID // 2
     o_k_lo = VAL // 2
@@ -245,12 +244,12 @@ def make_deltanet_layer_kernel(
     down_k_lo = intermediate_dim // 2
 
     def quant(x, qs, qz):
-        return axol.atomic.dpu_cast(
-            axol.atomic.add(axol.atomic.mul(x, qs), qz), output=BufferInfo(dtype="int8x64")
+        return axol.core.dpu_cast(
+            axol.core.add(axol.core.mul(x, qs), qz), output=BufferInfo(dtype="int8x64")
         )
 
     def quant_sym(x, inv):  # symmetric (qz=0) int8 quant: round(x / s) via mul by 1/s
-        return axol.atomic.dpu_cast(axol.atomic.mul(x, inv), output=BufferInfo(dtype="int8x64"))
+        return axol.core.dpu_cast(axol.core.mul(x, inv), output=BufferInfo(dtype="int8x64"))
 
     def _build_decode_kernel():
         # Single-token decode running the same fp32 pipeline as prefill, so the recurrent
@@ -263,7 +262,7 @@ def make_deltanet_layer_kernel(
         def _repeat_kv_heads(x):  # (BHK, NB) -> (BH, NB): repeat_interleave over heads
             if REP == 1:
                 return x
-            tiled = axol.atomic.repeat(
+            tiled = axol.core.repeat(
                 axol.atomic.reshape(x, shape=(BHK, 1, NB)), nb_repetitions=(1, REP, 1)
             )
             return axol.atomic.reshape(tiled, shape=(BH, NB))
@@ -408,7 +407,7 @@ def make_deltanet_layer_kernel(
                     matrix_b1=w_oproj1,
                     output=BufferInfo(dtype="float32x64"),
                 )
-                residual = axol.atomic.add(residual_in, out)
+                residual = axol.core.add(residual_in, out)
                 # SwiGLU MLP tail: qwen3's multicore_impl pattern (fused norm+quant,
                 # weight-pipelined N-sharded matmuls), not LFM2's separate
                 # norm/mul/add/cast chain -- see _mlp_dims and _nshard_qma/_nshard_gate_up.
@@ -430,7 +429,7 @@ def make_deltanet_layer_kernel(
                     matrix_b1=down_proj_w1,
                     output=BufferInfo(dtype="float32x64"),
                 )
-                _tail = axol.atomic.add(residual, d6)
+                _tail = axol.core.add(residual, d6)
                 A.output(_tail)
 
         return DeltaNetDecodeLayer
@@ -471,7 +470,7 @@ def make_deltanet_layer_kernel(
     def _repeat_kv_heads_seq(x):  # (BHK, seq, NB) -> (BH, seq, NB): repeat_interleave heads
         if REP == 1:
             return x
-        tiled = axol.atomic.repeat(
+        tiled = axol.core.repeat(
             axol.atomic.reshape(x, shape=(BHK, 1, seq_len, NB)), nb_repetitions=(1, REP, 1, 1)
         )
         return axol.atomic.reshape(tiled, shape=(BH, seq_len, NB))
@@ -659,7 +658,7 @@ def make_deltanet_layer_kernel(
 
             # residual add + the SwiGLU MLP tail (qwen3's fused norm+quant pattern; one
             # core for these at prefill, it is compute- not weight-bandwidth-bound).
-            residual = axol.atomic.add(residual_in, out)
+            residual = axol.core.add(residual_in, out)
             gu_q = hidden_norm_quant(
                 residual, rms2_consts, gate_proj_qparams, _mlp_dims, POST_ATTN_NORM_FOLD
             )
@@ -679,7 +678,7 @@ def make_deltanet_layer_kernel(
                 matrix_b1=down_proj_w1,
                 output=BufferInfo(dtype="float32x64"),
             )
-            _tail = axol.atomic.add(residual, d6)
+            _tail = axol.core.add(residual, d6)
             A.output(_tail)
 
     return DeltaNetLayer
@@ -814,6 +813,7 @@ def deltanet_layer_buffers(bundle, spec, layer):
     """
     import torch
 
+    from ...export import conv_taps
     from ...layout import (
         layer_conv,
         layer_linears,
@@ -906,23 +906,18 @@ def deltanet_layer_buffers(bundle, spec, layer):
     # and SYMMETRIC, so the dequant is a pure scale ds = s_x*s_w with no dz correction
     # and an int8 zero window is a real zero, which the causal left padding needs.
     conv_p = conv["conv1d"]
-    if "w" not in conv_p:
+    if ("conv_qs" in spec or "conv_ds" in spec) and "w" not in conv_p:
         raise RuntimeError(
-            "this kernel needs a QuantConv1d export (qs/w/ds) to recover the conv weight "
-            "scale; this bundle carries a float conv weight. Build the model with "
+            "this kernel runs the conv on the int8 DWPU and needs a QuantConv1d export "
+            "(qs/w/ds); this bundle carries a float conv weight. Build the model with "
             "quantize_conv=True (the default via Qwen3_5 load_pretrained). Guessing the "
             "activation scale from the in-projection's dequant scale is not an option: it "
             "compiles cleanly and saturates the conv input."
         )
     if "conv_w" in spec:
-        # The conv runs in float on the DPU, so bind the FAKE-QUANTIZED float weight
-        # (w_int8 * s_w) in the float path's channel-major (K, C_blocks) layout. QuantConv1d
-        # exports w (int8), qs (=1/s_x) and ds (=s_x*s_w), so s_w = ds * qs.
-        w_i8 = conv_p["w"].detach().to(torch.float32).cpu()  # [C, 1, K]
-        ds = conv_p["ds"].detach().to(torch.float32).cpu().reshape(-1)  # [C]
-        qs = conv_p["qs"].detach().to(torch.float32).cpu().reshape(-1)  # [C]
-        s_w = ds * qs  # [C]
-        w_f = w_i8 * s_w.reshape(-1, 1, 1)
+        # The conv runs in float on the DPU: bind the taps the calibrated model ran, in the
+        # float path's channel-major (K, C_blocks) layout.
+        w_f = conv_taps(conv_p)  # [C, 1, K]
         channels, _, k_taps = w_f.shape
         # [C, 1, K] -> [C_blocks, PWORD, K] -> [K, C_blocks, PWORD]
         taps = w_f.reshape(channels // PWORD, PWORD, k_taps).permute(2, 0, 1).contiguous()
@@ -1085,6 +1080,7 @@ def make_full_attention_layer_kernel(
 
     from types import SimpleNamespace
 
+    from ...ops.call_liveness import update_kv_cache as update_kv_cache_live
     from ...ops.elementwise_mul import elementwise_mul
     from ...ops.fused_gate_up_swiglu import fused_gate_up_swiglu
     from ...ops.pointwise_lut import pointwise_lut
@@ -1196,7 +1192,7 @@ def make_full_attention_layer_kernel(
                 sdpa_scores_dq_scale: A.Buffer((1, 1, 1, 1), "float32x64", scope=A.DDR),
                 sdpa_weights_q_scale: A.Buffer((1, 1, 1, 1), "float32x64", scope=A.DDR),
                 sdpa_output_dq_scale: A.Buffer((1, 1, 1, 1), "float32x64", scope=A.DDR),
-                attn_mask_positions: A.Buffer((seq, 2), "float32x64", scope=A.DDR),
+                attn_mask_positions: A.Buffer((1, seq, 2), "float32x64", scope=A.DDR),
                 gate_sig_lut: A.Buffer((2,), "float32x64", scope=A.DDR),
                 o_proj_qs: A.Buffer((1, 1, q_out_pw), "float16x64", scope=A.DDR),
                 o_proj_qz: A.Buffer((1, 1, q_out_pw), "float16x64", scope=A.DDR),
@@ -1246,9 +1242,9 @@ def make_full_attention_layer_kernel(
                     weight_buffer=rms1_w,
                     invsqrt_method="additive",
                 )
-                qkv0 = axol.atomic.mul(rms1, q_proj_qs)
-                qkv_q = axol.atomic.dpu_cast(
-                    axol.atomic.add(qkv0, q_proj_qz), output=BufferInfo(dtype="int8x64")
+                qkv0 = axol.core.mul(rms1, q_proj_qs)
+                qkv_q = axol.core.dpu_cast(
+                    axol.core.add(qkv0, q_proj_qz), output=BufferInfo(dtype="int8x64")
                 )
                 # q_proj emits query/gate per head: (1, seq, num_q, 2*head_pw) -> split.
                 qg = axol.atomic.reshape(
@@ -1262,7 +1258,7 @@ def make_full_attention_layer_kernel(
                     shape=(1, seq, num_q, 2 * head_pw),
                 )
                 q5 = axol.atomic.copy(qg[:, :, :, 0:head_pw])
-                gate = axol.atomic.dpu_cast(
+                gate = axol.core.dpu_cast(
                     axol.atomic.reshape(
                         axol.atomic.copy(qg[:, :, :, head_pw : 2 * head_pw]),
                         shape=(1, seq, q_out_pw),
@@ -1319,19 +1315,17 @@ def make_full_attention_layer_kernel(
                 q_rope = partial_rope(q_norm, num_q, q_rope_sin, q_rope_cos)
                 k_rope = partial_rope(k_norm, num_kv, k_rope_sin, k_rope_cos)
 
-                k_update = axol.atomic.dpu_cast(
-                    axol.atomic.add(axol.atomic.mul(k_rope, k_cache_qs), k_cache_qz),
+                k_update = axol.core.dpu_cast(
+                    axol.core.add(axol.core.mul(k_rope, k_cache_qs), k_cache_qz),
                     output=BufferInfo(dtype="int8x64"),
                 )
-                v_update = axol.atomic.dpu_cast(
-                    axol.atomic.add(axol.atomic.mul(v_heads, v_cache_qs), v_cache_qz),
+                v_update = axol.core.dpu_cast(
+                    axol.core.add(axol.core.mul(v_heads, v_cache_qs), v_cache_qz),
                     output=BufferInfo(dtype="int8x64"),
                 )
-                k_out, v_out = axol.core.update_kv_cache(
-                    k_update, v_update, k_cache, v_cache, seq_pos
-                )
-                q_attn = axol.atomic.dpu_cast(
-                    axol.atomic.add(axol.atomic.mul(q_rope, q_attn_qs), q_attn_qz),
+                k_out, v_out = update_kv_cache_live(k_update, v_update, k_cache, v_cache, seq_pos)
+                q_attn = axol.core.dpu_cast(
+                    axol.core.add(axol.core.mul(q_rope, q_attn_qs), q_attn_qz),
                     output=BufferInfo(dtype="int8x64"),
                 )
                 attn_out = sdpa_flash_europa(
@@ -1348,6 +1342,7 @@ def make_full_attention_layer_kernel(
                     z_zp,
                     enable_gqa=True,
                     use_newton_raphson=False,
+                    per_tile_p_scale=PER_TILE_P_SCALE,
                     scale=1.0 / (head_dim**0.5),
                     generation=HardwareGeneration.EUROPA,
                     cores=cores,
@@ -1355,7 +1350,7 @@ def make_full_attention_layer_kernel(
                 )
                 attn_t = axol.core.transpose(attn_out, dims=(0, 2, 1, 3))
                 attn_flat = axol.atomic.reshape(
-                    axol.atomic.dpu_cast(attn_t, output=BufferInfo(dtype="float32x64")),
+                    axol.core.dpu_cast(attn_t, output=BufferInfo(dtype="float32x64")),
                     shape=(1, seq, q_out_pw),
                 )
                 # sigmoid output gate (delta 3): attn_flat * sigmoid(gate), before o_proj.
@@ -1367,8 +1362,8 @@ def make_full_attention_layer_kernel(
                     shape=(1, seq, q_out_pw),
                 )
                 o6 = _qma(
-                    axol.atomic.dpu_cast(
-                        axol.atomic.add(axol.atomic.mul(gated, o_proj_qs), o_proj_qz),
+                    axol.core.dpu_cast(
+                        axol.core.add(axol.core.mul(gated, o_proj_qs), o_proj_qz),
                         output=BufferInfo(dtype="int8x64"),
                     ),
                     o_proj_w,
@@ -1376,7 +1371,7 @@ def make_full_attention_layer_kernel(
                     matrix_b1=o_proj_w1,
                     output=BufferInfo(dtype="float32x64"),
                 )
-                residual = axol.atomic.add(residual_in, o6)
+                residual = axol.core.add(residual_in, o6)
                 # SwiGLU MLP tail: qwen3's multicore_impl pattern (fused norm+quant,
                 # weight-pipelined N-sharded matmuls) -- see _mlp_dims and _qma/_gate_up.
                 gu_q = hidden_norm_quant(
@@ -1397,7 +1392,7 @@ def make_full_attention_layer_kernel(
                     matrix_b1=down_proj_w1,
                     output=BufferInfo(dtype="float32x64"),
                 )
-                A.output(axol.atomic.add(residual, d6))
+                A.output(axol.core.add(residual, d6))
 
         return Qwen35AttentionDecodeLayer
 
@@ -1442,7 +1437,7 @@ def make_full_attention_layer_kernel(
             # Per-query-row causal-mask positions, not a dense mask: sdpa_flash_europa
             # regenerates the mask in-DPU from these. A runtime input, so one compiled kernel
             # serves every chunk and decode step.
-            attn_mask_positions: A.Buffer((seq, 2), "float32x64", scope=A.DDR),
+            attn_mask_positions: A.Buffer((1, seq, 2), "float32x64", scope=A.DDR),
             gate_sig_lut: A.Buffer((2,), "float32x64", scope=A.DDR),
             o_proj_qs: A.Buffer((1, 1, q_out_pw), "float16x64", scope=A.DDR),
             o_proj_qz: A.Buffer((1, 1, q_out_pw), "float16x64", scope=A.DDR),
@@ -1490,9 +1485,9 @@ def make_full_attention_layer_kernel(
                 weight_buffer=rms1_w,
                 invsqrt_method="additive",
             )
-            qkv0 = axol.atomic.mul(rms1, q_proj_qs)
-            qkv_q = axol.atomic.dpu_cast(
-                axol.atomic.add(qkv0, q_proj_qz), output=BufferInfo(dtype="int8x64")
+            qkv0 = axol.core.mul(rms1, q_proj_qs)
+            qkv_q = axol.core.dpu_cast(
+                axol.core.add(qkv0, q_proj_qz), output=BufferInfo(dtype="int8x64")
             )
             # q_proj emits query/gate per head: (1, seq, num_q, 2*head_pw) -> split.
             qg = axol.atomic.reshape(
@@ -1506,7 +1501,7 @@ def make_full_attention_layer_kernel(
                 shape=(1, seq, num_q, 2 * head_pw),
             )
             q5 = axol.atomic.copy(qg[:, :, :, 0:head_pw])
-            gate = axol.atomic.dpu_cast(
+            gate = axol.core.dpu_cast(
                 axol.atomic.reshape(
                     axol.atomic.copy(qg[:, :, :, head_pw : 2 * head_pw]),
                     shape=(1, seq, q_out_pw),
@@ -1563,17 +1558,17 @@ def make_full_attention_layer_kernel(
             q_rope = partial_rope(q_norm, num_q, q_rope_sin, q_rope_cos)
             k_rope = partial_rope(k_norm, num_kv, k_rope_sin, k_rope_cos)
 
-            k_update = axol.atomic.dpu_cast(
-                axol.atomic.add(axol.atomic.mul(k_rope, k_cache_qs), k_cache_qz),
+            k_update = axol.core.dpu_cast(
+                axol.core.add(axol.core.mul(k_rope, k_cache_qs), k_cache_qz),
                 output=BufferInfo(dtype="int8x64"),
             )
-            v_update = axol.atomic.dpu_cast(
-                axol.atomic.add(axol.atomic.mul(v_heads, v_cache_qs), v_cache_qz),
+            v_update = axol.core.dpu_cast(
+                axol.core.add(axol.core.mul(v_heads, v_cache_qs), v_cache_qz),
                 output=BufferInfo(dtype="int8x64"),
             )
-            k_out, v_out = axol.core.update_kv_cache(k_update, v_update, k_cache, v_cache, seq_pos)
-            q_attn = axol.atomic.dpu_cast(
-                axol.atomic.add(axol.atomic.mul(q_rope, q_attn_qs), q_attn_qz),
+            k_out, v_out = update_kv_cache_live(k_update, v_update, k_cache, v_cache, seq_pos)
+            q_attn = axol.core.dpu_cast(
+                axol.core.add(axol.core.mul(q_rope, q_attn_qs), q_attn_qz),
                 output=BufferInfo(dtype="int8x64"),
             )
             # No dense mask operand: sdpa_flash_europa synthesises the causal mask in-DPU from
@@ -1592,6 +1587,7 @@ def make_full_attention_layer_kernel(
                 z_zp,
                 enable_gqa=True,
                 use_newton_raphson=False,
+                per_tile_p_scale=PER_TILE_P_SCALE,
                 scale=1.0 / (head_dim**0.5),
                 generation=HardwareGeneration.EUROPA,
                 cores=cores,
@@ -1599,7 +1595,7 @@ def make_full_attention_layer_kernel(
             )
             attn_t = axol.core.transpose(attn_out, dims=(0, 2, 1, 3))
             attn_flat = axol.atomic.reshape(
-                axol.atomic.dpu_cast(attn_t, output=BufferInfo(dtype="float32x64")),
+                axol.core.dpu_cast(attn_t, output=BufferInfo(dtype="float32x64")),
                 shape=(1, seq, q_out_pw),
             )
             # sigmoid output gate (delta 3): attn_flat * sigmoid(gate), before o_proj.
@@ -1611,8 +1607,8 @@ def make_full_attention_layer_kernel(
                 shape=(1, seq, q_out_pw),
             )
             o6 = quantized_matmul_activation(
-                axol.atomic.dpu_cast(
-                    axol.atomic.add(axol.atomic.mul(gated, o_proj_qs), o_proj_qz),
+                axol.core.dpu_cast(
+                    axol.core.add(axol.core.mul(gated, o_proj_qs), o_proj_qz),
                     output=BufferInfo(dtype="int8x64"),
                 ),
                 o_proj_w,
@@ -1620,7 +1616,7 @@ def make_full_attention_layer_kernel(
                 matrix_b1=o_proj_w1,
                 output=BufferInfo(dtype="float32x64"),
             )
-            residual = axol.atomic.add(residual_in, o6)
+            residual = axol.core.add(residual_in, o6)
             # SwiGLU MLP tail: qwen3's fused norm+quant pattern (one core at prefill --
             # compute- not weight-bandwidth-bound, see the decode kernel's _qma/_gate_up).
             gu_q = hidden_norm_quant(
@@ -1642,7 +1638,7 @@ def make_full_attention_layer_kernel(
                 matrix_b1=down_proj_w1,
                 output=BufferInfo(dtype="float32x64"),
             )
-            A.output(axol.atomic.add(residual, d6))
+            A.output(axol.core.add(residual, d6))
 
     return Qwen35AttentionLayer
 
@@ -1757,6 +1753,12 @@ class Qwen3_5EuropaMulticoreImplementation(DecoderLayerImplementation):
     name = "qwen3.5-europa-multicore"
     architecture = "qwen3.5"
 
+    #: The DeltaNet recurrent_state and the conv window are sequential accumulators carried as
+    #: persistent IO, and this W8A8 stack has no in-graph gate that zeroes them (conv_state is
+    #: zeroed only for a one-shot prefill), so every new sequence resets the device state first,
+    #: as qwen3.5-metis does. The AxQ subclasses gate it with state_scale and turn this off.
+    sequential_state = True
+
     #: The full_attention kernel takes per-row query POSITIONS, not a dense mask:
     #: sdpa_flash_europa regenerates the causal mask in-DPU from them (see
     #: make_mask_query_positions). Swapped rather than added, because a declared-but-unread
@@ -1772,27 +1774,24 @@ class Qwen3_5EuropaMulticoreImplementation(DecoderLayerImplementation):
     chunked_remainder_via_padded_chunk = True
     #: linear_conv_kernel_dim - 1: the depthwise short conv's carried window width.
     conv_window_replay = 3
-    #: The same K-1: with fewer real rows than the window needs, the window the conv
-    #: persists straddles the carried halo, so a shorter remainder must replay through
-    #: decode instead. The break-even floor happens to be stricter at every chunk_len we
-    #: ship, but that is a perf heuristic and this is the correctness bound.
-    min_padded_remainder = 3
 
     def _token_mask_inputs(self, valid_len: int, width: int) -> dict:
-        from ...implementation import make_token_mask
+        from ...host_inputs import make_token_mask
 
         return {"token_mask": make_token_mask(valid_len, width)}
 
-    def _mask_inputs(self, positions, host_params, context_len: int) -> dict:
+    def _mask_inputs(self, query_slots, layout, host_params, context_len: int) -> dict:
         """Per-row query positions in place of the base class's dense causal mask.
 
         Carries exactly the same information the dense mask did -- the absolute query
-        positions, supplied per call -- so chunked prefill and decode keep working with one
+        cache slots, supplied per call -- so chunked prefill and decode keep working with one
         compiled kernel; it is only encoded in 2 scalars per row instead of ctx/64 blocks.
+        The layout's pads play no part: this implementation is pinned to batch 1 by its
+        recurrent mixer (supports_batching), and a batch of one is never padded.
         """
-        from ...implementation import make_mask_query_positions
+        from ...host_inputs import make_mask_query_positions
 
-        return {"attn_mask_positions": make_mask_query_positions(positions)}
+        return {"attn_mask_positions": make_mask_query_positions(query_slots)}
 
     #: The head is a QuantLinear on device by default -- see tail_kernel. Nothing has to be
     #: passed at build time; --device-lm-head false opts back out to the host gemv.
@@ -1891,7 +1890,7 @@ class Qwen3_5EuropaMulticoreImplementation(DecoderLayerImplementation):
     def layer_kinds(self, model_config) -> list[str]:
         return [model_config.layer_type(i) for i in range(model_config.num_hidden_layers)]
 
-    def _rope_tables(self, position, head_dim, rope_theta):
+    def _rope_tables(self, position, head_dim, rope_theta, inv_freq=None):
         """Partial-RoPE cos/sin for the full_attention layers, packed for the design-P swizzle.
 
         Only rotary_dim channels of each head are rotated, pairing channel i with

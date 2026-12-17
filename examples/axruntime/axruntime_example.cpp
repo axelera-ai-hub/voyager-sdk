@@ -3,6 +3,7 @@
 // or more images with an imagenet classification network such as ResNet50.
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -16,10 +17,6 @@
 // these values are an artefact of the model
 const std::array<float, 3> mean = { { 0.485, 0.456, 0.406 } };
 const std::array<float, 3> stddev = { { 0.229, 0.224, 0.225 } };
-
-using namespace std::string_literals;
-
-constexpr auto DEFAULT_LABELS = "ax_datasets/labels/imagenet1000_clsidx_to_labels.txt";
 
 void
 color_convert_norm_quant_and_pad(cv::Mat input, std::int8_t *out_rgba, const axrTensorInfo &info)
@@ -56,7 +53,7 @@ color_convert_norm_quant_and_pad(cv::Mat input, std::int8_t *out_rgba, const axr
       for (size_t c = 0; c != 3; ++c) {
         const auto val = static_cast<float>(in_bgr[2 - c]);
         const auto norm = std::clamp(val / 255.0f * mul[c] + add[c], -128.0f, 127.0f);
-        *out_rgba++ = static_cast<std::int8_t>(norm);
+        *out_rgba++ = static_cast<std::int8_t>(std::nearbyint(norm));
       }
       in_bgr += 3;
       out_rgba = std::fill_n(out_rgba, c_pad_right, pad_value);
@@ -127,8 +124,7 @@ parse_args(int argc, char **argv)
     std::exit(1);
   }
   if (labels.empty()) {
-    const auto root = std::getenv("AXELERA_FRAMEWORK");
-    labels = read_labels(!root || root[0] == '\0' ? DEFAULT_LABELS : root + "/"s + DEFAULT_LABELS);
+    labels = read_labels(DEFAULT_LABELS);
   }
   return { model_path, labels, images };
 }
@@ -187,8 +183,8 @@ main(int argc, char **argv)
     std::cerr << axr_last_error_string(AXR_OBJECT(ctx.get())) << std::endl;
     return 1;
   }
-  const auto props = "input_dmabuf=0;num_sub_devices=" + std::to_string(batch_size)
-                     + ";aipu_cores=" + std::to_string(batch_size);
+  const auto props = "input_dmabuf=0\nnum_sub_devices=" + std::to_string(batch_size)
+                     + "\naipu_cores=" + std::to_string(batch_size);
   auto properties = axr_create_properties(ctx.get(), props.c_str());
   auto instance = axr_load_model_instance(connection, model, properties);
   if (!instance) {
@@ -201,13 +197,13 @@ main(int argc, char **argv)
   std::vector<axrArgument> output_args(outputs);
   std::vector<std::unique_ptr<std::int8_t[]>> input_data;
   std::vector<std::unique_ptr<std::int8_t[]>> output_data;
-  for (int n = 0; n != inputs; ++n) {
+  for (size_t n = 0; n != inputs; ++n) {
     input_data.emplace_back(new std::int8_t[axr_tensor_size(&input_infos[n])]);
     input_args[n].ptr = input_data[n].get();
     input_args[n].fd = 0;
     input_args[n].offset = 0;
   }
-  for (int n = 0; n != outputs; ++n) {
+  for (size_t n = 0; n != outputs; ++n) {
     output_data.emplace_back(new std::int8_t[axr_tensor_size(&output_infos[n])]);
     output_args[n].ptr = output_data[n].get();
     output_args[n].fd = 0;
@@ -245,7 +241,7 @@ main(int argc, char **argv)
     // argmax
     const auto max = std::max_element(floats.begin(), floats.end());
     const auto cls = std::distance(floats.begin(), max);
-    const auto label = cls < labels.size() ? labels[cls] : " (no label)";
+    const auto label = static_cast<size_t>(cls) < labels.size() ? labels[cls] : " (no label)";
     const auto score = static_cast<int>(*max);
     std::cout << image << " : classified as class=" << cls << " " << label
               << " " << std::to_string(score) << "%" << std::endl;

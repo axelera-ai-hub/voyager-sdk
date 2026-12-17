@@ -422,8 +422,8 @@ process_sink_event(GstPad *pad, GstAxInferenceNet *parent, GstEvent *event)
   return gst_pad_event_default(pad, GST_OBJECT(parent), event);
 }
 
-auto
-get_queued_events(GstAxInferenceNet *inf)
+std::queue<delayed_event>
+take_next_frame_events(event_queue &events)
 {
   auto queue = std::queue<delayed_event>{};
   //  Do not remove
@@ -431,20 +431,25 @@ get_queued_events(GstAxInferenceNet *inf)
   queue.push(delayed_event{});
   queue.pop();
   //  Do not remove
-  std::lock_guard<std::mutex> lock(inf->event_queue->mutex);
-  return std::exchange(inf->event_queue->queue, std::move(queue));
+  std::lock_guard<std::mutex> lock(events.mutex);
+  while (!events.queue.empty()) {
+    auto event = std::move(events.queue.front());
+    events.queue.pop();
+    if (!event.pad) {
+      break;
+    }
+    queue.push(std::move(event));
+  }
+  return queue;
 }
 
 void
 process_queued_events(GstAxInferenceNet *inf)
 {
-  auto queue = get_queued_events(inf);
+  auto queue = take_next_frame_events(*inf->event_queue);
   while (!queue.empty()) {
     auto [pad, event] = std::move(queue.front());
     queue.pop();
-    if (!pad) {
-      break;
-    }
     process_sink_event(pad, inf, event.release());
   }
 }
@@ -476,16 +481,33 @@ set_flushing(GstAxInferenceNet *inf, GstPad *pad, bool flushing)
   return inf->flushing_pads->size();
 }
 
-bool
-initiate_flush(GstAxInferenceNet *inf, GstPad *pad)
+//  Called on a looping pad's EOS; returns whether this EOS starts a rewind.
+//  Only the first pad to reach EOS does. An EOS on another pad before the
+//  rewind has flushed it is from the old segment. One on a pad the rewind has
+//  already flushed ends that pad's new segment (a short clip or a single
+//  image), so the seek rewinds again once it is done; otherwise this pad would
+//  stay flushing and no later EOS could start a rewind.
+static bool
+start_rewind(GstAxInferenceNet *inf, GstPad *pad)
 {
   std::lock_guard<std::mutex> lock(*inf->flushing_mutex);
-  if (!inf->flushing_pads->empty()) {
-    // Pad is already flushing
-    return false;
+  const bool start = !inf->loop_seeking && inf->flushing_pads->empty();
+  if (inf->loop_seeking && inf->rewound_pads->count(pad)) {
+    inf->rewind_again = true;
   }
   inf->flushing_pads->insert(pad);
-  return true;
+  if (start) {
+    inf->loop_seeking = true;
+    inf->rewound_pads->clear();
+  }
+  return start;
+}
+
+static void
+mark_rewound(GstAxInferenceNet *inf, GstPad *pad)
+{
+  std::lock_guard<std::mutex> lock(*inf->flushing_mutex);
+  inf->rewound_pads->insert(pad);
 }
 
 static bool
@@ -495,6 +517,57 @@ is_flushing(GstAxInferenceNet *inf, GstPad *pad)
   return inf->flushing_pads->count(pad) > 0;
 }
 
+static void
+drop_queued_events(GstAxInferenceNet *inf, GstPad *pad)
+{
+  std::lock_guard<std::mutex> lock(inf->event_queue->mutex);
+  auto &queue = inf->event_queue->queue;
+  for (auto n = queue.size(); n != 0; --n) {
+    if (queue.front().pad != pad) {
+      queue.push(std::move(queue.front()));
+    }
+    queue.pop();
+  }
+}
+
+//  End the stream as at EOS without loop. A looping pad left flushing would drop everything.
+static void
+end_stream(GstAxInferenceNet *inf)
+{
+  {
+    std::lock_guard<std::mutex> lock(*inf->flushing_mutex);
+    inf->flushing_pads->clear();
+  }
+  inf->at_eos = true;
+  net(inf).end_of_input();
+}
+
+static void
+seek_to_start(GstElement *pipeline, gpointer user_data)
+{
+  auto seek_flags = static_cast<GstSeekFlags>(
+      GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT | GST_SEEK_FLAG_ACCURATE);
+  auto *inf = GST_AXINFERENCENET(user_data);
+  for (;;) {
+    GstEvent *seek_event = gst_event_new_seek(1.0, GST_FORMAT_TIME, seek_flags,
+        GST_SEEK_TYPE_SET, 0, GST_SEEK_TYPE_NONE, -1);
+    if (!gst_element_send_event(pipeline, seek_event)) {
+      GST_WARNING_OBJECT(inf,
+          "looping - failed to send seek event to pipeline, ending the stream");
+      end_stream(inf);
+    }
+    //  Not held across the seek: its flush events take this lock.
+    std::lock_guard<std::mutex> lock(*inf->flushing_mutex);
+    if (!inf->rewind_again || inf->at_eos) {
+      inf->rewind_again = false;
+      inf->loop_seeking = false;
+      return;
+    }
+    inf->rewind_again = false;
+    inf->rewound_pads->clear();
+  }
+}
+
 static gboolean
 gst_axinferencenet_sink_event(GstPad *pad, GstObject *parent, GstEvent *event)
 {
@@ -502,35 +575,34 @@ gst_axinferencenet_sink_event(GstPad *pad, GstObject *parent, GstEvent *event)
   if (GST_EVENT_TYPE(event) == GST_EVENT_FLUSH_START
       || GST_EVENT_TYPE(event) == GST_EVENT_FLUSH_STOP) {
     set_flushing(inf, pad, GST_EVENT_TYPE(event) == GST_EVENT_FLUSH_START);
+    if (GST_EVENT_TYPE(event) == GST_EVENT_FLUSH_STOP && inf->loop_seeking) {
+      mark_rewound(inf, pad);
+      //  Events queued before our rewind belong to the old segment
+      drop_queued_events(inf, pad);
+    }
     gst_event_unref(event);
     return true;
   }
   if (GST_EVENT_TYPE(event) == GST_EVENT_EOS) {
     if (inf->loop) {
-      if (initiate_flush(inf, pad)) {
-        //  If we're the first pad to receive EOS, rewind
+      if (inf->at_eos) {
+        //  A failed rewind has ended the stream, so this EOS must not rewind again
+        gst_event_unref(event);
+        return TRUE;
+      }
+      if (start_rewind(inf, pad)) {
         if (GstElement *pipeline = find_pipeline(GST_ELEMENT(parent))) {
-          auto seek_flags = static_cast<GstSeekFlags>(
-              GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT | GST_SEEK_FLAG_ACCURATE);
-          GstEvent *seek_event = gst_event_new_seek(1.0, GST_FORMAT_TIME,
-              seek_flags, GST_SEEK_TYPE_SET, 0, GST_SEEK_TYPE_NONE, -1);
-          if (gst_element_send_event(pipeline, seek_event)) {
-            // Clear the event queue since we're flushing
-            std::lock_guard<std::mutex> lock(inf->event_queue->mutex);
-            while (!inf->event_queue->queue.empty()) {
-              inf->event_queue->queue.pop();
-            }
-          } else {
-            GST_WARNING_OBJECT(inf, "looping - failed to send seek event to pipeline");
-          }
+          //  Seek from another thread: sending it here takes the pipeline's state lock while
+          //  holding this pad's stream lock, which deadlocks against set_state(NULL).
+          gst_element_call_async(pipeline, seek_to_start, gst_object_ref(inf), gst_object_unref);
         } else {
-          GST_WARNING_OBJECT(inf, "looping - could not find pipeline element");
+          GST_WARNING_OBJECT(inf, "looping - could not find pipeline element, ending the stream");
+          inf->loop_seeking = false;
+          end_stream(inf);
         }
       }
-      set_flushing(inf, pad, true);
     } else {
-      inf->at_eos = true;
-      net(inf).end_of_input();
+      end_stream(inf);
     }
     gst_event_unref(event);
     return TRUE;
@@ -853,6 +925,7 @@ gst_axinferencenet_init(GstAxInferenceNet *inf)
 
   inf->flushing_mutex = std::make_unique<std::mutex>();
   inf->flushing_pads = std::make_unique<std::unordered_set<GstPad *>>();
+  inf->rewound_pads = std::make_unique<std::unordered_set<GstPad *>>();
 
   inf->element_latency = gst_tracer_record_new("element-latency.class",
       "element", GST_TYPE_STRUCTURE,
@@ -885,18 +958,34 @@ gst_axinferencenet_init(GstAxInferenceNet *inf)
 }
 
 static void
+gst_axinferencenet_dispose(GObject *object)
+{
+  auto *inf = GST_AXINFERENCENET(object);
+  GST_DEBUG_OBJECT(object, "disposing");
+  // The net's finalize thread pushes completed frames through the src pad,
+  // which the parent's dispose removes, so the net must be stopped first.
+  // net() would build a net that was never needed, just to stop it.
+  if (inf->net) {
+    inf->net->stop();
+  }
+  // Dispose can run more than once; a reset net makes the next one a no-op.
+  // The net borrows the logger, which finalize releases, so it goes first.
+  inf->net.reset();
+  G_OBJECT_CLASS(gst_axinferencenet_parent_class)->dispose(object);
+}
+
+static void
 gst_axinferencenet_finalize(GObject *object)
 {
   auto *inf = GST_AXINFERENCENET(object);
   GST_DEBUG_OBJECT(object, "finalizing");
-  net(inf).stop();
   inf->logger.reset();
   inf->stream_select.reset();
   inf->flushing_pads.reset();
+  inf->rewound_pads.reset();
   inf->flushing_mutex.reset();
   inf->event_queue.reset();
   inf->properties.reset();
-  inf->net.reset();
   gst_object_unref(inf->element_latency);
   G_OBJECT_CLASS(gst_axinferencenet_parent_class)->finalize(object);
   GST_DEBUG_OBJECT(object, "disposed");
@@ -912,6 +1001,7 @@ gst_axinferencenet_class_init(GstAxInferenceNetClass *klass)
 
   object_klass->set_property = GST_DEBUG_FUNCPTR(gst_axinferencenet_set_property);
   object_klass->get_property = GST_DEBUG_FUNCPTR(gst_axinferencenet_get_property);
+  object_klass->dispose = GST_DEBUG_FUNCPTR(gst_axinferencenet_dispose);
   object_klass->finalize = GST_DEBUG_FUNCPTR(gst_axinferencenet_finalize);
   element_klass->request_new_pad = GST_DEBUG_FUNCPTR(gst_axinferencenet_request_new_pad);
 

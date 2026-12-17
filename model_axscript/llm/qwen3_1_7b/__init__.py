@@ -11,6 +11,9 @@ from pathlib import Path
 
 MODEL_TAG = "qwen3-1.7b"
 
+# The licence the checkpoint's publisher states (the card's `license`).
+LICENSE = "Apache-2.0"
+
 
 def make_config(artifact_dir, cal_device: str = ""):
     """Per-model build+run config (implementation, checkpoint, context length).

@@ -19,6 +19,24 @@ from pathlib import Path
 
 MODEL_TAG = "your-model-tag"
 
+# The licence the checkpoint's publisher states, the same value as the card's `license`. Add
+# `WEIGHTS_LICENSE` only when that publisher states a different licence for the weights file,
+# and a `# Licence file: <url>` line under an id that is not SPDX (the url from LICENSE_TEXTS
+# in axelera/zoo/build/_enums.py). `test_axscript_source.py` checks both against the card.
+LICENSE = "Apache-2.0"
+
+# Optional. The hardware generations this model may be built for; leave it out to allow every
+# generation. Declared, the door refuses any other `--generation` before a download or a
+# calibration starts. Declare it when the kernels exist on one part only (e.g. Europa-only RVV
+# ops) or the model was validated on one part only. A plain literal: it is read, not imported.
+# SUPPORTED_GENERATIONS = ("EUROPA",)
+
+# Optional. The device DDR in GiB the model needs to load (the size `axdevice` prints beside the
+# card); leave it out when any card will do. Declared, `run`, `benchmark`, a device `eval` and
+# `axzoo run` refuse a smaller card before loading anything. A plain literal, read not imported.
+# shortcut: hand-typed until the load compares model.json per DDR channel with the card.
+# REQUIRED_DEVICE_MEMORY_GIB = 64
+
 
 def make_config(artifact_dir, cal_device: str = ""):
     """Everything the build and the run both need: checkpoint, shapes, calibration, output.

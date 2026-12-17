@@ -53,43 +53,16 @@ from time import perf_counter
 import numpy as np
 import torch
 
+from ...host_inputs import BatchLayout
+from ...huggingface import (
+    context_refusal,
+    drop_processor_only_keys,
+    require_transformers_5_generation,
+    row_ids,
+)
 from ...shared.run_stats import RunStats
-from ...huggingface import row_ids
 
 logger = logging.getLogger(__name__)
-
-
-def context_refusal(prompt_tokens: int, max_new_tokens: int | None, context_len: int):
-    """Why a turn of this shape cannot fit ``context_len``, or None if it can.
-
-    The prompt and the answer share ONE compiled KV cache, so a turn is impossible as soon
-    as their sum exceeds it -- known before any device work, from three integers. Said up
-    front because the alternative is where it used to be said: the prompt prefills, the
-    answer streams, and generation dies at token ``context_len - prompt_tokens`` with a
-    part-written reply and the tower's work already paid for. A 20-frame clip and
-    ``--max-new-tokens 500`` against a 2048 context is that case.
-
-    Answers ``None`` when there is nothing to compare: an unset ``max_new_tokens`` leaves
-    the length to HF's own ``max_length``/stopping criteria, and guessing a bound for it
-    here would refuse turns that fit. ``forward`` still checks each position it writes, so
-    this is the earlier of two gates, not the only one.
-    """
-    if not max_new_tokens or prompt_tokens + max_new_tokens <= context_len:
-        return None
-    room = context_len - prompt_tokens
-    if room <= 0:
-        return (
-            f"the prompt alone is {prompt_tokens} tokens against this artifact's "
-            f"{context_len}-token context: use fewer images/frames, shorten the prompt, or "
-            "rebuild the artifact with a larger --seq-len"
-        )
-    return (
-        f"{prompt_tokens} prompt tokens + {max_new_tokens} max_new_tokens is "
-        f"{prompt_tokens + max_new_tokens} against this artifact's {context_len}-token "
-        f"context, so the answer would run out of cache after {room} token(s): lower "
-        f"max_new_tokens to {room} or less, use fewer images/frames, or rebuild the "
-        "artifact with a larger --seq-len"
-    )
 
 
 def _build_model_cls():  # noqa: C901 - one nested class; splitting it would only move lines
@@ -141,11 +114,17 @@ def _build_model_cls():  # noqa: C901 - one nested class; splitting it would onl
             self.history: list[RunStats] = []
             #: the one-off artifact load, paid before the first prompt. nan until loaded.
             self._load_s = float("nan")
+            #: the prefilled prompt's batch layout, reused by the decode steps that follow
+            #: it. One unpadded lane (this shim drives one request; a batch goes through
+            #: `vlm_batch.drive_rows`), so slot == position and no query masks a pad.
+            self._layout = BatchLayout.from_prompts([[0]], 1)
 
         # ----- construction -----------------------------------------------------------
 
         @classmethod
-        def from_artifact(cls, artifact_dir, repo_id: str | None = None, *, device=None):
+        def from_artifact(
+            cls, artifact_dir, repo_id: str | None = None, *, device=None, allow_batched=False
+        ):
             """Load a built artifact directory (text/ + vision/ + vlm.json).
 
             The config, the processor and the generation defaults come from the artifact
@@ -155,7 +134,14 @@ def _build_model_cls():  # noqa: C901 - one nested class; splitting it would onl
             connection claims the whole generation's, which is the only useful answer (see
             ``multicore_impl.load_runner``). WHICH part they come from is ``device``, named
             the way ``--device`` spells it, defaulting to the first of the host.
+
+            ``allow_batched`` is for a caller that drives a batch (`vlm_batch`): every other
+            load drives one request, so a batched decoder is refused before anything loads.
             """
+            if not allow_batched:
+                from model_axscript.shared.artifact_contract import refuse_batched_artifact
+
+                refuse_batched_artifact(artifact_dir)
             from .multicore_impl import VLM_MANIFEST, load_runner
 
             artifact_dir = Path(artifact_dir)
@@ -370,7 +356,7 @@ def _build_model_cls():  # noqa: C901 - one nested class; splitting it would onl
             pixel_values=None,
             pixel_attention_mask=None,
             image_hidden_states=None,
-            cache_position=None,
+            axelera_prefill=None,
             logits_to_keep=0,
             labels=None,
             **kwargs,
@@ -378,12 +364,10 @@ def _build_model_cls():  # noqa: C901 - one nested class; splitting it would onl
             """Logits for ``input_ids``, prefilling or stepping the device as HF asks.
 
             The whole model is this one method, which is what lets transformers' own
-            ``generate()`` drive: it decides prefill vs decode from ``cache_position`` (the
-            position the new tokens start at), exactly as it does for a torch model with a
-            KV cache -- except the cache lives on the device, so nothing has to be handed
-            back and forth. ``logits_to_keep=1`` (what generation asks for) computes the
-            lm_head at the last position only; 0 computes every position, which is the
-            teacher-forced scoring path.
+            ``generate()`` drive. Transformers 5.7's iteration signal is relayed as
+            ``axelera_prefill``; the cache itself lives on the device, so nothing has to be
+            handed back and forth. ``logits_to_keep=1`` computes the lm_head at the last
+            position only; 0 computes every position, which is the teacher-forced scoring path.
 
             Image tokens enter only at prefill: the tower encodes every tile once, the host
             splices the rows into the ``<image>`` placeholders, and every decode step after
@@ -396,7 +380,7 @@ def _build_model_cls():  # noqa: C901 - one nested class; splitting it would onl
             runner = self.runner
             impl, host = runner.text_impl, runner.host_params
             _, row = row_ids(input_ids, attention_mask)
-            prefill = cache_position is None or int(cache_position[0]) == 0
+            prefill = True if axelera_prefill is None else bool(axelera_prefill)
 
             if prefill:
                 self._check_room(len(row))
@@ -427,12 +411,14 @@ def _build_model_cls():  # noqa: C901 - one nested class; splitting it would onl
                     self.context_len,
                     runner.text_runtime.graph_names,
                 )
+                # The prompt as lane 0 of a batch of one; kept for the decode steps after it.
+                self._layout = BatchLayout.from_prompts([row], 1)
                 started = perf_counter()
                 try:
                     hidden, last_row, self._position = impl.ingest_prompt(
                         runner.text_runtime,
                         host,
-                        row,
+                        self._layout,
                         self.context_len,
                         chunk_len,
                         keep_hidden=kept,
@@ -459,11 +445,13 @@ def _build_model_cls():  # noqa: C901 - one nested class; splitting it would onl
                 graph = impl._decode_graph_name()
                 for token in row:  # generation feeds one; nothing stops a caller feeding more
                     self._check_room(self._position + 1)
-                    # `step_inputs` is host work and is built BEFORE the timer rather than
-                    # inline as an argument: evaluated in the call it would land inside the
-                    # dispatch measurement and read as device time.
+                    # The step inputs are host work and are built BEFORE the timer rather
+                    # than inline as an argument: evaluated in the call they would land
+                    # inside the dispatch measurement and read as device time.
                     prepared = perf_counter()
-                    step = impl.step_inputs(host, token, self._position, self.context_len)
+                    step = impl._batch_step_inputs(
+                        host, [token], self._position, self._layout, self.context_len
+                    )
                     started = perf_counter()
                     device_out = runner.text_runtime.run(graph, step)
                     dispatched = perf_counter()
@@ -490,9 +478,10 @@ def _build_model_cls():  # noqa: C901 - one nested class; splitting it would onl
         def prepare_inputs_for_generation(
             self,
             input_ids,
+            next_sequence_length=None,
             past_key_values=None,
             attention_mask=None,
-            cache_position=None,
+            is_first_iteration=None,
             pixel_values=None,
             pixel_attention_mask=None,
             image_hidden_states=None,
@@ -504,10 +493,11 @@ def _build_model_cls():  # noqa: C901 - one nested class; splitting it would onl
             image hidden states; here the device holds the cache and the tower ran with the
             prompt, so this only has to say "prefill" or "one more token".
             """
-            prefill = cache_position is None or int(cache_position[0]) == 0
+            require_transformers_5_generation(kwargs)
+            prefill = bool(is_first_iteration)
             inputs = {
                 "input_ids": input_ids if prefill else input_ids[:, -1:],
-                "cache_position": cache_position,
+                "axelera_prefill": prefill,
                 "logits_to_keep": 1,  # generation only ever reads the last position
             }
             if prefill:  # the pictures ride on the prompt, and only on the prompt
@@ -535,6 +525,7 @@ def _build_model_cls():  # noqa: C901 - one nested class; splitting it would onl
                         f"{flag}={asked} needs several KV caches; the device has one, and "
                         "it cannot be reordered or duplicated"
                     )
+            drop_processor_only_keys(kwargs)
             refusal = self._turn_refusal(args, kwargs, config)
             if refusal is not None:
                 raise ValueError(refusal)

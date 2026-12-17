@@ -4,6 +4,7 @@
 import argparse
 import os
 import sys
+import threading
 import time
 
 try:
@@ -39,18 +40,96 @@ LOGO2 = os.path.join(config.env.framework, "axelera/app/render_assets/axelera-ai
 LOGO_POS = '95%, 95%'
 
 
+def multi_res_layout(args, stream, features):
+    """Return the window's layout for --multi-res-layout, where the renderer's ``features``
+    include one."""
+    if not args.multi_res_layout or 'layout' not in features:
+        return None
+    size = args.window_size
+    if size == display.FULL_SCREEN:
+        size = display.get_primary_screen_resolution()
+    return display.Layout.primary_secondary(sorted(stream.sources), size)
+
+
+def multi_res_panes(args, stream, features, wnd):
+    """Set --multi-res-layout up on ``wnd``; return a PaneSwap where clicks reach the window
+    and there are secondary streams to swap."""
+    if not args.multi_res_layout:
+        return None
+    if 'layout' not in features:
+        wnd.options(-1, multi_res_layout=True)
+        return None
+    if 'input' not in features or len(stream.sources) <= 2:
+        return None
+    return PaneSwap(wnd, sorted(stream.sources)[:2])
+
+
+class PaneSwap:
+    """Swap streams between the panes of --multi-res-layout by clicking, as on OpenGL.
+
+    A click on a primary stream selects it, outlined, and another click on it deselects
+    it; a click on a secondary stream while a primary is selected swaps the two; a click
+    anywhere else deselects.
+    """
+
+    OUTLINE = (255, 200, 0, 255)
+
+    def __init__(self, wnd, primaries):
+        self._wnd = wnd
+        self._primaries = list(primaries)
+        self._selected = None
+        self._outlines = {}
+
+    def run(self):
+        """Act on the window's clicks as they come, until it closes."""
+        while events := self._wnd.events(timeout=None):
+            self.take(events)
+
+    def take(self, events):
+        """Act on the window's ``events``: each press of the left button."""
+        for ev in events:
+            if ev.kind == 'pointer_down' and ev.button == 'left':
+                self._press(ev.x, ev.y)
+
+    def _press(self, x, y):
+        at = self._wnd.locate((x, y))
+        stream_id = None if at is None else at.stream_id
+        if stream_id in self._primaries:
+            self._select(None if stream_id == self._selected else stream_id)
+        elif stream_id is not None and self._selected is not None:
+            self._wnd.swap_panes(stream_id, self._selected)
+            self._primaries[self._primaries.index(self._selected)] = stream_id
+            self._select(None)
+        else:
+            self._select(None)
+
+    def _select(self, stream_id):
+        if self._selected is not None:
+            self._outlines[self._selected].hide()
+        self._selected = stream_id
+        if stream_id is None:
+            return
+        outline = self._outlines.get(stream_id)
+        if outline is None:
+            self._outlines[stream_id] = self._wnd.rectangle(
+                '0%, 0%', '100%, 100%', color=self.OUTLINE, stream_id=stream_id
+            )
+        else:
+            outline.show()
+
+
 def inference_loop(args, log_file_path, stream, app, wnd, tracers=None):
+    # Asked before the loop starts the stream: an ended pipeline leaves the stream's answer.
+    single_image = stream.is_single_image()
     if len(stream.sources) > 1:
         for sid, source in stream.sources.items():
-            wnd.options(sid, title=f"#{sid} - {source}")
+            # The small panes of the multi-resolution layout have room for the id only.
+            title = f"#{sid}" if args.multi_res_layout else f"#{sid} - {source}"
+            wnd.options(sid, title=title)
             wnd.options(sid, show_tiles=args.show_tiles)
     else:
         wnd.options(0, show_tiles=args.show_tiles)
-    wnd.options(
-        -1,
-        speedometer_smoothing=args.speedometer_smoothing,
-        multi_res_layout=args.multi_res_layout,
-    )
+    wnd.options(-1, speedometer_smoothing=args.speedometer_smoothing)
     logo1 = wnd.image(LOGO_POS, LOGO1, anchor_x='right', anchor_y='bottom', scale=0.3)
     logo2 = wnd.image(
         LOGO_POS, LOGO2, anchor_x='right', anchor_y='bottom', scale=0.3, fadeout_from=0.0
@@ -60,6 +139,7 @@ def inference_loop(args, log_file_path, stream, app, wnd, tracers=None):
     logo_period = 10.0
 
     savef, save_period = None, 10.0  # don't save until we have enough data to be meaningful
+    shown = False  # a source that fails shows nothing, and leaves no image to hold
 
     for event in tqdm(
         stream.with_events(),
@@ -102,10 +182,11 @@ def inference_loop(args, log_file_path, stream, app, wnd, tracers=None):
 
         if image:
             wnd.show(image, meta, frame_result.stream_id)
+            shown = True
 
         if wnd.is_closed:
             break
-    if stream.is_single_image() and args.display:
+    if single_image and shown and args.display and not stream.is_interrupted and not wnd.is_closed:
         wnd.wait_for_close()  # tells the user how to exit
 
     if log_file_path:
@@ -160,13 +241,21 @@ if __name__ == "__main__":
                 opengl=stream.hardware_caps.opengl,
                 buffering=not stream.is_single_image(),
             ) as app:
-                wnd = app.create_window('Inference demo', size=args.window_size)
+                features = app.capabilities().features
+                wnd = app.create_window(
+                    'Inference demo',
+                    size=args.window_size,
+                    layout=multi_res_layout(args, stream, features),
+                )
+                swap = multi_res_panes(args, stream, features, wnd)
+                if swap is not None:
+                    threading.Thread(target=swap.run, name='PaneSwap', daemon=True).start()
                 app.start_thread(
                     inference_loop,
                     (args, log_file_path, stream, app, wnd, tracers),
                     name='InferenceThread',
                 )
-                app.run(interval=1 / 10)
+                app.run()
         except KeyboardInterrupt:
             LOG.exit_with_error_log()
         except logging_utils.UserError as e:

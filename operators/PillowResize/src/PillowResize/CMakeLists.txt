@@ -10,9 +10,9 @@ set_target_properties(${lib_name} PROPERTIES VERSION ${PROJECT_VERSION})
 target_include_directories(
   ${lib_name} PUBLIC $<INSTALL_INTERFACE:include> # build-tree
                      $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
-                     "${OpenCV_INCLUDE_DIRS}"
 
 )# install-tree
+target_include_directories(${lib_name} SYSTEM PUBLIC "${OpenCV_INCLUDE_DIRS}")
 
 # Define compile features for this target Define cpp "required" (_cxx_std) as
 # standard

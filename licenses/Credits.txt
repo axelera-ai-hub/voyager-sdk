@@ -9,15 +9,20 @@ The model recipes under model_axscript/ are original implementations
 written by Axelera AI in PyTorch, licensed under the Apache License,
 Version 2.0 (see model_axscript/LICENSE and model_axscript/NOTICE) rather
 than the End User License Agreement that covers the rest of this Software.
-They do not include any third-party model source code. At build time a recipe downloads the pretrained
-weights it names from the upstream publisher's repository and the user
-is responsible for accepting that publisher's licence. Axelera AI does
-not redistribute the weights. The upstream models, their publishers and
-their licences are listed below.
+A few functions follow or port third-party source code under the Apache
+License 2.0; the Kev and Hugging Face transformers entries below name each
+one and its upstream copyright. At build time a recipe downloads the
+pretrained weights it names from the upstream publisher's repository and
+the user is responsible for accepting that publisher's license. Axelera AI
+does not redistribute the weights. The upstream models, their publishers
+and their licenses are listed below, with any condition a license sets
+beyond attribution. The license texts named below are the binding terms.
 
-Qwen3 and Qwen3-VL
+Qwen3, Qwen3.5, Qwen3.6, Qwen3.8 and Qwen3-VL
   Qwen/Qwen3-0.6B, Qwen/Qwen3-1.7B, Qwen/Qwen3-4B, Qwen/Qwen3-8B,
-  Qwen/Qwen3-VL-2B-Instruct, Qwen/Qwen3-VL-8B-Instruct
+  Qwen/Qwen3.5-0.8B, Qwen/Qwen3.5-2B, Qwen/Qwen3.5-4B, Qwen/Qwen3.5-9B,
+  Qwen/Qwen3.5-0.8B-Base, Qwen/Qwen3.5-4B-Base, Qwen/Qwen3.6-35B-A3B,
+  Qwen/Qwen3.8-27B, Qwen/Qwen3-VL-2B-Instruct, Qwen/Qwen3-VL-8B-Instruct
   Copyright (C) Alibaba Cloud. Licensed under the Apache License 2.0.
   https://huggingface.co/Qwen
 
@@ -29,9 +34,9 @@ SmolVLM2
   https://huggingface.co/HuggingFaceTB
 
 Llama 3.1 and Llama 3.2
-  Meta-Llama-3.1-8B-Instruct, Llama-3.2-1B, Llama-3.2-3B-Instruct
+  Meta-Llama-3.1-8B-Instruct, Llama-3.2-1B-Instruct, Llama-3.2-3B-Instruct
   (fetched from the unsloth/ mirrors on Hugging Face, which redistribute
-  the weights unchanged under the same licence)
+  the weights unchanged under the same license)
   Built with Llama.
   Llama 3.1 is licensed under the Llama 3.1 Community License,
   Copyright (C) Meta Platforms, Inc. All Rights Reserved.
@@ -40,23 +45,57 @@ Llama 3.1 and Llama 3.2
   https://www.llama.com/llama3_1/license/
   https://www.llama.com/llama3_2/license/
   See LICENSE-llama-3.1.txt and LICENSE-llama-3.2.txt in this directory.
+  Whoever distributes an artifact compiled from these weights, or a
+  product that contains one, must provide a copy of the license with it
+  and prominently display "Built with Llama"; an AI model created or
+  improved with them must have a name that begins with "Llama". Use must
+  follow Meta's Acceptable Use Policy, and a licensee whose products had
+  more than 700 million monthly active users on the model's release date
+  needs a separate license from Meta.
 
-LFM2 and LFM2.5
+LFM2, LFM2.5, LFM3 and d1
   LiquidAI/LFM2-700M, LiquidAI/LFM2.5-350M, LiquidAI/LFM2.5-1.2B-Instruct,
-  LiquidAI/LFM2.5-VL-450M, LiquidAI/LFM2.5-VL-3B
+  LiquidAI/LFM2.5-VL-450M, LiquidAI/LFM2.5-VL-3B, LiquidAI/LFM3-1.7B,
+  LiquidAI/LFM3-VL-2B, LiquidAI/d1-2B
   Copyright (C) Liquid AI, Inc. Licensed under the LFM Open License v1.0.
   https://huggingface.co/LiquidAI
   See LICENSE-lfm-open-license.txt in this directory.
+  Commercial use is licensed only to an entity whose annual revenue is
+  below US$10,000,000. Whoever distributes the weights or an artifact
+  compiled from them must give recipients a copy of the license.
 
 Domyn Small
   domyn/Domyn-Small-v1.0
   Copyright (c) 2025, Domyn S.p.A. Licensed under the MIT License as
-  published by Domyn (License Agreement for Domyn Small LLM). The licence
+  published by Domyn (License Agreement for Domyn Small LLM). The license
   requires its copyright and permission notice to accompany all copies or
   substantial portions of the model, including artifacts compiled from it.
   https://huggingface.co/domyn/Domyn-Small-v1.0
   https://www.domyn.com/legal/software-licenses/domyn-small
   See LICENSE-domyn-small.txt in this directory.
+
+Domyn Edge
+  domyn/Domyn-Edge-Base
+  Copyright (C) Domyn S.p.A. Licensed under the Apache License 2.0.
+  https://huggingface.co/domyn/Domyn-Edge-Base
+
+Ministral 3
+  mistralai/Ministral-3-3B-Instruct-2512,
+  mistralai/Ministral-3-8B-Instruct-2512
+  Copyright (C) Mistral AI. Licensed under the Apache License 2.0.
+  https://huggingface.co/mistralai
+
+Kev
+  jaredpalmer/kev-0.8b, jaredpalmer/kev-4b
+  LoRA adapters and pointer heads on Qwen/Qwen3.5-0.8B-Base and
+  Qwen/Qwen3.5-4B-Base (see the Qwen entry above), which the recipe
+  downloads and merges at build time.
+  model_axscript/decision/shared/kev.py ports Kev's request rendering,
+  row encoding and pointer-head readout from its kev/api.py and
+  kev/model.py at the Kev 1.0 release.
+  Copyright 2026 Jared Palmer. Licensed under the Apache License 2.0.
+  https://huggingface.co/jaredpalmer/kev-0.8b
+  https://github.com/jaredpalmer/kev
 
 DINOv2
   facebook/dinov2-small, facebook/dinov2-base, facebook/dinov2-large,
@@ -81,9 +120,74 @@ Vision Transformer (timm)
   https://github.com/huggingface/pytorch-image-models
 
 Hugging Face transformers
-  Helper functions in model_axscript/llm/modules.py (rotary position
-  embedding and grouped-query key/value repetition) follow the reference
-  implementation in the transformers library.
-  Copyright (C) The HuggingFace Inc. team.
-  Licensed under the Apache License 2.0.
+  These functions in model_axscript/ follow the reference implementation
+  in the transformers library, or in processor code published with a
+  checkpoint, each under the copyright of the file it follows. All are
+  licensed under the Apache License 2.0.
   See LICENSE-transformers.txt in this directory.
+  https://github.com/huggingface/transformers
+
+  llm/modules.py: rotate_half, apply_rotary_pos_emb, repeat_kv
+    from models/llama/modeling_llama.py,
+    Copyright 2022 EleutherAI and the HuggingFace Inc. team.
+  llm/models/qwen3vl/qwen3vl.py: interpolated_pos_embed,
+    mrope_position_ids
+    from Qwen3VLVisionModel.fast_pos_embed_interpolate and
+    Qwen3VLModel.get_rope_index in models/qwen3_vl/modeling_qwen3_vl.py,
+    Copyright 2025 The Qwen Team and The HuggingFace Inc. team.
+  llm/ops/gated_deltanet_chunk.py: _chunk_gated_delta_rule
+    from torch_chunk_gated_delta_rule in
+    models/qwen3_5/modeling_qwen3_5.py,
+    Copyright 2025 The Qwen Team and The HuggingFace Inc. team.
+  llm/models/lfm2vl/lfm2vl.py: resize_position_embedding
+    from Siglip2VisionEmbeddings.resize_positional_embeddings in
+    models/siglip2/modeling_siglip2.py,
+    Copyright 2025 The HuggingFace Inc. team.
+  llm/models/ministral3/ministral3.py: yarn_inv_freq
+    from _compute_yarn_parameters in modeling_rope_utils.py,
+    Copyright 2024 The HuggingFace Team.
+  llm/models/lfm3vl/lfm3vl.py: smart_resize
+    from image_processing_lfm3_vl.py in the LiquidAI/LFM3-VL-2B
+    repository on Hugging Face, Copyright 2026 The HuggingFace Team.
+
+--------------------------------------------------------------------------
+Calibration data (vision-language recipes, model_axscript/)
+--------------------------------------------------------------------------
+
+A vision-language recipe calibrates its quantization at build time on
+pictures it downloads from pinned copies on Hugging Face, most of them
+mirrors of the publisher's release, each pinned to a revision
+(model_axscript/shared/calibration_data.py). Axelera
+AI does not redistribute them. The corpora and their terms:
+
+DOCCI (Descriptions of Connected and Contrasting Images)
+  Onoe et al., "DOCCI: Descriptions of Connected and Contrasting Images",
+  ECCV 2024. The annotations and images are licensed by Google LLC under
+  CC BY 4.0. https://google.github.io/docci/
+  Read from the parquet mirror not-lain/docci on Hugging Face.
+
+DocVQA
+  Mathew et al., "DocVQA: A Dataset for VQA on Document Images",
+  WACV 2021. Document pages from the UCSF Industry Documents Library.
+  The Hugging Face copy (HuggingFaceM4/DocumentVQA) states no licence.
+  https://www.docvqa.org/
+
+PlotQA
+  Methani et al., "PlotQA: Reasoning over Scientific Plots", WACV 2020.
+  The dataset is licensed under CC BY 4.0 and its code under MIT.
+  https://github.com/NiteshMethani/PlotQA
+  Read from the parquet mirror Abd223653/Plot-QA-V1 on Hugging Face,
+  which states no licence of its own.
+
+TextVQA
+  Singh et al., "Towards VQA Models That Can Read", CVPR 2019.
+  The annotations are licensed under CC BY 4.0; the images come from
+  Open Images, which lists them as CC BY 2.0. https://textvqa.org/
+  Read from the parquet mirror lmms-lab-encoder/textvqa on Hugging Face,
+  which states no licence of its own.
+
+MMMU (dev split)
+  Yue et al., "MMMU: A Massive Multi-discipline Multimodal Understanding
+  and Reasoning Benchmark for Expert AGI", CVPR 2024. The Hugging Face
+  card (MMMU/MMMU) states Apache-2.0; the images were collected from
+  textbooks and the web. https://mmmu-benchmark.github.io/

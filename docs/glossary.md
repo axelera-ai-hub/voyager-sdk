@@ -1,3 +1,6 @@
+---
+title: "Glossary"
+---
 # Glossary
 
 Plain-language definitions for terms used throughout the Voyager SDK documentation. If you encounter a term that isn't here, let us know on the [Community forum](https://community.axelera.ai/).
@@ -7,13 +10,13 @@ Plain-language definitions for terms used throughout the Voyager SDK documentati
 ## A
 
 ### AIPU
-AI Processing Unit. The dedicated chip on Metis hardware that performs AI inference. Analogous to how a GPU handles graphics, the AIPU handles AI workloads.
+AI Processing Unit. The dedicated Axelera AI chip that performs AI inference. Analogous to how a GPU handles graphics, the AIPU handles AI workloads. There are two generations: [Metis](#metis) and [Europa](#europa).
 
 ### Accuracy
 How closely a model's output matches the ground truth. Which metric expresses it depends on the task:
 **Top-1** for image classification, **[mAP](#map)** for object detection, instance segmentation and
 keypoint detection, **[mIoU](#miou)** for semantic segmentation, **RMSE** for depth estimation. The
-[Model Zoo](reference/models/model-zoo.md) gives the metric used for every model it lists.
+[Model Zoo](https://docs.axelera.ai/sdk/reference/models/model-zoo/) gives the metric used for every model it lists.
 
 Two things to watch when reading figures. The Model Zoo reports them as percentages (a Top-1 of
 `74.44`) while the tools print them from 0 to 1 (`mAP@50: 0.547`). And **accuracy loss**, listed in
@@ -21,7 +24,7 @@ its own Model Zoo column, is a different number again: the drop from the FP32 re
 quantized int8 figure, in whatever metric that model uses.
 
 ### Activation (environment)
-Running `source venv/bin/activate` to set up your terminal session with the correct paths and libraries for the SDK. Must be done in every new terminal. See [Install the SDK](user-guides/sdk-install.md).
+Running `source venv_<version>/bin/activate` to set up your terminal session with the correct paths and libraries for the SDK. Must be done in every new terminal. See [Install the Voyager SDK](user-guides/sdk-install.md).
 
 ### AXE (`.axe`)
 A whole inference pipeline in one file: the preprocessing, the compiled model and the postprocessing, packaged so another machine can run it without the code that built it. Load it with `op.load('pipeline.axe')`. See [Model Formats](reference/pipeline-builder/model-formats.md).
@@ -30,7 +33,7 @@ A whole inference pipeline in one file: the preprocessing, the compiled model an
 The compiled model on its own, ready for the [AIPU](#aipu), and what [compilation](#compilation-model) produces. Its inputs and outputs match the ONNX or PyTorch model it was compiled from, so the pre and postprocessing you write around it is the same. Load it with `op.load('model.axm')`. Older documentation calls this file an `.axmodel`. See [Model Formats](reference/pipeline-builder/model-formats.md).
 
 ### AxRuntime
-The low-level C API for directly controlling Metis devices — loading models, running inference, managing memory. Used when you need full control rather than the higher-level pipeline tools.
+The low-level API for directly controlling Axelera AI devices (loading models, running inference, managing memory), available as a C/C++ API and as the `axelera.runtime` Python API. Used when you need full control rather than the higher-level pipeline tools.
 
 ## B
 
@@ -71,18 +74,21 @@ A type of AI task. Given an image, the model answers "what is this?" (e.g., "cat
 Common Objects in Context. A widely-used dataset containing 80 categories of everyday objects (people, cars, dogs, chairs, etc.). Used to train and evaluate object detection models. When you see `coco` in a model name like `yolov5s-v7-coco`, it means the model was trained on this dataset.
 
 ### Compilation (model)
-The process of converting a model into a format the Metis AIPU can execute. This happens automatically the first time you run a model and takes a few minutes. The compiled result is cached, so subsequent runs start immediately.
+The process of converting a model into a format the AIPU can execute. This happens automatically the first time you run a model and takes a few minutes. The compiled result is cached, so subsequent runs start immediately.
 
 ## D
 
 ### Dataset
-A collection of labelled images used to train or evaluate AI models. Common datasets include [COCO](#coco) (objects), [ImageNet](#imagenet) (categories), and VOC (objects). The `dataset` source in `inference.py` runs the model's default validation dataset.
+A collection of labeled images used to train or evaluate AI models. Common datasets include [COCO](#coco) (objects), [ImageNet](#imagenet) (categories), and VOC (objects). The `dataset` source in `inference.py` runs the model's default validation dataset.
 
 ### Deploy
-In this SDK, "deploy" means preparing a model for execution on Metis hardware — compiling it and generating the pipeline code. This is not the same as deploying software to a server.
+In this SDK, "deploy" means preparing a model for execution on an Axelera AI device — compiling it and generating the pipeline code. This is not the same as deploying software to a server.
 
 ### Device throughput
-The maximum inference speed the Metis AIPU can achieve, measured in FPS. This number shows what the hardware is capable of, independent of other bottlenecks like camera framerate or CPU processing.
+The maximum inference speed the AIPU can achieve, measured in FPS. This number shows what the hardware is capable of, independent of other bottlenecks like camera framerate or CPU processing.
+
+### Europa
+The second generation of Axelera AI's AI Processing Unit (AIPU). A Europa chip has 8 AI cores and manages its own clock and power on the device. Europa chips power the second generation of Axelera AI boards. `axdevice` lists a Europa device with a name of the form `europa-0-2-0`.
 
 ### Experimental
 A tag applied to SDK features that are **early-stage with limited testing**. Experimental features may change significantly or be removed in future releases. Use with caution in production. Compare with [Beta](#beta).
@@ -108,23 +114,23 @@ An older computer vision technique for detecting objects (especially faces) usin
 A large-scale image dataset with 1,000 categories (dog breeds, car types, plants, household objects, etc.). Used to train and evaluate classification models. When you see `imagenet` in a model name, it was trained on this dataset.
 
 ### Inference
-The act of running a trained AI model on input data to get results. You give it a video frame, it tells you what objects are in it (detection) or what the image shows (classification). This is what the Metis hardware accelerates.
+The act of running a trained AI model on input data to get results. You give it a video frame, it tells you what objects are in it (detection) or what the image shows (classification). This is what the AIPU accelerates.
 
 Not to be confused with "interference."
 
 ### InferenceStream
-A Python/C++ API object provided by the SDK that wraps a complete pipeline. You create one, point it at a video source, and iterate over the results. The simplest way to integrate Metis inference into your own application.
+A Python API object provided by the SDK that wraps a complete YAML pipeline. You create one, point it at a video source, and iterate over the results. Deprecated, with the rest of the YAML pipeline flow: use the [Pipeline Builder](reference/pipeline-builder/README.md) for new applications.
 
 ### inference.py
-The SDK's command-line tool for running models, evaluating performance, and benchmarking accuracy. Takes a model name and a source as arguments. See [inference.py reference](reference/tools/inference-py.md).
+The command-line tool of the YAML pipeline flow for running models, evaluating performance, and benchmarking accuracy. Takes a model name and a source as arguments. Deprecated: use [axzoo](reference/tools/axzoo.md) or a model recipe instead. See [inference.py reference](reference/tools/inference-py.md).
 
 ## M
 
 ### mAP
-Mean Average Precision. The standard metric for measuring object detection accuracy. It considers both whether objects are found (recall) and whether detections are correct (precision). Ranges from 0 to 1, where higher is better. A model with mAP 0.56 correctly detects and locates objects about 56% of the time.
+Mean Average Precision. The standard metric for measuring object detection accuracy. It considers both whether objects are found (recall) and whether detections are correct (precision): for each class, precision is averaged over the range of recall, and the result is averaged over all classes (and, for COCO, over several box-overlap thresholds). Ranges from 0 to 1, where higher is better. It is not a percentage of objects found: a model with mAP 0.56 does not detect objects 56% of the time.
 
 ### Metis
-The name of Axelera AI's AI Processing Unit (AIPU) chip family. Metis chips power the Axelera Embedded (110m, 113m, 111c), Axelera Edge (130p), and Axelera Server (150p) boards — see [Board names](#board-names).
+The first generation of Axelera AI's AI Processing Unit (AIPU). A Metis chip has 4 AI cores. Metis chips power the Axelera Embedded (110m, 113m, 111c), Axelera Edge (130p), and Axelera Server (150p) boards — see [Board names](#board-names) and [Europa](#europa) for the second generation. `axdevice` lists a Metis device with a name of the form `metis-0-1-0`.
 
 ### mIoU
 Mean Intersection over Union. The standard metric for semantic segmentation accuracy. For each class
@@ -135,7 +141,7 @@ classes. Higher is better.
 A trained neural network that performs a specific AI task. Models are identified by name in the SDK (e.g., `yolov5s-v7-coco`). The [Model Zoo](#model-zoo) contains pre-optimized models ready to use.
 
 ### Model Zoo
-The collection of pre-trained, pre-optimized models shipped with the Voyager SDK. These cover common tasks like object detection, classification, and pose estimation. Browse them using `inference.py` or the Model Zoo reference page.
+The collection of pre-trained, pre-optimized models shipped with the Voyager SDK. These cover common tasks like object detection, classification, and pose estimation. Browse them with `axzoo list` or the Model Zoo reference page.
 
 ## O
 
@@ -143,7 +149,7 @@ The collection of pre-trained, pre-optimized models shipped with the Voyager SDK
 A type of AI task. Given an image, the model answers "what is in this image *and where*?" It draws bounding boxes around detected objects. Compare with [Classification](#classification).
 
 ### ONNX
-Open Neural Network Exchange. A standard file format for AI models, like PDF is for documents. Models from different frameworks (PyTorch, TensorFlow) can be exported to ONNX and then compiled for Metis hardware.
+Open Neural Network Exchange. A standard file format for AI models, like PDF is for documents. Models from different frameworks (PyTorch, TensorFlow) can be exported to ONNX and then compiled for the AIPU.
 
 ### Operator
 A single processing step in a pipeline. Examples: resize an image, run inference, draw bounding boxes, decode detection results. Operators chain together to form the complete pipeline from input to output.
@@ -151,7 +157,7 @@ A single processing step in a pipeline. Examples: resize an image, run inference
 ## P
 
 ### Pipeline
-The complete processing chain from input to output. A typical pipeline: camera captures a frame, the frame is resized, inference runs on the Metis AIPU, results are decoded, bounding boxes are drawn, the frame is displayed. The SDK builds this pipeline automatically from a YAML description.
+The complete processing chain from input to output. A typical pipeline: camera captures a frame, the frame is resized, inference runs on the AIPU, results are decoded, bounding boxes are drawn, the frame is displayed. The SDK builds this pipeline automatically from a YAML description.
 
 ### Post-processing
 Steps that happen after inference — interpreting the raw model output into usable results. For object detection, this includes decoding bounding box coordinates and filtering by confidence. Handled automatically by the pipeline.
@@ -165,7 +171,7 @@ Steps that happen before inference — preparing the input for the model. Typica
 ## Q
 
 ### Quantization
-Making a model smaller and faster by using less precise numbers. Instead of 32-bit floating point, the model uses 8-bit integers. Like rounding to fewer decimal places — a small accuracy trade-off for a large speed gain. The Metis AIPU is optimized for quantized models.
+Making a model smaller and faster by using less precise numbers. Instead of 32-bit floating point, the model uses 8-bit integers. Like rounding to fewer decimal places — a small accuracy trade-off for a large speed gain. The AIPU is optimized for quantized models.
 
 ## R
 
@@ -196,7 +202,7 @@ reference FP32 column of its image classification table.
 ## V
 
 ### Voyager SDK
-Axelera AI's complete software stack for developing and deploying AI applications on Metis hardware. Includes drivers, compiler, runtime, evaluation tools, APIs, and a model zoo.
+Axelera AI's complete software stack for developing and deploying AI applications on Axelera AI devices (Metis and Europa). Includes drivers, compiler, runtime, evaluation tools, APIs, and a model zoo.
 
 ## Y
 
@@ -211,4 +217,4 @@ A human-readable configuration format used to describe pipelines in the SDK. You
 - **l** (large) — high accuracy
 - **x** (extra large) — highest accuracy, slowest
 
-So `yolov5s-v7-coco` means: YOLO version 5, small size, variant 7, trained on the COCO dataset.
+So `yolov5s-v7-coco` means: YOLO version 5, small size, from the YOLOv5 v7.0 release, trained on the COCO dataset.

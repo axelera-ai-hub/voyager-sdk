@@ -7,7 +7,7 @@ The generic build / run / eval flow never imports `transformers` directly: it ac
 the fp reference model, its config, its preprocessing, its per-resolution weights, and
 its features through the configured `EncoderSource`. HuggingFace is one implementation
 (`dinov2_vits14.hf.HFSource`); a customer brings their own upstream -- torchvision, a
-local checkpoint, or our export + SoT flow -- by implementing this Protocol. The
+local checkpoint, or a weight they exported -- by implementing this Protocol. The
 on-chip recipe (the torch fake-quant `reference.DinoV2Model` + the ALTO graph) is
 unchanged whatever the source; only where the fp weights come from differs.
 

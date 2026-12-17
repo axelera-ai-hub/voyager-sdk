@@ -42,7 +42,7 @@ logger = logging.getLogger(__name__)
 #: working across releases, and stock transformers keeps its own `qwen3` / `llama` types.
 MODEL_TYPE = "ax_causal_lm"
 
-_UNKNOWN_ARCH = "does not recognize this architecture"
+_UNREADABLE = ("does not recognize this architecture", "contains custom code")
 
 _ONE_SEQUENCE = (
     "one sequence at a time: the device holds a single KV cache, so a batch above 1 would "
@@ -80,6 +80,61 @@ def row_ids(input_ids, attention_mask):
     return ids, [int(ids[0, i]) for i in kept_positions(attention_mask, 0, ids.shape[1])]
 
 
+def context_refusal(prompt_tokens: int, max_new_tokens: int | None, context_len: int):
+    """Why a turn of this shape cannot fit ``context_len``, or None if it can.
+
+    The prompt and the answer share ONE compiled KV cache, so a turn is impossible as soon
+    as their sum exceeds it -- known before any device work, from three integers. Said up
+    front because the alternative is where it used to be said: the prompt prefills, the
+    answer streams, and generation dies at token ``context_len - prompt_tokens`` with a
+    part-written reply and the tower's work already paid for. A 20-frame clip and
+    ``--max-new-tokens 500`` against a 2048 context is that case.
+
+    Answers ``None`` when there is nothing to compare: an unset ``max_new_tokens`` leaves
+    the length to HF's own ``max_length``/stopping criteria, and guessing a bound for it
+    here would refuse turns that fit. ``forward`` still checks each position it writes, so
+    this is the earlier of two gates, not the only one.
+    """
+    if not max_new_tokens or prompt_tokens + max_new_tokens <= context_len:
+        return None
+    room = context_len - prompt_tokens
+    if room <= 0:
+        return (
+            f"the prompt alone is {prompt_tokens} tokens against this artifact's "
+            f"{context_len}-token context: use fewer images/frames, shorten the prompt, or "
+            "rebuild the artifact with a larger --seq-len"
+        )
+    return (
+        f"{prompt_tokens} prompt tokens + {max_new_tokens} max_new_tokens is "
+        f"{prompt_tokens + max_new_tokens} against this artifact's {context_len}-token "
+        f"context, so the answer would run out of cache after {room} token(s): lower "
+        f"max_new_tokens to {room} or less, use fewer images/frames, or rebuild the "
+        "artifact with a larger --seq-len"
+    )
+
+
+# Keys a vision-language processor emits for transformers' own forward and no adapter's forward
+# reads: each adapter finds media positions from the media tokens in `input_ids`.
+PROCESSOR_ONLY_KEYS = ("mm_token_type_ids",)
+
+
+def drop_processor_only_keys(kwargs) -> None:
+    """Drop the processor keys no adapter reads, so `generate(**processor(...))` is accepted.
+
+    Shared by every vision-language adapter, so a processor that starts emitting one of these
+    keys cannot stop one family while the others are covered. Dropped by name: filtering every
+    unknown key would swallow a misspelt generation parameter instead of refusing it.
+    """
+    for key in PROCESSOR_ONLY_KEYS:
+        kwargs.pop(key, None)
+
+
+def require_transformers_5_generation(kwargs) -> None:
+    """Reject the incompatible generation contract used before Transformers 5.7."""
+    if "cache_position" in kwargs:
+        raise RuntimeError("AxScript generation needs transformers>=5.7")
+
+
 def hf_metadata_dir(artifact_dir) -> Path | None:
     """The artifact directory itself when `save_hf_metadata` wrote HF files into it.
 
@@ -110,12 +165,18 @@ def text_config(repo_id: str, fallback=None):
     """
     from transformers import AutoConfig, PretrainedConfig
 
+    from .checkpoint import config_source
+
     config_cls()  # registers `ax_causal_lm`, so an artifact directory reads back in full
 
+    # A LoRA adapter repo carries no config of its own: the architecture is its base's.
+    source, revision = config_source(repo_id)
     try:
-        return AutoConfig.from_pretrained(repo_id).get_text_config()
+        return AutoConfig.from_pretrained(
+            source, revision=revision, trust_remote_code=False
+        ).get_text_config()
     except (ValueError, KeyError) as e:
-        if _UNKNOWN_ARCH not in str(e) or fallback is None:
+        if not any(m in str(e) for m in _UNREADABLE) or fallback is None:
             raise
     # Only the fields a HuggingFace consumer reads off a causal-LM config. Anything else
     # would be a guess dressed as data. Said out loud, because every field the checkpoint
@@ -223,7 +284,7 @@ def artifact_config(repo_id: str, fallback=None):
     return config
 
 
-def save_hf_metadata(out_dir, repo_id: str | None) -> bool:
+def save_hf_metadata(out_dir, repo_id: str | None, fallback=None) -> bool:
     """Write the HuggingFace-side files into a built artifact. Returns whether it wrote.
 
     Three files, each answering one thing a caller would otherwise need the hub for:
@@ -236,8 +297,8 @@ def save_hf_metadata(out_dir, repo_id: str | None) -> bool:
     were foreseen. A build whose `repo_id` is unknown, or an environment without
     `transformers`, writes nothing and says so at INFO. Anything else that goes wrong here is
     caught too and reported at WARNING: a checkpoint whose `model_type` the pinned
-    transformers cannot read raises out of `text_config` (`qwen3_5`, and this is expected to
-    keep happening), and an unreachable hub raises `OSError` out of `load_tokenizer`. The
+    transformers cannot read (`qwen3_5`) raises out of `text_config` unless the build passes
+    its model `fallback`, and an unreachable hub raises `OSError` out of `load_tokenizer`. The
     artifact is still complete for every existing caller, which resolves the tokenizer from
     `pipeline.json`'s `repo_id`; only the offline HuggingFace entry point is missing. Failing
     the compile here would throw away a multi-minute build over its last, optional step.
@@ -256,11 +317,22 @@ def save_hf_metadata(out_dir, repo_id: str | None) -> bool:
         # import (LFM2.5's `TokenizersBackend`), and it carries the chat template through.
         # Saving what AutoTokenizer would have raised on is the whole point.
         load_tokenizer(repo_id).save_pretrained(out_dir)
-        artifact_config(repo_id).save_pretrained(out_dir)
+        artifact_config(repo_id, fallback=fallback).save_pretrained(out_dir)
+        from .checkpoint import config_source
+
+        # An adapter's sampling defaults and stop tokens are its base's.
+        source, revision = config_source(repo_id)
         try:
-            HFGenerationConfig.from_pretrained(repo_id).save_pretrained(out_dir)
+            generation_config = HFGenerationConfig.from_pretrained(source, revision=revision)
         except OSError:  # not every checkpoint ships one
             logger.info("[axscript] %s ships no generation_config", repo_id)
+        else:
+            try:
+                generation_config.save_pretrained(out_dir)
+            except ValueError:
+                # The strict save refuses sampling values beside `do_sample: false`, which
+                # checkpoints ship; the chat still needs their eos ids and greedy flag.
+                generation_config.to_json_file(out_dir / "generation_config.json", use_diff=True)
     except ImportError as e:
         logger.info("[axscript] no HuggingFace metadata written (%s)", e)
         return False
@@ -277,6 +349,35 @@ def save_hf_metadata(out_dir, repo_id: str | None) -> bool:
 
 
 _MODEL_CLS = None
+
+
+def _fresh_sequence(model, ids: list[int]):
+    """The layout for `ids` as one independent sequence from position 0, state zeroed.
+
+    One sequence is lane 0 of a batch of one; a batched artifact's spare lanes are fillers
+    whose output is discarded. A sequential accumulator (Qwen3.5's DeltaNet recurrent + conv
+    state), unlike a KV cache, is not overwritten but continued, so without the reset each
+    request started from the previous request's state (qwen3.5-0.8b on Metis, wikitext ctx
+    128: word ppl 1734.7 vs fp32's 48.1).
+    """
+    from .host_inputs import BatchLayout
+
+    layout = BatchLayout.from_prompts([ids], model._gen_config.decode_batch_size)
+    if getattr(model._impl, "sequential_state", False) and hasattr(model._runtime, "reset_state"):
+        model._runtime.reset_state()
+    return layout
+
+
+def _prefill_width(model, layout) -> int | None:
+    """The prefill width `select_prefill` plans for `layout`, as the decode loop plans it, so the
+    adapter ingests and scores a prompt through the graph `generate` would."""
+    return model._impl.select_prefill(
+        layout.padded_length,
+        model._chunk_len,
+        model._context_len,
+        getattr(model._runtime, "graph_names", ()),
+        batch_size=layout.batch_size,
+    )
 
 
 def model_cls():
@@ -320,8 +421,10 @@ def model_cls():
             # the model. The real compute is on the AIPU, off the torch graph entirely.
             self._marker = nn.Parameter(torch.zeros(1), requires_grad=False)
             self._runtime_ready = False
-            # Where the device will write next. Every prefill sets it; see `forward`.
+            # Where the device will write next, and how the prefill laid the cache out.
+            # Every prefill sets both; see `forward`.
             self._position = 0
+            self._layout = None
 
         # ----- construction ---------------------------------------------------------
 
@@ -375,6 +478,15 @@ def model_cls():
                 repo_id=repo_id,
                 context_len=model._context_len,
                 chunk_len=model._chunk_len,
+                # Must match the artifact: the batch axis is baked into every graph input.
+                # This adapter drives one sequence, as lane 0 of a batch of that width. An
+                # artifact from before prefill and decode could split names one batch_size.
+                prefill_batch_size=int(
+                    pipeline.get("prefill_batch_size") or pipeline.get("batch_size", 1) or 1
+                ),
+                decode_batch_size=int(
+                    pipeline.get("decode_batch_size") or pipeline.get("batch_size", 1) or 1
+                ),
                 **gen_kwargs,
             )
             # Sampling defaults and the stop-token set travel with the artifact, so stopping
@@ -429,6 +541,23 @@ def model_cls():
         @property
         def tokenizer(self):
             return self._tokenizer
+
+        @property
+        def context_len(self) -> int:
+            return self._context_len
+
+        def split_batch_driver(self):
+            """A `SplitBatchDriver` over this model's loaded graphs, one per KV-cache row."""
+            from .split_batch_driver import SplitBatchDriver
+
+            return SplitBatchDriver(
+                self._impl,
+                self._runtime,
+                self._host_params,
+                rows=self._gen_config.decode_batch_size,
+                context_len=self._context_len,
+                chunk_len=self._chunk_len,
+            )
 
         def release(self) -> None:
             """Give back the sub-devices this model reserved. Idempotent.
@@ -495,31 +624,64 @@ def model_cls():
             import os
 
             ids = ids[-self._context_len :]
+            layout = _fresh_sequence(self, ids)
             if os.environ.get("AXSCRIPT_SCORE_GRAPH", "").strip().lower() == "decode":
                 return np.stack(
                     [
                         np.asarray(
                             self._impl.decode_step(
-                                self._runtime, self._host_params, int(t), pos, self._context_len
-                            )
+                                self._runtime,
+                                self._host_params,
+                                layout.slot_token_ids(np.array([pos])),
+                                pos,
+                                layout,
+                                self._context_len,
+                            )[0]
                         ).reshape(-1)
-                        for pos, t in enumerate(ids)
+                        for pos in range(len(ids))
                     ]
                 )
             hidden = self._impl.prefill_hidden(
-                self._runtime, self._host_params, ids, self._context_len, self._chunk_len
+                self._runtime,
+                self._host_params,
+                layout,
+                self._context_len,
+                _prefill_width(self, layout),
             )
             return np.asarray(
                 self._impl.compute_logits_seq(
                     hidden[:, : len(ids)], self._host_params, runtime=self._runtime
-                )
+                )[0]
             )
+
+        def last_hidden_state(self, ids) -> np.ndarray:
+            """[len(ids), hidden] float32 features of one sequence, after the final norm.
+
+            What HuggingFace's `last_hidden_state` is, through the prefill graph: the input a
+            host head reads when the model scores candidates instead of generating (a pointer
+            or decision head over chosen positions). Unlike scoring, a sequence longer than the
+            context is refused rather than left-truncated, because the caller reads positions
+            by index and truncation would shift every one of them.
+            """
+            ids = list(ids)
+            self._check_room(len(ids))
+            layout = _fresh_sequence(self, ids)
+            hidden = self._impl.prefill_hidden(
+                self._runtime,
+                self._host_params,
+                layout,
+                self._context_len,
+                _prefill_width(self, layout),
+            )
+            h = np.asarray(hidden[0, : len(ids)], dtype=np.float32)
+            rows = h.reshape(len(ids), -1)
+            return self._impl._final_norm(rows, self._host_params).astype(np.float32)
 
         def forward(
             self,
             input_ids=None,
             attention_mask=None,
-            cache_position=None,
+            axelera_prefill=None,
             logits_to_keep=0,
             labels=None,
             return_dict=None,
@@ -527,14 +689,13 @@ def model_cls():
         ):
             """Logits for `input_ids`, prefilling or stepping the device as HuggingFace asks.
 
-            Prefill against decode comes from `cache_position`, exactly as for a torch model
-            with a KV cache, except the cache lives on the device so nothing is handed back and
-            forth. The ROUTING is all `cache_position` decides: the write cursor a decode step
-            uses is `self._position`, what the prefill reported writing, because the two differ
-            whenever `attention_mask` drops a submitted token. `logits_to_keep=1` (what
-            generation asks for) computes the lm_head at the last position only; 0 computes
-            every position, which is the teacher-forced scoring path a log-likelihood harness
-            reads.
+            Transformers 5.7 identifies the prefill through `is_first_iteration`, which
+            `prepare_inputs_for_generation` relays as `axelera_prefill`. That signal decides
+            routing only: the write cursor a decode step uses is `self._position`, what the
+            prefill reported writing, because masked tokens are not written to the device.
+            `logits_to_keep=1` (what generation asks for) computes the lm_head at the last
+            position only; 0 computes every position, which is the teacher-forced scoring path
+            a log-likelihood harness reads.
 
             `past_key_values` comes back None on purpose: HuggingFace only threads it through,
             and this cache cannot be inspected, reordered or duplicated.
@@ -545,28 +706,34 @@ def model_cls():
             if ids.dim() == 1:
                 ids = ids.unsqueeze(0)
             batch, seq = ids.shape
-            prefill = cache_position is None or int(cache_position[0]) == 0
+            prefill = True if axelera_prefill is None else bool(axelera_prefill)
 
             if not prefill:
                 # One decode step. `prepare_inputs_for_generation` sends the new token only,
-                # and the host tracks the write cursor. NOT from `cache_position`, which counts
-                # every position HuggingFace SUBMITTED: a mask that drops padding leaves the
-                # device holding fewer, so writing at it runs past the prompt's real tokens and
-                # attends over slots nothing ever wrote. Every buffer is still the right size,
-                # so no shape check sees it. What the prefill returned is the cursor.
+                # and the host tracks the write cursor. A mask that drops padding leaves the
+                # device holding fewer tokens than HuggingFace submitted, so the cursor must be
+                # what the prefill returned.
                 if batch != 1:
                     raise NotImplementedError(_ONE_SEQUENCE)
                 self._check_room(self._position + 1)
+                # The layout the prefill laid the cache out with: the step's RoPE position
+                # and mask are read off it, one lane per compiled batch row.
+                layout = self._layout
+                if layout is None:
+                    from .host_inputs import BatchLayout
+
+                    layout = BatchLayout.from_prompts([[0]], self._gen_config.decode_batch_size)
                 logits = self._impl.decode_step(
                     self._runtime,
                     self._host_params,
-                    int(ids[0, -1]),
+                    [[int(ids[0, -1])]] * layout.batch_size,
                     self._position,
+                    layout,
                     self._context_len,
                 )
                 self._position += 1
                 out = torch.from_numpy(
-                    np.asarray(logits, dtype=np.float32).reshape(1, 1, -1)
+                    np.asarray(logits, dtype=np.float32)[0].reshape(1, 1, -1)
                 ).clone()
                 return CausalLMOutputWithPast(loss=None, logits=out, past_key_values=None)
 
@@ -583,14 +750,24 @@ def model_cls():
                         "is no prompt to ingest"
                     )
                 self._check_room(len(prompt))
+                from .host_inputs import BatchLayout
+
+                # Lane 0 of a batch of one; kept for the decode steps that follow it.
+                self._layout = BatchLayout.from_prompts(
+                    [prompt], self._gen_config.decode_batch_size
+                )
                 hidden, row, self._position = self._impl.ingest_prompt(
-                    self._runtime, self._host_params, prompt, self._context_len, self._chunk_len
+                    self._runtime,
+                    self._host_params,
+                    self._layout,
+                    self._context_len,
+                    _prefill_width(self, self._layout),
                 )
                 logits = self._impl.compute_logits(
                     hidden, self._host_params, position=row, runtime=self._runtime
                 )
                 out = torch.from_numpy(
-                    np.asarray(logits, dtype=np.float32).reshape(1, 1, -1)
+                    np.asarray(logits, dtype=np.float32)[0].reshape(1, 1, -1)
                 ).clone()
                 return CausalLMOutputWithPast(loss=None, logits=out, past_key_values=None)
 
@@ -618,20 +795,23 @@ def model_cls():
         def prepare_inputs_for_generation(
             self,
             input_ids,
+            next_sequence_length=None,
             past_key_values=None,
             attention_mask=None,
-            cache_position=None,
+            is_first_iteration=None,
             **kwargs,
         ):
             """What each generate() step passes to forward: the NEW tokens only.
 
-            The stock version slices against a torch cache. Here the device holds the cache, so
-            this only has to say "prefill" or "one more token".
+            Here the device holds the cache, so this only has to say "prefill" or "one more
+            token" and slice the submitted history for a decode step.
             """
-            prefill = cache_position is None or int(cache_position[0]) == 0
+            require_transformers_5_generation(kwargs)
+            # Transformers 5.7 only passes is_first_iteration=True for prefill.
+            prefill = bool(is_first_iteration)
             inputs = {
                 "input_ids": input_ids if prefill else input_ids[:, -1:],
-                "cache_position": cache_position,
+                "axelera_prefill": prefill,
                 "logits_to_keep": 1,  # generation only ever reads the last position
             }
             if prefill:

@@ -99,7 +99,7 @@ TEST_P(remove_padding_fixture, test_remove_padding_and_reshape)
   EXPECT_EQ(expected, out_data);
 }
 
-INSTANTIATE_TEST_CASE_P(test_remove_padding, remove_padding_fixture,
+INSTANTIATE_TEST_SUITE_P(test_remove_padding, remove_padding_fixture,
     ::testing::Values(std::make_tuple(0, -24), std::make_tuple(-24, 0),
         std::make_tuple(-12, -12)));
 
@@ -138,7 +138,7 @@ TEST_P(add_padding_fixture, test_add_padding_2d)
   EXPECT_EQ(expected, out_data);
 }
 
-INSTANTIATE_TEST_CASE_P(test_add_padding, add_padding_fixture,
+INSTANTIATE_TEST_SUITE_P(test_add_padding, add_padding_fixture,
     ::testing::Values(std::make_tuple(0, 24), std::make_tuple(24, 0),
         std::make_tuple(12, 12)));
 
@@ -521,4 +521,21 @@ TEST(multi_tensor_padding, test_more_paddings_than_tensors)
   // Verify the results
   EXPECT_EQ(expected1, out_data1);
   EXPECT_EQ(expected2, out_data2);
+}
+
+TEST(transform_padding, negative_fill_writes_the_zero_points_byte)
+{
+  //  The model's zero point is int8: -14 is the byte 0xF2, not 0.
+  std::unordered_map<std::string, std::string> input = {
+    { "padding", "0,0,1,2" },
+    { "fill", "-14" },
+  };
+  auto xform = Ax::LoadTransform("padding", input);
+  std::vector<std::uint8_t> inp_data{ 1, 2, 3 };
+  std::vector<std::uint8_t> out_data(6);
+  AxTensorsInterface inp{ { { 1, 3 }, 1, inp_data.data() } };
+  AxTensorsInterface out{ { { 1, 6 }, 1, out_data.data() } };
+  Ax::MetaMap metadata;
+  xform->transform(inp, out, 0, 1, metadata);
+  EXPECT_EQ(out_data, (std::vector<std::uint8_t>{ 0xF2, 1, 2, 3, 0xF2, 0xF2 }));
 }

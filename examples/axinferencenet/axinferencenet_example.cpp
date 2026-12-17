@@ -21,9 +21,6 @@
 #include "AxFFMpegVideoDecoder.hpp"
 #include "AxOpenCVVideoDecoder.hpp"
 
-using namespace std::string_literals;
-constexpr auto DEFAULT_LABELS = "ax_datasets/labels/coco.names";
-
 namespace
 {
 auto
@@ -83,13 +80,12 @@ parse_args(int argc, char **argv)
         << "\n"
         << "This will create a file yolov8s-coco-onnx.axnet in the build directory:\n"
         << "\n"
-        << "  examples/bin/axinferencenet_example build/yolov8s-coco-onnx/yolov8s-coco-onnx.axnet media/traffic3_480p.mp4\n"
+        << "  examples/bin/axinferencenet_example build/yolov8s-coco-onnx/yolov8s-coco-onnx.axnet media/h265/traffic3_480p.mp4\n"
         << std::endl;
     std::exit(1);
   }
   if (labels.empty()) {
-    const auto root = std::getenv("AXELERA_FRAMEWORK");
-    labels = read_labels(!root || root[0] == '\0' ? DEFAULT_LABELS : root + "/"s + DEFAULT_LABELS);
+    labels = read_labels(DEFAULT_LABELS);
   }
 
   return { model_properties, labels, input };
@@ -110,7 +106,7 @@ render(AxMetaObjDetection &detections, cv::Mat &buffer, const std::vector<std::s
   for (auto i = size_t{}; i < detections.num_elements(); ++i) {
     auto box = detections.get_box_xyxy(i);
     auto id = detections.class_id(i);
-    auto label = id >= 0 && id < labels.size() ? labels[id] : "Unknown";
+    auto label = id >= 0 && static_cast<size_t>(id) < labels.size() ? labels[id] : "Unknown";
     auto msg = label + " " + std::to_string(int(detections.score(i) * 100)) + "%";
     cv::putText(buffer, msg, cv::Point(box.x1, box.y1 - 10),
         cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(0, 0xff, 0xff), 2);
@@ -174,14 +170,15 @@ main(int argc, char **argv)
       cv::merge(std::vector<cv::Mat>{ y, v, u }, ycrcb); // OpenCV YCrCb: Y, Cr(V), Cb(U)
       cv::cvtColor(ycrcb, rgb_frame, cv::COLOR_YCrCb2BGR);
     } else if (frame->buffer.format() == AxVideoFormat::Y42B) {
-      // yuv_mat is (2*height x width) single-channel: Y plane, then U and V
-      // planes packed back-to-back, each half-width but full-height.
+      // yuv_mat is (2*height x width padded to even) single-channel: Y plane, then
+      // U and V planes packed back-to-back, each (width + 1) / 2 wide, full-height.
       int h = frame->buffer.height();
       int w = frame->buffer.width();
-      cv::Mat y = yuv_mat.rowRange(0, h);
+      int cw = (w + 1) / 2;
+      cv::Mat y = yuv_mat(cv::Rect(0, 0, w, h));
       cv::Mat uv = yuv_mat.rowRange(h, h * 2);
-      cv::Mat u_half(h, w / 2, CV_8UC1, uv.data);
-      cv::Mat v_half(h, w / 2, CV_8UC1, uv.data + static_cast<size_t>(h) * (w / 2));
+      cv::Mat u_half(h, cw, CV_8UC1, uv.data);
+      cv::Mat v_half(h, cw, CV_8UC1, uv.data + static_cast<size_t>(h) * cw);
       cv::Mat u, v;
       cv::resize(u_half, u, cv::Size(w, h), 0, 0, cv::INTER_LINEAR);
       cv::resize(v_half, v, cv::Size(w, h), 0, 0, cv::INTER_LINEAR);

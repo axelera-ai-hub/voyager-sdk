@@ -28,6 +28,10 @@ struct opencl_buffer_details : opencl_buffer {
 
   ~opencl_buffer_details()
   {
+    //  Before the free below, which runs ahead of the member's own destruction.
+    //  The dispatches first: they wait for the GPU still using `data`.
+    vk_pending.clear();
+    gpu_wraps.reset();
     if (buffer) {
       clReleaseMemObject(buffer);
       buffer = nullptr;
@@ -70,6 +74,12 @@ class OpenCLAllocator : public Ax::DataInterfaceAllocator
 
   void *map(opencl_buffer &ocl_buffer)
   {
+    try {
+      ocl_buffer.vk_pending.finish();
+    } catch (const std::exception &e) {
+      logger(AX_ERROR) << "Failed to finish a Vulkan dispatch: " << e.what() << std::endl;
+      return nullptr;
+    }
     if (ocl_buffer.buffer) {
       if (ocl_buffer.event && ocl_buffer.mapped) {
         clWaitForEvents(1, &*ocl_buffer.event);

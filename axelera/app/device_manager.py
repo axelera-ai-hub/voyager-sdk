@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import abc
+import atexit
 import os
 import sys
+import threading
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -38,6 +40,12 @@ class DeviceManager(abc.ABC):
     @abc.abstractmethod
     def get_board_type(self) -> config.Board:
         '''Get the board type of the (first) device.'''
+
+    def start_device_log(self, tracers: Tracers) -> None:
+        '''Start reading the device log for the tracers that read it.'''
+
+    def stop_device_log(self) -> None:
+        '''Stop reading the device log, and restore the log levels the tracers changed.'''
 
     def __enter__(self):
         return self
@@ -105,11 +113,103 @@ def _human_readable(key, value):
 
 def _list_devices(ctx):
     if _list_devices._cache is None:
-        _list_devices._cache = ctx.list_devices()
+        devices = ctx.list_devices()
+        # The list outlives this context: a later device manager (detect_board_type
+        # first, then the pipeline's) gets these same objects with its own
+        # context, after this one is released. A DeviceInfo answers
+        # board_capabilities by querying the runtime through the context that
+        # listed it, and caches the answer, so read it now while that context
+        # is alive rather than through a released one later.
+        for device in devices:
+            device.board_capabilities
+        _list_devices._cache = devices
     return _list_devices._cache
 
 
 _list_devices._cache = None
+
+
+# (reader, device name) pairs a running DeviceLog reads for. InferenceStream hands the same
+# tracers to every pipeline and each pipeline has its own device manager: a device shared by
+# two pipelines is read once for a reader, and each pipeline's own devices are read for it.
+_readers_in_use: set[tuple[int, str]] = set()
+_readers_lock = threading.Lock()
+
+
+class DeviceLog:
+    '''One `axelera.runtime` device logger per device, shared by the tracers that read it.
+
+    The runtime allows one logger per device and Context, so the AI core tracer, the
+    temperature tracer and the device log tracer cannot each start their own. Each line is
+    offered to the readers in turn until one claims it; catch-all readers go last.
+    '''
+
+    def __init__(self, context, devices, readers):
+        self._context = context
+        self._devices = list(devices)
+        self._readers = sorted(readers, key=lambda r: r.catch_all)
+        self._started = []
+        self._available: dict[str, set[str]] = {}
+
+    def start(self) -> None:
+        for device in self._devices:
+            try:
+                self._start(device)
+            except Exception as e:
+                # Broad: the runtime maps each result code onto its own exception type, and an
+                # older runtime has no logger API at all.
+                LOG.warning(f"Could not read the device log of {device.name}: {e}")
+                self._restore_levels(device)
+
+    def _start(self, device) -> None:
+        # Only what the device has: the runtime rejects the whole list for one unknown source,
+        # and inference.py asks for 8 cores by default whatever the device has.
+        available = self._available[device.name] = set(
+            self._context.device_list_log_text_sources(device)
+        )
+        wanted = {s for r in self._readers for s in r.device_log_sources(sorted(available))}
+        sources = sorted(wanted & available)
+        if not sources:
+            return
+        for r in self._readers:
+            for source, level in r.device_log_levels():
+                if source in available:
+                    self._context.device_set_log_level(device, source, level)
+        for source in sources:
+            # The buffer still holds old messages, the boot log for example.
+            self._context.device_clear_log(device, source)
+        self._context.device_start_logger(device, sources, self._callback(device.name))
+        self._started.append(device)
+
+    def _callback(self, name):
+        def on_message(level, source, msg):
+            if not isinstance(msg, str):
+                return
+            for line in msg.splitlines():
+                for r in self._readers:
+                    if r.on_device_log(name, level, source, line):
+                        break
+
+        return on_message
+
+    def stop(self) -> None:
+        started, self._started = self._started, []
+        for device in started:
+            try:
+                self._context.device_stop_logger(device)
+            except Exception as e:
+                LOG.warning(f"Could not stop reading the device log of {device.name}: {e}")
+            self._restore_levels(device)
+
+    def _restore_levels(self, device) -> None:
+        available = self._available.get(device.name, set())
+        try:
+            for r in self._readers:
+                for source, level in r.device_log_restore_levels():
+                    if source in available:
+                        self._context.device_set_log_level(device, source, level)
+        except Exception as e:
+            LOG.warning(f"Could not restore the device log levels of {device.name}: {e}")
 
 
 class _AipuDeviceManager(DeviceManager):
@@ -121,6 +221,7 @@ class _AipuDeviceManager(DeviceManager):
         from axelera import runtime
 
         self.context = runtime.Context()
+        self._device_logs: list[tuple[DeviceLog, list[tuple[int, str]]]] = []
         if os.environ.get('AXELERA_ENABLE_AUTOMATIC_REPORTS') == '1':
             try:
                 if not runtime.activate_error_reporter():
@@ -160,20 +261,29 @@ class _AipuDeviceManager(DeviceManager):
                 LOG.warning(f"Could not set {device.name} sysctrl log level to {level}: {e}")
 
     def _configure_boards(self, nn) -> dict[int, int]:
+        dl_tasks = [task for task in nn.tasks if task.is_dl_task]
+        if bool(self.devices) and not _host_can_set_mvm_limit(self.devices[0]):
+            # The firmware's power control loop owns the clock and MVM settings on
+            # this board (today: Europa boards with the active power control loop);
+            # no per-core or per-model configuration is wanted from the host side.
+            # The tracers still need each core's clock to turn cycles into fps.
+            # Tasks take consecutive cores from 0 (as in the loop below), so the
+            # total core count is the exclusive end index of the cores in use.
+            last = sum(task.aipu_cores for task in dl_tasks)
+            return _get_core_clocks(self.context, self.devices[0], 0, last)
         core_index = 0
         last = 0
         configures = {}
-        if bool(self.devices) and _is_europa_device(self.devices[0]):
-            # Europa clock and MVM configuration is handled by the firmware power limiter.
-            # No per-core or per-model configuration is needed from the host side.
-            return {}
-        for task in nn.tasks:
-            if not task.is_dl_task:
-                continue
+        # For a chipdown board, leave that board's clock and MVM limit as they are
+        # (AXELERA_CONFIGURE_BOARD can still set them explicitly)
+        keep_board_settings = bool(self.devices) and self.devices[0].board_type.name == 'chipdown'
+        for task in dl_tasks:
             cores = task.aipu_cores
             last = core_index + cores
-            clock = nn.model_infos.clock_profile(task.model_info.name, self.board)
-            mvm = nn.model_infos.mvm_limitation(task.model_info.name, self.board)
+            clock = mvm = None
+            if not keep_board_settings:
+                clock = nn.model_infos.clock_profile(task.model_info.name, self.board)
+                mvm = nn.model_infos.mvm_limitation(task.model_info.name, self.board)
             configures.update(_get_configures(core_index, last, clock, mvm))
             core_index = last
 
@@ -206,7 +316,37 @@ class _AipuDeviceManager(DeviceManager):
     def get_board_type(self) -> config.Board:
         return self.board
 
+    def start_device_log(self, tracers: Tracers) -> None:
+        self.stop_device_log()
+        if not self.devices:
+            return
+        # getattr: a tracer need not derive from inf_tracers.Tracer
+        readers = [r for t in tracers if (r := getattr(t, 'device_log_reader', None)) is not None]
+        for device in self.devices:
+            with _readers_lock:
+                free = [r for r in readers if (id(r), device.name) not in _readers_in_use]
+                keys = [(id(r), device.name) for r in free]
+                _readers_in_use.update(keys)
+            if free:
+                log = DeviceLog(self.context, [device], free)
+                self._device_logs.append((log, keys))
+                log.start()
+        if self._device_logs:
+            # A pipeline that ends on its own (a file source, --frames) never reaches
+            # stop_pipe. atexit runs before the interpreter finalizes; a line the logger thread
+            # delivers during finalization can abort the process.
+            atexit.register(self.stop_device_log)
+
+    def stop_device_log(self) -> None:
+        atexit.unregister(self.stop_device_log)
+        logs, self._device_logs = self._device_logs, []
+        for log, keys in logs:
+            log.stop()
+            with _readers_lock:
+                _readers_in_use.difference_update(keys)
+
     def release(self) -> None:
+        self.stop_device_log()
         self.context.release()
 
 
@@ -277,8 +417,30 @@ def _board_type_as_board(board_type: runtime.BoardType, name: str) -> config.Boa
         return config.Board.europa
     if board_type.name in ('pcie', 'sbc'):
         return config.Board.pcie  # Metis PCIe / SBC boards
+    if board_type.name == 'chipdown':
+        # A customer board around the Metis chip. Its power and thermal envelope
+        # is the customer's, so no form-factor tuning (the M.2 MVM cap) applies;
+        # the board's own clock/MVM settings stay as configured.
+        LOG.debug(f"Chip-down board {name}: no form-factor specific settings apply")
+        return config.Board.pcie
     LOG.warning(f"Unknown board type {board_type.name} from device {name}, assuming pcie")
     return config.Board.pcie
+
+
+def _host_can_set_mvm_limit(device: runtime.DeviceInfo) -> bool:
+    '''Whether the host can request a per-core MVM limit, as the board reports it.
+
+    Requesting is not owning: where the firmware also limits MVM utilisation
+    (the 113m's power control loop), the lower of the two limits applies.
+
+    Decided on the board's capabilities, not its type or generation, so a
+    board without a firmware power control loop keeps the host-side settings
+    whatever product it is. A runtime that cannot report capabilities is a
+    broken install and fails here rather than silently picking a policy.
+    '''
+    from axelera import runtime
+
+    return bool(device.board_capabilities & runtime.BoardCapability.host_mvm_limit)
 
 
 def _is_europa_device(device: runtime.DeviceInfo) -> bool:
@@ -322,7 +484,7 @@ def _get_core_clocks(
 
 
 def _get_configures(
-    first_core: int, last_core: int, core_clock: int, mvm_limitation: int
+    first_core: int, last_core: int, core_clock: int | None, mvm_limitation: int | None
 ) -> dict[str, Any]:
     '''Configure the AIPU board based on the given configuration and env overrides.'''
     val = config.env.configure_board
@@ -345,6 +507,8 @@ def _get_configures(
     if first_core == 0:
         configures['device_firmware'] = '1'
     for core in range(first_core, last_core):
-        configures[f'mvm_utilisation_core_{core}'] = mvm_limitation
-        configures[f'clock_profile_core_{core}'] = core_clock
+        if mvm_limitation is not None:
+            configures[f'mvm_utilisation_core_{core}'] = mvm_limitation
+        if core_clock is not None:
+            configures[f'clock_profile_core_{core}'] = core_clock
     return configures

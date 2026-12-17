@@ -1,23 +1,21 @@
+---
+title: "Double Buffering for Performance (Advanced)"
+---
 # Double Buffering for Performance (Advanced)
 
 ## Overview
 
 This guide covers double buffering, an **advanced performance optimization** for the low-level `axelera.runtime` Python API. Double buffering is a hardware feature that requires careful buffer management and result tracking. If you haven't completed the [Quick Start](axruntime-python-quickstart.md) yet, start there to understand the basic API usage.
 
-Double buffering is a feature in the Metis runtime that enables pipelined inference execution. When enabled, it overlaps data transfer time with computation time for higher throughput.
+Double buffering is a feature in the Axelera runtime that enables pipelined inference execution. When enabled, it overlaps data transfer time with computation time for higher throughput.
 
 **Prerequisites:**
 - Completed [Quick Start](axruntime-python-quickstart.md) and [Basic Usage Tutorial](basic-usage-tutorial.md)
 - Understand worker threads and inference patterns
 - Knowledge of threading, queue management, and buffer tracking
-- SDK virtual environment activated:: `source venv/bin/activate`
-- Compiled model available (e.g., `build/resnet50-imagenet-onnx/model.json`)
-  - You can download pre-compiled model with (`axdownloadmodel resnet50-imagenet-onnx`)
-
-**Download example model:**
-```bash
-axdownloadmodel resnet50-imagenet-onnx
-```
+- SDK virtual environment activated: `source venv_<version>/bin/activate`
+- Compiled model available (e.g., `build/resnet50-imagenet-onnx/resnet50-imagenet-onnx/1/model.json`)
+  - You can download the pre-compiled model with `axdownloadmodel resnet50-imagenet-onnx`
 
 ---
 
@@ -27,9 +25,9 @@ When double buffering is enabled:
 
 1. While the AIPU processes inference N, the host can transfer data for inference N+1
 2. This overlaps data transfer time with computation time
-3. Results are delayed by 2 inference cycles when using round-robin workers
+3. Results are delayed by 2 inference cycles per worker: 2×N results with N round-robin workers
 
-**Trade-off**: Increased latency (2-frame delay) for higher throughput.
+**Trade-off**: Increased latency (a 2×N-frame delay) for higher throughput.
 
 ### Pipeline Comparison
 
@@ -89,11 +87,11 @@ run(input4) → result2
 ```bash
 # With double buffering (default)
 python examples/axruntime/python/axruntime_dblbuff.py \
-    build/resnet50-imagenet-onnx/model.json images/ --repeat 10
+    build/resnet50-imagenet-onnx/resnet50-imagenet-onnx/1/model.json images/ --repeat 10
 
 # Without double buffering (for comparison)
 python examples/axruntime/python/axruntime_dblbuff.py \
-    build/resnet50-imagenet-onnx/model.json images/ --repeat 10 --no-double-buffer
+    build/resnet50-imagenet-onnx/resnet50-imagenet-onnx/1/model.json images/ --repeat 10 --no-double-buffer
 ```
 
 ### Step 1: Enable double buffering when loading model instance
@@ -126,14 +124,18 @@ input_paths += [None] * num_to_drop
 awaiting_result = collections.deque()
 
 for in_frameno, image_path in enumerate(input_paths):
+    next_available = in_frameno % len(workers)
+    # Alternate between each worker's two buffer sets
+    slot = in_frameno // len(workers) % 2
+    frame_inputs = inputs[next_available][slot]
+
     # Preprocess and submit (or submit dummy frame)
     if image_path is None:
-        inputs[next_available][0][:] = np.zeros_like(inputs[next_available][0])
+        frame_inputs[0][:] = 0
     else:
-        input = preprocess(image_path, input_infos[0])
-        inputs[next_available][0][:] = input
+        frame_inputs[0][:] = preprocess(image_path, input_infos[0])
 
-    workers[next_available].push(image_path, inputs[next_available], outputs[next_available])
+    workers[next_available].push(image_path, frame_inputs, outputs[next_available][slot])
 
     if in_frameno >= prefill:
         # Retrieve result
@@ -154,6 +156,9 @@ for in_frameno, image_path in enumerate(input_paths):
 1. **Track input paths separately** from output results using `awaiting_result` deque
 2. **Skip first `num_to_drop` results** - these are dummy frames from double buffer warm-up
 3. **Push dummy frames** at the end to drain the pipeline
+4. **Give each worker two buffer sets.** Frame n is queued before frame n−N is collected, so
+   with one set per worker frame n overwrites the input of a frame that has not run yet, or
+   the output before it is read
 
 ### Step 4: Drain remaining results
 
@@ -206,8 +211,4 @@ for _ in range(prefill):
 ## Related Documentation
 
 - [Basic Usage Tutorial](basic-usage-tutorial.md) - Understanding worker threads and inference patterns
-- [API Reference](../../reference/apis/axruntime-py.md) - ModelInstance.load_model_instance() parameters
-
----
-
-**Last Updated**: 2026-02-11
+- [API Reference](../../reference/apis/axruntime-py.md) - Connection.load_model_instance() parameters

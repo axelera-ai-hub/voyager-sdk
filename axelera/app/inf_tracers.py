@@ -6,7 +6,6 @@ import abc
 import argparse
 import collections
 import dataclasses
-import fcntl
 import itertools
 import logging
 import multiprocessing
@@ -194,12 +193,49 @@ class Tracer(abc.ABC):
         del board
         del core_clocks
 
+    @property
+    def device_log_reader(self) -> DeviceLogReader | None:
+        '''The tracer that reads the device log, if this tracer does.
 
-def _run(args: List[str]):
-    LOG.trace("$ %s", ' '.join(args))
-    p = subprocess.run(args, capture_output=True, universal_newlines=True)
-    LOG.trace("> %s retcode=%d stdout=%s stderr=%s", args[0], p.returncode, p.stdout, p.stderr)
-    return p
+        The device manager runs one device logger per device and routes each line to these
+        readers (see `device_manager.DeviceLog`).
+        '''
+        return None
+
+
+class DeviceLogReader:
+    '''A tracer that reads the device log (the AI core and sysctrl logs on the device).
+
+    There is one `axelera.runtime` logger per device, shared by all readers. Each line is
+    offered to each reader in turn until one claims it.
+    '''
+
+    catch_all = False
+    '''A catch-all reader is offered a line after every other reader.'''
+
+    @property
+    def device_log_reader(self) -> DeviceLogReader:
+        return self
+
+    def device_log_sources(self, available: Sequence[str]) -> list[str]:
+        '''The log sources to read, given the text sources the device has.'''
+        return []
+
+    def device_log_levels(self) -> list[tuple[str, str]]:
+        '''(source, level) pairs to set, in order, before the logger starts.'''
+        return []
+
+    def device_log_restore_levels(self) -> list[tuple[str, str]]:
+        '''(source, level) pairs to set, in order, after the logger stops.'''
+        return []
+
+    def on_device_log(self, device: str, level: int, source: str, line: str) -> bool:
+        '''Handle one line from `source` on the device named `device`; True claims it.
+
+        This is called on the runtime's logger thread. Keep any state by device name: each
+        pipeline of a stream has its own device manager, and they share the tracers.
+        '''
+        return False
 
 
 def _first_and_only_model_info(model_infos, tracer):
@@ -245,6 +281,10 @@ class _ThreadedTracerAdapter(Tracer):
     ) -> None:
         self._tracer.initialize_models(model_infos, board, core_clocks, devices)
 
+    @property
+    def device_log_reader(self):
+        return self._tracer.device_log_reader
+
     def start_monitoring(self):
         if not self._running:
             self._tracer.start_monitoring()
@@ -278,55 +318,16 @@ def _drop_old_chunks(chunks, now, max_age=5):
         chunks[:] = list(itertools.dropwhile(lambda x: x[0] < oldest, chunks))
 
 
-class _TritonTrace:
-    def __init__(
-        self,
-        device: str,
-        reset_args: list[str],
-        initial_args: list[str],
-        continuous: list[str],
-        restore_args: list[str],
-    ):
-        tt = ['axtrace'] + (['--device', device] if device else [])
-        if reset_args:
-            _run(tt + reset_args)
-        _run(tt + initial_args)
-        cmd = ["stdbuf", "-oL"] + tt + ["--clear-buffer"] + continuous
-        LOG.trace("Running %s as subprocess to collect log", ' '.join(cmd))
-        self._p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        self._restore = lambda: _run(tt + restore_args)
-        stdout_fd = self._p.stdout.fileno()
-        flags = fcntl.fcntl(stdout_fd, fcntl.F_GETFL)
-        fcntl.fcntl(stdout_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
-
-    def read(self) -> str:
-        log = []
-        while text_bin := self._p.stdout.read():
-            log.append(text_bin.decode('utf-8'))
-        return ''.join(log)
-
-    def prepare_to_stop(self):
-        LOG.trace("SIGTERM axtrace process")
-        self._p.terminate()
-
-    def stop(self) -> str:
-        try:
-            LOG.trace("Waiting for axtrace process")
-            try:
-                out, _ = self._p.communicate(timeout := 2)
-
-            except subprocess.TimeoutExpired as e:
-                LOG.warning(f"Failed to stop axtrace process after {timeout}s, killing it")
-                self._p.kill()
-                out = e.stdout
-            return out.decode('utf-8') if isinstance(out, bytes) else (out or '')
-        finally:
-            self._restore()
-            self._p = None
+_AICORE = re.compile(r"aicore(\d+)")
 
 
-class AipuTracer(Tracer):
-    '''A class to monitor AIPU inference server using axtrace.'''
+def _sysctrl_level() -> str:
+    '''The sysctrl level the device manager set at open (AXELERA_SLOG_LEVEL), err if unset.'''
+    return config.env.slog_level or 'err'
+
+
+class AipuTracer(DeviceLogReader, Tracer):
+    '''A class to monitor the AIPU inference time from the AI core logs.'''
 
     key = '__device_fps__'
     title = 'Board'
@@ -335,13 +336,14 @@ class AipuTracer(Tracer):
 
     def __init__(self, aipu_cores: int):
         super().__init__()
-        self._tritons: dict[tuple[int, int], _TritonTrace] = {}
         self._requested_cores = list(range(aipu_cores))
         from .config import DEFAULT_CORE_CLOCK
 
         self._clock_durations_in_us = {n: 1 / DEFAULT_CORE_CLOCK for n in self._requested_cores}
         self._fps_multiplier = 1
         self._all_chunks = collections.defaultdict(list)
+        self._pending: list[tuple[int, int, int]] = []
+        self._lock = threading.Lock()
         self._max = 0.0
         self._max_age = 5
         self._next_drop = time.time() + 5.0
@@ -354,32 +356,49 @@ class AipuTracer(Tracer):
         devices: list[str],
     ) -> None:
         self._devices = devices
-        self._clock_durations_in_us = {n: 1.0 / c for n, c in core_clocks.items()}
+        # A core whose clock was not reported falls back to the board's default
+        # clock, rather than failing the lookup in get_metrics.
+        default_clock = (
+            config.DEFAULT_CORE_CLOCK_EUROPA
+            if board == config.Board.europa
+            else config.DEFAULT_CORE_CLOCK
+        )
+        clocks = dict.fromkeys(self._requested_cores, default_clock)
+        clocks.update(core_clocks)
+        self._clock_durations_in_us = {n: 1.0 / c for n, c in clocks.items()}
         self._fps_multiplier = _determine_fps_multiplier(
             len(self._requested_cores), len(self._devices), model_infos, board
         )
         LOG.debug(f"Device FPS multiplier: {self._fps_multiplier}")
 
-    def start_monitoring(self):
-        for dn, d in enumerate(self._devices):
-            for i in self._requested_cores:
-                self._tritons[(dn, i)] = _TritonTrace(
-                    d,
-                    [],
-                    ["--alog-level", f'{i}:wrn'],
-                    ["--alog", f"{i}"],
-                    ["--alog-level", f'{i}:err'],
-                )
+    def device_log_sources(self, available):
+        return [f'aicore{i}' for i in self._requested_cores]
 
-    def _read_trace_output(self) -> dict[str, str]:
-        return {devn_coren: p.read() for devn_coren, p in self._tritons.items()}
+    def device_log_levels(self):
+        return [(f'aicore{i}', 'wrn') for i in self._requested_cores]
 
-    def _process_trace_output(self, outputs: dict[tuple[int, int], str]):
+    def device_log_restore_levels(self):
+        return [(f'aicore{i}', 'err') for i in self._requested_cores]
+
+    def on_device_log(self, device, level, source, line):
+        core = _AICORE.fullmatch(source)
+        if not core or int(core[1]) not in self._requested_cores:
+            return False
+        if not (m := self._PATTERN.search(line)):
+            return False
+        with self._lock:
+            self._pending.append((device, int(core[1]), int(m[1])))
+        return True
+
+    def _process_pending(self):
+        with self._lock:
+            pending, self._pending = self._pending, []
         now = time.time()
-        for (devn, coren), log in outputs.items():
-            if matches := self._PATTERN.findall(log):
-                cycles = np.array([int(m) for m in matches], dtype=np.int32)
-                self._all_chunks[(devn, coren)].append((now, cycles))
+        by_core = collections.defaultdict(list)
+        for device, coren, cycles in pending:
+            by_core[(device, coren)].append(cycles)
+        for device_coren, cycles in by_core.items():
+            self._all_chunks[device_coren].append((now, np.array(cycles, dtype=np.int32)))
         if now > self._next_drop:
             for chunks in self._all_chunks.values():
                 _drop_old_chunks(chunks, now, self._max_age)
@@ -392,22 +411,22 @@ class AipuTracer(Tracer):
 
     def get_metrics(self):
         '''Return FPS of the board.'''
-        if self._tritons:
-            self._process_trace_output(self._read_trace_output())
+        self._process_pending()
         metrics = []
         if LOG.isEnabledFor(logging.DEBUG):
             # show per-core. TODO should do per-model, not per-core
-            for (devn, coren), now_chunks in self._all_chunks.items():
+            devices = list(dict.fromkeys(device for device, _ in self._all_chunks))
+            for (device, coren), now_chunks in self._all_chunks.items():
                 if now_chunks:
                     nows, chunks = zip(*now_chunks)
                     cycles = np.concatenate(chunks)
                     latency = self._clock_durations_in_us[coren]
                     median = np.median(cycles) * latency
                     fps = fps_from_latency(median)
-                    metrics.append(self._make_metric(fps, devn, coren))
+                    metrics.append(self._make_metric(fps, devices.index(device), coren))
 
         flattened = []
-        for (devn, coren), now_chunks in self._all_chunks.items():
+        for (_, coren), now_chunks in self._all_chunks.items():
             if now_chunks:
                 nows, chunks = zip(*now_chunks)
                 cycles = np.concatenate(chunks)
@@ -422,26 +441,21 @@ class AipuTracer(Tracer):
         return metrics
 
     def stop_monitoring(self):
-        for p in self._tritons.values():
-            p.prepare_to_stop()
-        outputs = {devn_coren: p.stop() for devn_coren, p in self._tritons.items()}
         # don't forget to get final samples
-        self._process_trace_output(outputs)
-        self._tritons.clear()
+        self._process_pending()
 
 
-class CoreTempTracer(Tracer):
-    '''A class to monitor AIPU inference server using axtrace.'''
+class CoreTempTracer(DeviceLogReader, Tracer):
+    '''A class to monitor the AI core temperatures from the sysctrl log.'''
 
     key = '__core_temp__'
     title = 'Core Temp'
 
-    _PATTERN = re.compile(r"^\[[^\]]+\] .*core_temps=\[([\d,]+)\]\s*$", flags=re.M)
+    _PATTERN = re.compile(r"^\[[^\]]+\] .*core_temps=\[([\d,]+)\]\s*$")
 
     def __init__(self):
         super().__init__()
-        self._tritons: list[_TritonTrace] = []
-        self._last: dict[int, list[float]] = {}
+        self._last: dict[str, list[float]] = {}
         self._max = 200.0
 
     def initialize_models(
@@ -456,49 +470,82 @@ class CoreTempTracer(Tracer):
         del core_clocks
         self._devices = devices
 
-    def start_monitoring(self):
-        self._tritons = [
-            _TritonTrace(
-                d,
-                ["--slog-level", 'err'],
-                ["--slog-level", 'inf:collector'],
-                ["--slog"],
-                ["--slog-level", 'err'],
-            )
-            for d in self._devices
-        ]
+    def device_log_sources(self, available):
+        return ['sysctrl']
 
-    def _process_trace_output(self, devicen, log: str):
-        if matches := self._PATTERN.findall(log):
-            self._last[devicen] = [int(x) for x in matches[-1].split(',')]
+    def device_log_levels(self):
+        # Keep AXELERA_SLOG_LEVEL (set when the device was opened), and add the collector.
+        return [('sysctrl', _sysctrl_level()), ('sysctrl', 'inf:collector')]
+
+    def device_log_restore_levels(self):
+        return [('sysctrl', _sysctrl_level())]
+
+    def on_device_log(self, device, level, source, line):
+        if source != 'sysctrl' or not (m := self._PATTERN.match(line)):
+            return False
+        self._last[device] = [int(x) for x in m[1].split(',')]
+        return True
 
     def get_metrics(self):
-        '''Return FPS of the board.'''
-        for n, t in enumerate(self._tritons):
-            self._process_trace_output(n, t.read())
-        if not self._last:
+        '''Return the maximum core temperature.'''
+        last = dict(self._last)
+        if not last:
             max_value = 0.0
         else:
-            max_value = float(max(max(x) for x in self._last.values()))
+            max_value = float(max(max(x) for x in last.values()))
             self._max = max(max_value, self._max)
         m = [TraceMetric(self.key, self.title, max_value, self._max, '°C')]
         if LOG.isEnabledFor(logging_utils.DEBUG):
-            for d, coresvals in self._last.items():
+            for d, coresvals in enumerate(last.values()):
                 for c, v in enumerate(coresvals):
                     key = f"__core_d{d}_{c}_temp__"
                     title = f"Core d{d}.{c} Temp"
                     m.append(TraceMetric(key, title, v, self._max, '°C'))
         return m
 
-    def stop_monitoring(self):
-        LOG.trace("SIGTERM axtrace slog process")
-        for t in self._tritons:
-            t.prepare_to_stop()
-        outputs = [t.stop() for t in self._tritons]
-        self._tritons = []
-        # don't forget to get final samples
-        for n, o in enumerate(outputs):
-            self._process_trace_output(n, o)
+
+class DeviceLogTracer(DeviceLogReader, Tracer):
+    '''Show the errors that the devices log (inference.py --show-device-log).
+
+    It reads the sysctrl log and the log of every AI core, and logs each line that no other
+    tracer claimed, unless it is routine: an <inf> or <dbg> sysctrl line, or an AI core timing
+    line. The runtime reports every text line at the same level, so the line itself decides.
+    It sets no log levels, so it adds no device log traffic of its own. Errors are always shown.
+    Warnings depend on the levels other code sets: sysctrl warnings need AXELERA_SLOG_LEVEL=wrn
+    or more verbose (the default is err), and AI core warnings need --show-device-fps (the device
+    FPS tracer sets the AI cores to wrn).
+    '''
+
+    key = '__device_log__'
+    title = 'Device log'
+    catch_all = True
+
+    _SOURCES = re.compile(r"sysctrl|aicore\d+")
+    _ROUTINE_SYSCTRL = re.compile(r"<(?:inf|dbg)>")
+    _ROUTINE_AICORE = re.compile(
+        r"\[M\] \S+ \d+ cycles"
+        r"|\[B\] Megakernel  ?took \d+ cycles"
+        r"|\[B\] Megakernel executed \(\d+\)"
+        r"|\[B\] Enter supervisor mode"
+    )
+
+    def device_log_sources(self, available):
+        return [s for s in available if self._SOURCES.fullmatch(s)]
+
+    def _is_routine(self, source: str, line: str) -> bool:
+        if not line.strip():
+            return True
+        if source == 'sysctrl':
+            return bool(self._ROUTINE_SYSCTRL.search(line))
+        return bool(self._ROUTINE_AICORE.fullmatch(line.strip()))
+
+    def on_device_log(self, device, level, source, line):
+        if not self._is_routine(source, line):
+            LOG.warning("%s %s: %s", device, source, line)
+        return True
+
+    def get_metrics(self):
+        return []
 
 
 _axr_mappings = {
@@ -793,6 +840,7 @@ _aipu_tracers = {
     _key(CoreTempTracer.key): lambda aipu_cores: _ThreadedTracerAdapter(
         CoreTempTracer(), period=1.0
     ),
+    _key(DeviceLogTracer.key): lambda aipu_cores: DeviceLogTracer(),
     _key(HostTracer.key): lambda aipu_cores: _ThreadedTracerAdapter(
         HostTracer(aipu_cores), period=0.3
     ),
@@ -814,6 +862,8 @@ def create_tracers(
     * `core_temp` - collects the temperature of the board core
     * `cpu_usage` - collects information about the host CPU usage
     * `latency`  - collects metrics about stream latency
+    * `device_log` - logs the errors (and warnings, see DeviceLogTracer) the devices report;
+      it has no metrics
 
     Tracers passed to `create_inference_stream` will be started automatically when the stream is
     started, and periodically queried for their current value which will be shown in the
@@ -903,6 +953,8 @@ def create_tracers_from_args(args: argparse.Namespace) -> List[Tracer]:
         requested.append(_key(End2EndInfRateTracer.key))
     if args.show_latency:
         requested.append(_key(Latency.key))
+    if getattr(args, 'show_device_log', False):
+        requested.append(_key(DeviceLogTracer.key))
     pipe_type = getattr(args, 'pipe', 'gst')
     return create_tracers(*requested, _aipu_cores=args.aipu_cores, pipe_type=pipe_type)
 

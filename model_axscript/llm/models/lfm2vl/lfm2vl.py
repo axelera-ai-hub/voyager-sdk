@@ -58,6 +58,8 @@ Layout of the pieces:
 
 from __future__ import annotations
 
+import dataclasses
+
 from dataclasses import asdict, dataclass, field, replace
 
 import numpy as np
@@ -67,8 +69,8 @@ import torch.nn.functional as F
 
 from ...checkpoint import load_hf_safetensors
 from ...quant import ActivationObserver, QuantLinear, RangeObserver
-from ...quant import quantize_model as _quantize_model
 from ...quant import record_lut_ranges as _record_lut_ranges
+from ...vlm_quant import VlmQuantRecipe, calibrate_and_quantize
 from ..architecture import LLMArchitecture, register_architecture
 from ..dino.reference import DinoBlock, DinoBlockConfig, QuantLayerNorm
 from ..dino.reference import smoothquant_groups as _vision_block_groups
@@ -484,6 +486,9 @@ def to_tower_order(patches: torch.Tensor, cfg: Lfm2VlVisionConfig) -> torch.Tens
     return images[:, index].reshape(rows.shape)
 
 
+# Follows Siglip2VisionEmbeddings.resize_positional_embeddings in Hugging Face transformers
+# (src/transformers/models/siglip2/modeling_siglip2.py), Copyright 2025 The HuggingFace Inc.
+# team, Apache License 2.0. See licenses/LICENSE-transformers.txt.
 def resize_position_embedding(
     cfg: Lfm2VlVisionConfig, position_weight: torch.Tensor
 ) -> torch.Tensor:
@@ -849,8 +854,8 @@ _BLOCK_MAP = {
 #: connector parameter (relative) -> HF name. ``norm`` is the ENCODER's post_layernorm,
 #: which this module owns because the device kernel fuses it with the fold that follows.
 _CONNECTOR_MAP = {
-    "norm.weight": "model.vision_tower.vision_model.post_layernorm.weight",
-    "norm.bias": "model.vision_tower.vision_model.post_layernorm.bias",
+    "norm.weight": "model.vision_tower.post_layernorm.weight",
+    "norm.bias": "model.vision_tower.post_layernorm.bias",
     "linear_fc1.weight": "model.multi_modal_projector.linear_1.weight",
     "fc1_bias": "model.multi_modal_projector.linear_1.bias",
     "linear_fc2.weight": "model.multi_modal_projector.linear_2.weight",
@@ -860,7 +865,9 @@ _CONNECTOR_NORM_MAP = {
     "merged_norm.weight": "model.multi_modal_projector.layer_norm.weight",
     "merged_norm.bias": "model.multi_modal_projector.layer_norm.bias",
 }
-_VISION_PREFIX = "model.vision_tower.vision_model."
+_VISION_PREFIX = "model.vision_tower."
+#: Raw checkpoints retain this level; Transformers 5 removes it during from_pretrained.
+_DISK_VISION_PREFIX = "model.vision_tower.vision_model."
 
 
 @torch.no_grad()
@@ -874,6 +881,9 @@ def load_hf_weights(model: Lfm2VlForConditionalGeneration, state: dict) -> None:
     """
     cfg = model.config
     vision = cfg.vision
+    state = {
+        key.replace(_DISK_VISION_PREFIX, _VISION_PREFIX, 1): value for key, value in state.items()
+    }
 
     def get(name: str) -> torch.Tensor:
         try:
@@ -950,18 +960,36 @@ def smoothquant_groups(model: Lfm2VlForConditionalGeneration) -> list[list[Quant
 
 
 def quantize_model(model, calibration, *, smooth_alpha=0.8, qk_alpha=0.5) -> None:
-    """Calibrate + enable W8A8 over the whole VLM in one pass.
-
-    One joint pass matters here: the decoder's activation scales must see the image
-    embeddings the vision tower actually produces, not text-only statistics.
-    """
-    _quantize_model(
+    """Calibrate + enable W8A8 over the whole VLM through the shared step
+    (`vlm_quant.calibrate_and_quantize`) with this family's `QUANT_RECIPE`; ``smooth_alpha`` /
+    ``qk_alpha`` None turn that smoothing off. The LUT ranges are the caller's to record."""
+    calibrate_and_quantize(
         model,
         calibration,
-        groups=smoothquant_groups(model),
-        smooth_alpha=smooth_alpha,
-        qk_alpha=qk_alpha,
+        dataclasses.replace(QUANT_RECIPE, smooth_alpha=smooth_alpha, qk_alpha=qk_alpha),
+        luts=None,
     )
+
+
+#: How this family quantizes, for the shared `vlm_quant.calibrate_and_quantize` step.
+#:
+#: Percentile clipping of the VISION tower's affine activation observers, the ViT fix DINOv2's
+#: loader already ships (models/dino/model.py): SigLIP2's LayerNorm outputs carry heavy
+#: per-channel outliers, and min/max is monotone in sample count, so more calibration data only
+#: widens every scale. Measured on the released towers at 512px: device-vs-torch cosine
+#: 0.9550 -> 0.9612 (450M, 48 samples) and 0.9832 -> 0.9852 (3B, 12 samples); tighter ranges
+#: also give the PWL LUT chains finer resolution (pure-torch LUT error 0.9856 -> 0.9915 on the
+#: 3B). The vision tower ONLY: the same clip on the decoder takes the 450M's logits from cosine
+#: 0.9448 / top-1 0.551 against fp32 to 0.8944 / 0.343. A ViT's activation tails are outliers;
+#: an LM head's tails are the answer.
+QUANT_RECIPE = VlmQuantRecipe(
+    groups=smoothquant_groups,
+    architecture="lfm2vl",
+    calib_method="percentile",
+    percentile=99.99,
+    smooth_alpha=0.8,
+    qk_alpha=0.5,
+)
 
 
 class Lfm2VlArchitecture(LLMArchitecture):

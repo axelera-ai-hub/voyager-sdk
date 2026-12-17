@@ -33,8 +33,10 @@ class TopK(AxOperator):
         self.largest = bool(self.largest)
 
     def __del__(self):
-        if self._tmp_labels is not None and self._tmp_labels.exists():
-            self._tmp_labels.unlink()
+        # __init__ may have raised before _post_init set it
+        tmp_labels = getattr(self, '_tmp_labels', None)
+        if tmp_labels is not None and tmp_labels.exists():
+            tmp_labels.unlink()
 
     def configure_model_and_context_info(
         self,
@@ -167,8 +169,10 @@ class CTCDecoder(AxOperator):
         self._gst_decoder_do_reduce_mean = False  # Default value
 
     def __del__(self):
-        if self._tmp_chars is not None and self._tmp_chars.exists():
-            self._tmp_chars.unlink()
+        # __init__ may have raised before _post_init set it
+        tmp_chars = getattr(self, '_tmp_chars', None)
+        if tmp_chars is not None and tmp_chars.exists():
+            tmp_chars.unlink()
 
     def configure_model_and_context_info(
         self,
@@ -370,11 +374,11 @@ class DecodeEmbeddings(AxOperator):
         context: PipelineContext,
         task_name: str,
         taskn: int,
-        where: str,
         compiled_model_dir: Path | None,
+        task_graph,
     ):
         super().configure_model_and_context_info(
-            model_info, context, task_name, taskn, where, compiled_model_dir
+            model_info, context, task_name, taskn, compiled_model_dir, task_graph
         )
         self._association = context.association or None
 
@@ -471,9 +475,10 @@ class Recognition(AxOperator):
         ):
             self._tmp_embeddings.unlink()
 
-        if self.embeddings_file and hasattr(self.embeddings_file, 'commit'):
-            if self.embeddings_file.commit():
-                LOG.debug(f'Embeddings committed to {self.embeddings_file.path}')
+        embeddings_file = getattr(self, 'embeddings_file', None)
+        if embeddings_file and hasattr(embeddings_file, 'commit'):
+            if embeddings_file.commit():
+                LOG.debug(f'Embeddings committed to {embeddings_file.path}')
 
     def configure_model_and_context_info(
         self,
@@ -776,8 +781,10 @@ class SemanticSegmentation(AxOperator):
             raise ValueError('width and height must both be set, or both unset')
 
     def __del__(self):
-        if self._tmp_labels is not None and self._tmp_labels.exists():
-            self._tmp_labels.unlink()
+        # __init__ may have raised before _post_init set it
+        tmp_labels = getattr(self, '_tmp_labels', None)
+        if tmp_labels is not None and tmp_labels.exists():
+            tmp_labels.unlink()
 
     def configure_model_and_context_info(
         self,
@@ -955,11 +962,11 @@ class GetRawTensor(AxOperator):
         context: PipelineContext,
         task_name: str,
         taskn: int,
-        where: str,
         compiled_model_dir: Path | None,
+        task_graph,
     ):
         super().configure_model_and_context_info(
-            model_info, context, task_name, taskn, where, compiled_model_dir
+            model_info, context, task_name, taskn, compiled_model_dir, task_graph
         )
 
     def build_gst(self, gst: gst_builder.Builder, stream_idx: str):

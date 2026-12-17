@@ -3,13 +3,17 @@
 #include <array>
 #include <axruntime/axruntime.hpp>
 #include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <queue>
 #include <regex>
 #include <string>
+#include <thread>
 #include "AxStreamerUtils.hpp"
+#include "AxTracy.hpp" // [tracy] no-op unless AX_ENABLE_TRACY
 
 using namespace std::string_literals;
 using namespace std::chrono_literals;
@@ -98,6 +102,25 @@ output_name(uint32_t crc, int param_num)
 }
 std::tuple<AxTensorsInterface, AxTensorsInterface> get_shapes_from_model(axrModel *model);
 
+//  Parses mock shapes such as `1x640x480x4,1x224x224x64`: the first tensor is
+//  the input, the rest are the outputs, all with one byte per element.
+std::tuple<AxTensorsInterface, AxTensorsInterface>
+parse_mock_shapes(const std::string &shapes)
+{
+  AxTensorsInterface inputs;
+  AxTensorsInterface outputs;
+  for (auto &&i : Ax::Internal::split(shapes, ',')) {
+    AxTensorInterface tensor{};
+    tensor.bytes = 1;
+    for (auto &&n : Ax::Internal::split(i, 'x')) {
+      tensor.sizes.push_back(std::stoi(std::string{ n }));
+    }
+    auto &dest = inputs.empty() ? inputs : outputs;
+    dest.push_back(tensor);
+  }
+  return { inputs, outputs };
+}
+
 class MockInference : public Ax::BasicInference
 {
   public:
@@ -107,15 +130,7 @@ class MockInference : public Ax::BasicInference
         path_(model),
         frame_duration_(1000000us / std::max(fps, 1))
   {
-    for (auto &&i : Ax::Internal::split(shapes, ',')) {
-      AxTensorInterface tensor{};
-      tensor.bytes = 1;
-      for (auto &&n : Ax::Internal::split(i, 'x')) {
-        tensor.sizes.push_back(std::stoi(std::string{ n }));
-      }
-      auto &dest = inputs_.empty() ? inputs_ : outputs_;
-      dest.push_back(tensor);
-    }
+    std::tie(inputs_, outputs_) = parse_mock_shapes(shapes);
   }
 
   Ax::InferenceParams execute(Ax::InferenceParams p) override
@@ -380,8 +395,19 @@ class RoundRobinExecutor : public Executor
   {
     auto &inq = inqs_[n];
     auto &outq = outqs_[n];
-    while (auto p = inq.wait_one()) {
-      outq.push(instance.execute(std::move(p)));
+    while (auto p = [&] {
+      // [tracy] Why the device row has a hole between two inference calls: this
+      // worker is blocked waiting for the next batch to be dispatched. Without
+      // this zone the gap is unlabelled ON THIS THREAD even though the cause is
+      // visible on the inference thread as "batch assemble".
+      AX_ZONE(WAIT, "[gst][pre] executor idle (wait for dispatch)");
+      return inq.wait_one();
+    }()) {
+      auto result = instance.execute(std::move(p));
+      // [tracy] outq is depth 1, so this blocks when the host has not collected
+      // the previous result yet: the device is ready but the host is behind.
+      AX_ZONE(WAIT, "[gst][post] executor push result (host behind)");
+      outq.push(std::move(result));
     }
   }
   std::vector<Ax::BlockingQueue<Ax::InferenceParams>> inqs_;
@@ -405,15 +431,26 @@ ModelSetup
 setup_model(Ax::Logger &logger, const Ax::InferenceProperties &props)
 {
   ModelSetup setup;
-  setup.context = create_context(logger);
-  setup.model
-      = axr::ptr<axrModel>(axr_load_model(setup.context.get(), props.model.c_str()));
-  if (!setup.model) {
-    throw std::runtime_error("Failed to load model: "s
-                             + axr_last_error_string(AXR_OBJECT(setup.context.get())));
+  const auto opts = parse_options(logger, props.options);
+  //  An empty mock-shapes means the mock reads <mock-load>/shapes.txt, so the
+  //  model still supplies the shapes here.
+  const bool mock_shapes
+      = opts.contains("mock-shapes") && !opts.at("mock-shapes").empty();
+  if (opts.contains("mock-load") && mock_shapes) {
+    //  The mock names every shape, so it needs no model file, device or runtime context.
+    std::tie(setup.input_shapes, setup.output_shapes)
+        = parse_mock_shapes(opts.at("mock-shapes"));
+  } else {
+    setup.context = create_context(logger);
+    setup.model = axr::ptr<axrModel>(
+        axr_load_model(setup.context.get(), props.model.c_str()));
+    if (!setup.model) {
+      throw std::runtime_error("Failed to load model: "s
+                               + axr_last_error_string(AXR_OBJECT(setup.context.get())));
+    }
+    std::tie(setup.input_shapes, setup.output_shapes)
+        = get_shapes_from_model(setup.model.get());
   }
-  std::tie(setup.input_shapes, setup.output_shapes)
-      = get_shapes_from_model(setup.model.get());
 
   const auto num_cores = std::max(props.num_children, 1);
   auto devices = Ax::Internal::split(props.devices, ",");
@@ -448,6 +485,10 @@ class MultiThreadedInference : public Ax::Inference
 
   void init_instances()
   {
+    // [tracy] This thread becomes instance 0 below. Tracy asks for a thread's
+    // name once, when it first sees the thread, so the name comes before the
+    // first zone that model loading emits.
+    name_instance_thread(0);
     for (const auto &[n, subprop] : Ax::Internal::enumerate(subprops_)) {
       logger_(AX_INFO) << "Creating instance " << n << " on device "
                        << subprop.devices << std::endl;
@@ -456,10 +497,27 @@ class MultiThreadedInference : public Ax::Inference
     }
     logger_(AX_INFO) << "Done creating runtime instances" << std::endl;
     for (auto n = size_t{ 1 }; n != instances_.size(); ++n) {
-      jthreads_.emplace_back(
-          [this, n]() { executor_->thread_func(n, *instances_[n]); });
+      jthreads_.emplace_back([this, n]() {
+        name_instance_thread(n);
+        executor_->thread_func(n, *instances_[n]);
+      });
     }
     executor_->thread_func(0, *instances_[0]);
+  }
+
+  // [tracy] One row per runtime instance, below the dispatch row. These rows
+  // hold the runtime's [axr] zones, when the runtime is built with Tracy. Appending avoids the
+  // string operator+ overloads, see tracy_thread_label.
+  // Empty without the option, so the build keeps neither the code nor the label.
+  static void name_instance_thread([[maybe_unused]] size_t n)
+  {
+#if defined(AX_ENABLE_TRACY)
+    std::string name = "[gst] inference ";
+    name += std::to_string(n);
+    // Row 0 of the band is the dispatch thread's.
+    AX_TRACY_THREAD_NAME(name.c_str(),
+        AX_TRACY_THREAD_ORDER_IN_BAND(AX_TRACY_THREAD_ORDER_RUNTIME, n + 1));
+#endif
   }
 
   bool is_low_latency() const override
@@ -513,6 +571,82 @@ class MultiThreadedInference : public Ax::Inference
   std::unique_ptr<Executor> executor_;
 };
 
+// Runs a blocking inference (a mock) behind the async interface, one submission
+// at a time on its own thread, so mocked runs take the same path as real ones.
+class SerialAsyncInference : public Ax::AsyncBasicInference
+{
+  public:
+  SerialAsyncInference(std::unique_ptr<Ax::BasicInference> inference,
+      std::function<void(Ax::InferenceParams, bool)> on_complete, int max_pending)
+      : inference_(std::move(inference)),
+        on_complete_(std::move(on_complete)),
+        capacity_(std::max(1, max_pending))
+  {
+    thread_ = std::jthread([this] { run(); });
+  }
+
+  //  Blocks while the queue is full, so a slow mock pushes back on the source
+  //  as the real executor does.
+  void submit(Ax::InferenceParams params) override
+  {
+    {
+      std::unique_lock lock(mutex_);
+      cv_.wait(lock, [this] { return outstanding_ < capacity_; });
+      queue_.push(std::move(params));
+      ++outstanding_;
+    }
+    cv_.notify_all();
+  }
+
+  void drain() override
+  {
+    std::unique_lock lock(mutex_);
+    cv_.wait(lock, [this] { return outstanding_ == 0; });
+  }
+
+  ~SerialAsyncInference()
+  {
+    {
+      std::lock_guard lock(mutex_);
+      stopping_ = true;
+    }
+    cv_.notify_all();
+    thread_.join();
+  }
+
+  private:
+  void run()
+  {
+    while (true) {
+      Ax::InferenceParams params;
+      {
+        std::unique_lock lock(mutex_);
+        cv_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
+        if (queue_.empty()) {
+          return;
+        }
+        params = Ax::pop_queue(queue_);
+      }
+      on_complete_(inference_->execute(std::move(params)), true);
+      {
+        std::lock_guard lock(mutex_);
+        --outstanding_;
+      }
+      cv_.notify_all();
+    }
+  }
+
+  std::unique_ptr<Ax::BasicInference> inference_;
+  std::function<void(Ax::InferenceParams, bool)> on_complete_;
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::queue<Ax::InferenceParams> queue_;
+  size_t outstanding_ = 0;
+  size_t capacity_;
+  bool stopping_ = false;
+  std::jthread thread_;
+};
+
 // Fully-pipelined async_mode implementation. Unlike MultiThreadedInference,
 // there are no dedicated worker threads: dispatch() submits directly to one
 // of the per-device AsyncAxRuntimeInference instances, which returns without
@@ -532,30 +666,24 @@ class AsyncPipelinedInference : public Ax::Inference
     input_shapes_ = std::move(setup.input_shapes);
     output_shapes_ = std::move(setup.output_shapes);
 
-    // async_mode only supports single-frame-per-invocation (batch size 1)
-    // models: a batched model forces this class's is_low_latency()==true
-    // through AxInferenceNet's assert(batch_size==1), which is compiled out
-    // in release builds. Checking it here, independent of any Python-side
-    // gate, turns that into a clear, always-enabled error instead of silent
-    // undefined behavior if async_mode is ever requested for a batched model
-    // (e.g. via a hand-built properties string, bypassing the normal pipeline).
-    if (input_shapes_.front().sizes.front() != 1) {
-      throw std::runtime_error(
-          "async_mode does not support batched models (batch_size="s
-          + std::to_string(input_shapes_.front().sizes.front()) + ")");
-    }
-
     for (auto &subprop : setup.subprops) {
       // This class always behaves as low-latency (see is_low_latency() above),
       // so double buffering is never needed here; force it off regardless of
       // what the caller passed, so the async pipeline's behavior doesn't
-      // depend on whether --low-latency happened to also be given (batch
-      // size 1 alone is enough to select this class).
+      // depend on whether --low-latency happened to also be given.
       subprop.double_buffer = false;
-      instances_.push_back(create_async_axruntime_inference(logger_, context_.get(),
-          model_.get(), subprop, [this](Ax::InferenceParams p, bool ok) {
-            on_complete(std::move(p), ok);
-          }));
+      auto done = [this](Ax::InferenceParams p, bool ok) {
+        on_complete(std::move(p), ok);
+      };
+      const auto opts = parse_options(logger_, subprop.options);
+      if (opts.contains("mock-load") || opts.contains("mock-save")) {
+        instances_.push_back(std::make_unique<SerialAsyncInference>(
+            create_single_inference(logger_, context_.get(), model_.get(), subprop),
+            done, subprop.max_pending));
+      } else {
+        instances_.push_back(create_async_axruntime_inference(
+            logger_, context_.get(), model_.get(), subprop, done));
+      }
     }
     logger_(AX_INFO) << "Done creating async runtime instances" << std::endl;
   }
@@ -621,19 +749,16 @@ class AsyncPipelinedInference : public Ax::Inference
 };
 } // namespace
 
-bool
-Ax::should_use_async_pipeline(const InferenceReadyCallback &callback,
-    const AxTensorsInterface &input_shapes)
-{
-  return callback && input_shapes.front().sizes.front() == 1;
-}
-
 std::unique_ptr<Ax::Inference>
 Ax::create_inference(Ax::Logger &logger, const InferenceProperties &props,
     InferenceReadyCallback callback)
 {
   auto setup = setup_model(logger, props);
-  if (should_use_async_pipeline(callback, setup.input_shapes)) {
+  //  axruntime's level-zero target runs async_mode on an executor that refuses
+  //  batched models, so there they stay on the blocking executor.
+  const bool level_zero_batched = Ax::get_env("AXR_TARGET", "") == "v1"
+                                  && setup.input_shapes.front().sizes.front() != 1;
+  if (callback && !level_zero_batched) {
     return std::make_unique<AsyncPipelinedInference>(logger, std::move(setup), callback);
   }
   return std::make_unique<MultiThreadedInference>(logger, std::move(setup), callback);

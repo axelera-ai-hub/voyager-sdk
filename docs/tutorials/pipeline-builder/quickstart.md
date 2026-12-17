@@ -3,12 +3,7 @@ title: "Pipeline Builder Quickstart"
 ---
 # Pipeline Builder Quickstart
 
-> [!NOTE]
-> **Beta.** The Pipeline Builder is in beta: the concepts are in place and many
-> models already reach their target performance. See
-> [Pipeline Builder](../../reference/pipeline-builder/README.md) for what beta means for your project.
-
-The Voyager SDK Pipeline Builder runs ML pipelines on the Axelera Metis AIPU.
+The Voyager SDK Pipeline Builder runs ML pipelines on Axelera AI devices.
 Two steps: compile your model to a `.axm` file, then build a pipeline
 around it. Pre- and postprocessing run as C/C++ operators dispatched
 across the AIPU and host; you compose them in Python without managing
@@ -128,6 +123,49 @@ Two things in the runtime snippet then change:
 
 `class_id_type` is optional. Omit it and `det.class_id` is a plain int,
 which is fine if you only need IDs or will look up names yourself.
+
+## Make It Fast
+
+The loop above runs one image at a time on your thread, so the device waits while
+the host prepares each frame and decodes its result. Two calls change that:
+
+```python
+from axelera.runtime import op
+
+pipeline = op.seq(
+    op.color_convert("RGB"),  # a video frame carries its own color format
+    op.letterbox(640, 640),
+    op.to_tensor(),
+    op.load("yolo11n_axelera_model/yolo11n.axm"),
+    op.decode_detections(algo="yolov8", num_classes=80),
+    op.nms(),
+    op.to_image_space(),
+    op.ax_detection(class_id_type=op.CocoClasses),
+).optimized()
+
+for frame, detections in pipeline.stream("clip.mp4"):
+    print(len(detections), "objects")
+```
+
+`.optimized()` returns a new pipeline in which adjacent operators are fused into
+fewer native steps. For example, the letterbox and the tensor conversion run inside
+the model call, and for a model whose metadata offers one (an Ultralytics export
+does), the decode and NMS run in a native postamble kernel. The original pipeline is
+not changed. A fused resize can give slightly different pixels than the separate
+operators ([Pipeline Form vs Step-by-Step](../../reference/pipeline-builder/pipeline-overview.md#pipeline-form-vs-step-by-step)
+gives the bounds), so tune score thresholds on the pipeline you deploy.
+
+`stream(source)` opens the video (a file, a directory of images, a camera or a stream
+URL) and keeps several frames in flight across the AIPU cores, four per core by
+default. It yields `(frame, result)` pairs in source order. `max_in_flight=` sets the
+window. Each frame from a video source is an `Image` that knows its color format,
+which is why `op.color_convert("RGB")` here has no `src=`.
+
+On one Metis device with a YOLOv8n export and a 480p video, the per-image loop took
+23.10 ms per frame, and `.optimized()` with `stream()` took 3.62 ms, 6.4 times
+faster. [Read a Pipeline on a Tracy Timeline](tracy-timeline.md) shows where that
+time goes. [Running a Pipeline](../../reference/pipeline-builder/pipeline-overview.md#running-a-pipeline)
+covers `stream()`, `batch()` and video sources in full.
 
 ## `.axm` vs `.axe`
 

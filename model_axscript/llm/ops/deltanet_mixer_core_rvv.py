@@ -22,16 +22,19 @@ deltanet_l2norm_rvv.c / deltanet_gated_rmsnorm_rvv.c for the two norms'.
 from axelera.compiler.alto import script as A
 import axelera.compiler.alto.axol as axol
 from axelera.compiler.alto.axol import intrinsic_registry
+from axelera.compiler.alto.axol.core.matmul._common import shards
 from axelera.compiler.alto.axol.intrinsic_registry import FunctionArgument, FunctionArgumentType
+from axelera.compiler.alto.compiler.device import PWORD
 from axelera.compiler.alto.compiler.dtypes import MetisTypes
 from axelera.compiler.alto.compiler.op_registry import Arg, BufferInfo, ScriptOp, register_op
 from axelera.config import HardwareGeneration
 import numpy as np
 from tvm import tir
 
-from ._rvv import kernel_source, sigmoid, to_scalar
+from ._rvv import core_ids, kernel_source, shard_bands, sigmoid, to_scalar, unique_id
 
 _INTRINSIC_NAME = "rvv_deltanet_mixer_core"
+_CALL_HEADS = 2  # per RVV call: its D$ eviction against the state DMA it overlaps
 
 intrinsic_registry.set(
     name=_INTRINSIC_NAME,
@@ -54,6 +57,8 @@ intrinsic_registry.set(
         FunctionArgument(name="k_scale", type=FunctionArgumentType.UINT64),
         FunctionArgument(name="l2norm_eps", type=FunctionArgumentType.UINT64),
         FunctionArgument(name="gnorm_eps", type=FunctionArgumentType.UINT64),
+        FunctionArgument(name="gate_lo", type=FunctionArgumentType.UINT64),
+        FunctionArgument(name="head", type=FunctionArgumentType.UINT64),
     ],
     implementation=kernel_source("deltanet_mixer_core_rvv"),
 )
@@ -63,6 +68,95 @@ def _float_bits(value: float) -> int:
     import struct
 
     return struct.unpack("<I", struct.pack("<f", float(value)))[0]
+
+
+def max_band(heads: int, cores) -> int:
+    """The most of ``heads`` one of ``cores`` gets, as the ops shard them."""
+    ids = core_ids(cores)
+    return max(hi - lo for _, lo, hi in shards(heads, ids)) if ids else heads
+
+
+def head_rows(buf, h, n=1):
+    """Rows [h, h + n): row tiles slice DMAs only; an extern gets the whole buffer."""
+    return buf.tile(tir.Ramp(h, 1, n), dim=0)
+
+
+def mixer_buffers(band: int, dk: int, dv: int) -> dict:
+    """One core's L1 staging for ``band`` heads (the state in parts of _CALL_HEADS)."""
+    l1 = {n: A.alloc_buffer((band, dk), "float32", scope=A.L1) for n in ("q", "k", "qn", "kn")}
+    l1.update(
+        {n: A.alloc_buffer((band, dv), "float32", scope=A.L1) for n in ("v", "z", "ot", "out")}
+    )
+    l1["gates"] = [A.alloc_buffer((1, PWORD), "float32", scope=A.L1) for _ in range(4)]
+    l1["gnorm"] = A.alloc_buffer((1, dv), "float32", scope=A.L1)
+    l1["parts"] = [(h, min(_CALL_HEADS, band - h)) for h in range(0, band, _CALL_HEADS)]
+    l1["state"] = [A.alloc_buffer((n, dk, dv), "float32", scope=A.L1) for _, n in l1["parts"]]
+    return l1
+
+
+def emit_mixer(
+    op, core, lo: int, l1: dict, small, state_s, out_rows, sid, front=None, state_d=None
+) -> None:
+    """Heads [lo, lo + band) on ``core``, channel 0 only; ``state_s=None`` steps ``l1``'s state."""
+    state_d = state_s if state_d is None else state_d
+    for i, (src, dst) in enumerate(small):
+        axol.atomic.copy(src, output=dst, channel=0, id=sid("in", i), core=core)
+    parts = l1["parts"]
+
+    def load(j):
+        if state_s is not None and j < len(parts):
+            h, n = parts[j]
+            axol.atomic.copy(
+                head_rows(state_s, lo + h, n),
+                output=l1["state"][j],
+                channel=0,
+                id=sid("s", j),
+                core=core,
+            )
+
+    load(0)
+    for i in range(len(small)):
+        A.waits(sid("in", i))
+    if front is not None:
+        front()
+    for j, (h, n) in enumerate(parts):
+        if j >= 2:
+            A.waits(sid("o", j - 2))
+        if state_s is not None:
+            A.waits(sid("s", j))
+        load(j + 1)
+        with A.Invoke(core=core):
+            A.extern(
+                _INTRINSIC_NAME,
+                l1["q"],
+                l1["k"],
+                l1["v"],
+                *l1["gates"],
+                l1["z"],
+                l1["gnorm"],
+                l1["state"][j],
+                l1["qn"],
+                l1["kn"],
+                l1["ot"],
+                l1["out"],
+                _float_bits(op.q_scale),
+                _float_bits(op.k_scale),
+                _float_bits(op.q_eps),
+                _float_bits(op.gnorm_eps),
+                lo + h,
+                h,
+            )
+        axol.atomic.copy(
+            l1["state"][j],
+            output=head_rows(state_d, lo + h, n),
+            channel=0,
+            id=sid("o", j),
+            core=core,
+        )
+    for j in range(max(len(parts) - 2, 0), len(parts)):
+        A.waits(sid("o", j))
+    if out_rows is not None:
+        axol.atomic.copy(l1["out"], output=out_rows, core=core)
 
 
 class DeltaNetMixerCoreRvv(ScriptOp):
@@ -120,8 +214,6 @@ class DeltaNetMixerCoreRvv(ScriptOp):
     )
 
     def validate(self) -> None:
-        from axelera.compiler.alto.compiler.device import PWORD
-
         q_shape = tuple(int(s) for s in self.q.shape)
         if len(q_shape) != 2:
             raise ValueError(f"q must be (bh, blocks) lane-packed, got {q_shape}")
@@ -151,16 +243,15 @@ class DeltaNetMixerCoreRvv(ScriptOp):
             )
         if not 0 < int(self.num_heads) <= min(bh, PWORD):
             raise ValueError(f"num_heads must be in [1, {min(bh, PWORD)}], got {self.num_heads}")
-        # state + qn/kn/ot scratch, all staged in L1 for the whole call (see deltanet_step_rvv).
-        l1_bytes = (bh * dk * dv + bh * (2 * dk + 2 * dv) + 4 * bh * dv) * 4
+        # state + qn/kn/ot scratch, staged in L1 for the whole call, per core's band of heads.
+        band = max_band(bh, self.cores)
+        l1_bytes = (band * dk * dv + band * (2 * dk + 2 * dv) + 4 * band * dv) * 4
         if l1_bytes > 3 * 1024 * 1024:
             raise ValueError(
-                f"bh={bh} dk={dk} dv={dv} needs {l1_bytes / 2**20:.1f} MB of L1; too large"
+                f"bh={bh} (band={band}) dk={dk} dv={dv} needs {l1_bytes / 2**20:.1f} MB of L1"
             )
 
     def _dims(self) -> tuple[int, int]:
-        from axelera.compiler.alto.compiler.device import PWORD
-
         return int(self.q.shape[1]) * PWORD, int(self.v.shape[1]) * PWORD
 
     def infer_outputs(self) -> dict[str, BufferInfo]:
@@ -173,46 +264,10 @@ class DeltaNetMixerCoreRvv(ScriptOp):
         }
 
     def implementation(self) -> None:
-        from axelera.compiler.alto.axol.core.matmul._common import shards
+        shard_bands(self.cores, int(self.q.shape[0]), self.core, self._emit_heads)
 
-        bh = int(self.q.shape[0])
-        if self.cores is None:
-            core_ids = ()
-        else:
-            try:
-                core_ids = tuple(int(c) for c in self.cores)
-            except TypeError:
-                core_ids = tuple(range(int(self.cores)))
-
-        # The gate transpose is whole-bh and identical for every core -- compute it ONCE,
-        # here, rather than redundantly inside each core's own band (see
-        # deltanet_step_rvv.py's identical per_head, which redoes this per core).
-        def per_head(word):
-            from axelera.compiler.alto.compiler.device import PWORD
-
-            rows = axol.atomic.vector_transpose(
-                axol.atomic.repeat(axol.atomic.reshape(word, shape=(1, 1)), (PWORD, 1)), 0, 1
-            )
-            return axol.atomic.copy(rows[0:bh, :])
-
-        gates = [per_head(getattr(self, n)) for n in ("a", "b", "pos_a", "dt_bias")]
-
-        if len(core_ids) <= 1:
-            self._emit_heads(0, bh, self.core, gates)
-            return
-
-        partitions = list(shards(bh, core_ids))
-        participants = [c for c, _, _ in partitions]
-        for core, lo, hi in partitions:
-            with A.AICore(core=core):
-                A.barrier(*participants)
-                self._emit_heads(lo, hi, core, gates)
-                A.barrier(*participants)
-
-    def _emit_heads(self, lo: int, hi: int, core, gates) -> None:
+    def _emit_heads(self, lo: int, hi: int, core) -> None:
         """Emit the fused computation for heads [lo, hi) on ``core``."""
-        from axelera.compiler.alto.compiler.device import PWORD
-
         bh = int(self.q.shape[0])
         dk, dv = self._dims()
 
@@ -222,60 +277,26 @@ class DeltaNetMixerCoreRvv(ScriptOp):
         z_s = A.unpack(self.z, (bh, dv))
         state_s = A.unpack(self.state, (bh, dk, dv))
         out_s = A.unpack(self.output, (bh, dv))
-        gates_s = [A.unpack(g, (bh, PWORD)) for g in gates]
+        # The per-head gates stay lane-packed; the kernel reads lane gate_lo + h.
+        gates_s = [A.unpack(getattr(self, n), (1, PWORD)) for n in ("a", "b", "pos_a", "dt_bias")]
         gnorm_weight_s = A.unpack(self.gnorm_weight, (1, dv))
 
         band = hi - lo
-        l1_q = A.alloc_buffer((band, dk), "float32", scope=A.L1)
-        l1_k = A.alloc_buffer((band, dk), "float32", scope=A.L1)
-        l1_v = A.alloc_buffer((band, dv), "float32", scope=A.L1)
-        l1_z = A.alloc_buffer((band, dv), "float32", scope=A.L1)
-        l1_state = A.alloc_buffer((band, dk, dv), "float32", scope=A.L1)
-        l1_qn = A.alloc_buffer((band, dk), "float32", scope=A.L1)
-        l1_kn = A.alloc_buffer((band, dk), "float32", scope=A.L1)
-        l1_ot = A.alloc_buffer((band, dv), "float32", scope=A.L1)
-        l1_out = A.alloc_buffer((band, dv), "float32", scope=A.L1)
-        l1_gates = [A.alloc_buffer((band, PWORD), "float32", scope=A.L1) for _ in gates_s]
-        l1_gnorm_weight = A.alloc_buffer((1, dv), "float32", scope=A.L1)
-        axol.atomic.copy(gnorm_weight_s, output=l1_gnorm_weight)
+        uid = unique_id()
 
-        # See deltanet_step_rvv.py: A.tiles(lo, hi)'s Ramp is always 0-based, so tile the
-        # band 0-based and shift the Ramp by lo before applying it to full-width sources.
-        with A.tiles(band) as head_tile:
-            src_tile = tir.Ramp(head_tile.base + lo, head_tile.stride, head_tile.lanes)
+        def sid(*parts):
+            return "_".join(map(str, ("dnmix", uid, core, *parts)))
 
-            def tiled_src(buf):
-                return buf.tile(src_tile, dim=0)
-
-            def tiled(buf):
-                return buf.tile(head_tile, dim=0)
-
-            for src, dst in zip(
-                (*gates_s, q_s, k_s, v_s, z_s, state_s),
-                (*l1_gates, l1_q, l1_k, l1_v, l1_z, l1_state),
-            ):
-                axol.atomic.copy(tiled_src(src), output=tiled(dst))
-            with A.Invoke(core=core):
-                A.extern(
-                    _INTRINSIC_NAME,
-                    tiled(l1_q),
-                    tiled(l1_k),
-                    tiled(l1_v),
-                    *[tiled(g) for g in l1_gates],
-                    tiled(l1_z),
-                    l1_gnorm_weight,
-                    tiled(l1_state),
-                    tiled(l1_qn),
-                    tiled(l1_kn),
-                    tiled(l1_ot),
-                    tiled(l1_out),
-                    _float_bits(self.q_scale),
-                    _float_bits(self.k_scale),
-                    _float_bits(self.q_eps),
-                    _float_bits(self.gnorm_eps),
-                )
-            axol.atomic.copy(tiled(l1_out), output=tiled_src(out_s))
-            axol.atomic.copy(tiled(l1_state), output=tiled_src(state_s))
+        l1 = mixer_buffers(band, dk, dv)
+        small = [
+            (gnorm_weight_s, l1["gnorm"]),
+            *zip(gates_s, l1["gates"]),
+            *(
+                (head_rows(src, lo, band), l1[n])
+                for src, n in zip((q_s, k_s, v_s, z_s), ("q", "k", "v", "z"))
+            ),
+        ]
+        emit_mixer(self, core, lo, l1, small, state_s, head_rows(out_s, lo, band), sid)
 
     def emulate(self) -> None:  # type: ignore[override]
         q = to_scalar(self.q).astype(np.float32)
@@ -293,28 +314,47 @@ class DeltaNetMixerCoreRvv(ScriptOp):
         # The scalar Args arrive as TVM FloatImm under interpret(), not Python floats,
         # and numpy ufuncs reject them ("FloatImm has no attribute sqrt"). Coerce once
         # here so the op is usable in host-side interpret() validation, not just on device.
-        q_scale = float(self.q_scale)
-        k_scale = float(self.k_scale)
-        q_eps = float(self.q_eps)
-        gnorm_eps = float(self.gnorm_eps)
+        n = int(self.num_heads)
+        out[:n] = reference(
+            q[:n],
+            k[:n],
+            v[:n],
+            z[:n],
+            gnorm_weight,
+            a,
+            b,
+            pos_a,
+            dt_bias,
+            state[:n],
+            float(self.q_scale),
+            float(self.k_scale),
+            float(self.q_eps),
+            float(self.gnorm_eps),
+        )
 
-        x = a + dt_bias
-        softplus = np.log1p(np.exp(-np.abs(x))) + np.maximum(x, 0.0)
-        alpha = np.exp(-pos_a * softplus)
-        beta = sigmoid(b)
 
-        for h in range(int(self.num_heads)):
-            qn = q[h] * q_scale / np.sqrt((q[h] * q[h]).sum() + q_eps)
-            kn = k[h] * k_scale / np.sqrt((k[h] * k[h]).sum() + q_eps)
+def reference(
+    q, k, v, z, gnorm_weight, a, b, pos_a, dt_bias, state, q_scale, k_scale, q_eps, gnorm_eps
+) -> np.ndarray:
+    """The mixer's numpy mirror over ``len(state)`` heads; updates ``state`` in place."""
+    x = a + dt_bias
+    softplus = np.log1p(np.exp(-np.abs(x))) + np.maximum(x, 0.0)
+    alpha = np.exp(-pos_a * softplus)
+    beta = sigmoid(b)
+    out = np.zeros((len(state), v.shape[-1]), np.float32)
+    for h in range(len(state)):
+        qn = q[h] * q_scale / np.sqrt((q[h] * q[h]).sum() + q_eps)
+        kn = k[h] * k_scale / np.sqrt((k[h] * k[h]).sum() + q_eps)
 
-            s = state[h].astype(np.float32)
-            vnew = beta[h] * (v[h] - alpha[h] * (kn @ s))
-            ot = alpha[h] * (qn @ s) + (qn @ kn) * vnew
-            state[h] = alpha[h] * s + np.outer(kn, vnew)
+        s = state[h].astype(np.float32)
+        vnew = beta[h] * (v[h] - alpha[h] * (kn @ s))
+        ot = alpha[h] * (qn @ s) + (qn @ kn) * vnew
+        state[h] = alpha[h] * s + np.outer(kn, vnew)
 
-            gscale = 1.0 / np.sqrt((ot * ot).mean() + gnorm_eps)
-            silu = z[h] * sigmoid(z[h])
-            out[h] = gnorm_weight * ot * gscale * silu
+        gscale = 1.0 / np.sqrt((ot * ot).mean() + gnorm_eps)
+        silu = z[h] * sigmoid(z[h])
+        out[h] = gnorm_weight * ot * gscale * silu
+    return out
 
 
 deltanet_mixer_core_rvv = register_op(

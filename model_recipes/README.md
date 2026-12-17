@@ -2,9 +2,12 @@
 
 Model recipes are standalone Python scripts for selected Model Zoo models. They
 show how to compile a model with either backend (the established `axrelay`
-path, or the newer AxMO + graph-compiler `axgraph` path), and how to wire the
+path, or the newer torchao + graph-compiler `axgraph` path), and how to wire the
 compiled artifact into a high-efficiency end-to-end pipeline in just a few
 lines with Pipeline Builder.
+
+> **Beta.** `axelera-zoo` 0.9.0 is a beta release. The `axzoo` commands, the model
+> configs and the generated recipes can still change in a later release.
 
 A recipe never needs `axelera-zoo`. Everything the catalog knew about the
 model, the compiler configuration, the weight URL and checksum, and the
@@ -14,13 +17,70 @@ picture:
 
 | Command | Requires |
 |---|---|
-| `python yolov8n_coco_axrelay.py` | `axelera-compiler` |
+| `python yolov8n_coco_axrelay.py --build` | `axelera-compiler` |
 | `python yolov8n_coco_axrelay.py --run <input>` | `axelera-runtime` |
 | `python yolov8n_coco_axrelay.py --benchmark <input>` | `axelera-runtime` |
-| `python yolov8n_coco_axrelay.py --eval` | `axelera-zoo[eval]` |
+| `python yolov8n_coco_axrelay.py --eval` | `axelera-evalsuite`, `axelera-runtime` |
 
-Only `--eval` needs the zoo, because the evaluators, the datasets and the
-ground truth live there. Without it installed, `--eval` stops and names the
+`--run`, `--benchmark` and `--eval` load the `.axm` the last build wrote. The
+build leaves `<model>.axm.stamp.json` beside it, stating what it was built from:
+the recipe file, `shared/assets.py` and `shared/passes/`, the `AXZOO_*` build
+settings, the content of the source weight `load_source()` returns (and of each
+external data file an ONNX source names, beside the path the compile reads), the
+content of any quantized model an axgraph
+build resumes from, the versions of `axelera-compiler`, `axelera-graph-compiler`,
+`axelera-axol`, `axelera-codegen`, `torch` and `torchao`, and the content of the
+`.axm` itself. A file is stamped only when the build reads it: an axgraph build
+that resumes from a quantized model (`--mode compile`, or `AXZOO_QUANTIZED_MODEL`)
+never reads the source weight, so it is neither fetched nor checked then. While
+all of these match, the verb reuses the build and says so. When one differs, or
+there is no build yet, it compiles first, which needs the compiler this recipe
+builds with (`axelera-compiler` for axrelay, `axelera-graph-compiler` for
+axgraph), and prints what changed. `--build` always compiles, and `--axm <path>`
+runs a file as it is. A verb of an axgraph recipe refuses
+`AXZOO_BUILD_MODE=quantize`, which writes a quantized model where the `.axm` goes.
+
+The stamp also keeps each file's size and modification time, so a check reads
+only a file whose size or time changed: a run with nothing changed reads no weight
+and no archive, and does not call `load_source()` (whose fetch checks the md5 of
+the whole cached weight) while the recipe and the `AXZOO_*` settings are as
+stamped. A copy to another machine gets new times, so it is read once and still
+matches by content.
+
+The stamp does not see these, so pass `--build` after changing one:
+
+- an editable compiler checkout, which keeps one version string across commits;
+- onnxruntime;
+- the axelera-rt preprocess that calibration runs through;
+- the calibration device (CUDA or CPU, and CUDA_VISIBLE_DEVICES);
+- the images inside a CALIBRATION_DIR (only its path is part of the recipe);
+- external data on ONNX Constant-node or subgraph tensors (only main-graph
+  initializers are stamped);
+- the unpinned packages a compile pulls in (axelera-tvm, axelera-qtoolsv2, onnx,
+  onnxscript and the like);
+- compiler environment variables (AXELERA_*), which can change the compiled
+  output;
+- two builds of one recipe at once into one output path, which race on the
+  archive and its stamp;
+- a recipe with no source and no eval leg, which rebuilds on every run;
+- the AXZOO_* settings, stamped for every backend, so one the backend ignores
+  can cost a rebuild;
+- a file whose mtime is in the future, which is hashed on every run;
+- axzoo build, which writes no stamp, so the first verb on its .axm builds
+  again.
+
+An `.axm` made by `axzoo build` runs as it is with `--axm <path>`. The stamp
+records the inputs as they were when the build started, so an input saved while
+a build runs makes the next run rebuild. On a machine where the compiler this
+recipe builds with cannot be imported, which cannot rebuild, only the `.axm` is
+checked against the stamp: no input is read, and the verb says the build was not
+checked against its inputs and that `--build` needs that compiler. An `.axm`
+with no stamp, or one its stamp does not describe, is refused there with a
+message naming `--axm <path>`.
+
+Only `--eval` needs more, and what it needs is the evaluation suite, not the
+zoo: the evaluators, the datasets and the ground truth live in
+`axelera-evalsuite`. Without it installed, `--eval` stops and names the
 package rather than failing on an import; every other command is unaffected.
 If you score the pipeline in your own eval harness, you never install it.
 Downloading the weights the recipe names is a cached fetch with a checksum,
@@ -32,12 +92,6 @@ them. The command line, the weight download and the accuracy legs live in
 So a recipe reads as this model: its preprocess, its pipelines, and the
 compiler call that builds it.
 
-The LLM recipes under [`llm/`](llm/) are the exception: a decoder's build,
-prompt handling and eval have little in common with a vision pipeline, so each
-carries its own command line and imports no `shared/`. Nothing below about
-copying that directory applies to them, and `axzoo fork --script` writes none
-beside one.
-
 ## Measure accuracy
 
 `--eval` scores one leg and prints its metrics:
@@ -45,7 +99,7 @@ beside one.
 ```
 $ python detection/yolov8n_coco_axrelay.py --eval
 Evaluating COCO (aipu): 5000 samples
-yolov8n-coco COCO/val on aipu (preprocess: none): mAP_box=<value>, mAP50_box=<value>, ...
+yolov8n-coco COCO/val on aipu (preprocess: auto): mAP_box=<value>, mAP50_box=<value>, ...
 key metric: mAP_box
 ```
 
@@ -58,7 +112,7 @@ decode tail, dataset and evaluator.
 ```
 $ python detection/yolov8n_coco_axrelay.py --eval --engine host
 Evaluating COCO (host): 5000 samples
-yolov8n-coco COCO/val on host (preprocess: none): mAP_box=<value>, ...
+yolov8n-coco COCO/val on host (preprocess: auto): mAP_box=<value>, ...
 ```
 
 The difference between the two is what deployment cost, and nothing else. Each
@@ -68,16 +122,15 @@ before you build. Add `--frames N` for a quick check, remembering that a split
 stored in class order is truncated rather than sampled, and `--data-root DIR`
 to point at your own copy of the dataset.
 
-`preprocess:` on those lines is the second axis of the number. `--run` and
-`--benchmark` fuse the preprocess by default (`--optimize auto`), which replaces
-the declared resize with an OpenCL or SIMD kernel; `--eval` does not, because
-that kernel moves pixels and can move the metric, so the reported figure is the
-op sequence this file declares. To score what you deploy instead, name the
-policy:
+`preprocess:` on those lines is the second axis of the number. `--run`,
+`--benchmark` and `--eval` all fuse the preprocess by default (`--optimize auto`),
+which replaces the declared resize with an OpenCL or SIMD kernel, so the reported
+figure is what you deploy. That kernel moves pixels and can move the metric. To
+score the op sequence this file declares instead, name the policy:
 
 ```
-$ python detection/yolov8n_coco_axrelay.py --eval --optimize auto
-yolov8n-coco COCO/val on aipu (preprocess: auto): mAP_box=<value>, ...
+$ python detection/yolov8n_coco_axrelay.py --eval --optimize none
+yolov8n-coco COCO/val on aipu (preprocess: none): mAP_box=<value>, ...
 ```
 
 Both figures are valid and they are not the same measurement, which is why the
@@ -92,20 +145,22 @@ $ axzoo eval yolov8n-coco --engine aipu
 ```
 
 Both front doors call the same evaluator on the same dataset through the same
-pipeline, so their numbers are comparable with each other and with the ones in
-the Model Zoo's published accuracy data.
+pipeline, so their numbers are comparable with each other. The Model Zoo's
+published accuracy data was taken with `--optimize none`; pass it to compare
+against those numbers.
 
 The Model Zoo remains the source of truth for supported models, benchmark
-numbers and accuracy data. Existing YAML model definitions remain supported.
-Pipeline Builder is Beta in this release. Its concepts are all in place, and
-compared with a YAML pipeline it is more modular, more flexible and easier to
-scale. It already performs well on many models; some still have significant
-room to improve, and that work is planned for the 2.0 release. If you already
-have a production pipeline on an existing YAML Model Zoo model, there is no
-need to move it: the YAML/GStreamer flow remains the most performant path for
-those models today. If you need a model only available through `axgraph` (ViT
-classifiers, DINOv2 segmentation), start on Pipeline Builder now: it is the
-only runnable path for those models today.
+numbers and accuracy data. The YAML pipeline flow (`deploy.py`, `inference.py`,
+YAML network files and `InferenceStream`) is deprecated. Build new
+applications with a recipe and the Pipeline Builder, and move an existing YAML
+pipeline to them: see
+[Moving from YAML pipelines](../docs/reference/pipeline-builder/README.md#moving-from-yaml-pipelines).
+Batched builds are not available in the Pipeline Builder yet, so a model that
+the YAML flow runs as a batch-2 or batch-4 build runs slower on it. Many
+classifiers and some detectors are built that way: their network YAML sets
+`max_compiler_cores` above 1.
+Models that are only available through `axgraph` (ViT classifiers, DINOv2
+segmentation) run only on the Pipeline Builder.
 
 Recipe coverage is expanding: every model currently released only as a YAML
 definition is on track to get a recipe here too, so "selected" above will
@@ -143,18 +198,18 @@ pipeline.
 6. Run the recipe directly:
 
    ```bash
-   python my_model_axrelay.py
+   python my_model_axrelay.py --build
    python my_model_axrelay.py --benchmark input.mp4
    ```
 
-The `--run`/`--benchmark` path uses the recipe's Pipeline Builder graph. Treat
-it as a correctness sanity check, not a reproduction of published Model Zoo
-performance numbers (see above for the production-throughput picture, and the
-[custom weights tutorial](../docs/tutorials/custom-weights.md) for an
-existing `axrelay` production pipeline). The numbers `--benchmark` reports
-are real, though: they show where Pipeline Builder currently stands, and
-will become the published Model Zoo numbers once it reaches target
-performance.
+The `--run`/`--benchmark` path uses the recipe's Pipeline Builder graph, the
+pipeline you build your application on. The published Model Zoo performance
+numbers were measured with the YAML pipeline flow, so `--benchmark` does not
+reproduce them exactly.
+
+A semantic-segmentation recipe ends its Pipeline Builder graph at the class
+map, as every other task ends at its result, so `--run` shows the segmentation
+and `--eval` scores that same class map.
 
 ### Generate an editable recipe with `axzoo fork`
 
@@ -189,18 +244,21 @@ Each recipe follows the same broad structure:
 | --- | --- |
 | Provenance block | The packaged model, upstream framework, weight source, and license. |
 | `preprocess` | The runtime image transforms; calibration uses this same sequence. |
-| `build_pipeline(axm_path)` | The readable Pipeline Builder graph used for run/benchmark checks: preprocess, `op.load()`, post-processing, and result conversion. |
+| `build_pipeline(axm_path)` | The readable Pipeline Builder graph used for run/benchmark checks: preprocess, `op.load()`, post-processing, and result conversion. This is the recipe's standard chain, the one `--benchmark` and `axzoo benchmark` time. |
 | `CALIBRATION_DIR` | The representative data used for quantization. Replace this for your deployment scene (`CALIBRATION_URL` is the packaged set it falls back to). |
 | `load_source()` | Where the `.onnx` or `.pt2` source artifact comes from. |
 | `POSTAMBLE` | The native kernel that runs the model's postamble, when one covers the model. See [Postamble](#postamble). |
+| `VARIANTS` | Chains the recipe offers beside the standard pipeline, each with its fidelity and a note on what it computes and costs. See [Approximate variants](#approximate-variants). Most recipes have none. |
 | `DEVICE_CONFIG` | Board settings this model needs before it runs, when it needs any. See [Pipeline runtime settings](#pipeline-runtime-settings). Most recipes have no such section. |
 | `PRE_COMPILE_PASSES` | Graph rewrites applied before compiling, when the model needs any: each name is a file in [`shared/passes/`](shared/passes/) working around a pattern the compiler does not yet read. Most recipes have no such section. [`shared/passes/README.md`](shared/passes/README.md) says how to tell whether your model needs one, and how to write your own. |
-| Compiler calls | The `CompilerConfig` (or AxMO config, for `axgraph`) and the quantize/compile calls that build the `.axm`: exactly what `axzoo` runs for this model. |
-| `build_eval_pipeline(model_op)` | The pipeline `--eval` scores. Same preprocess and model as above, different tail: presenting a result and scoring one are different jobs. |
+| `DEFAULT_GENERATION`, `TARGETS` | The hardware generations the recipe builds for and the compiler settings that differ on each. See [Metis and Europa](#metis-and-europa). |
+| Compiler calls | The `CompilerConfig` (or `AxeleraQuantizerConfig`, for `axgraph`) and the quantize/compile calls that build the `.axm`: exactly what `axzoo` runs for this model. |
+| `build_eval_pipeline(model_op)` | The pipeline `--eval` scores. Same preprocess, model and post-processing as `build_pipeline`; it may differ only by an evaluation convention, such as a lower confidence threshold, integer class ids, or every class instead of the top k. Anything else would make the benchmark time a chain the accuracy never scored. |
 | `EVAL_TARGET` | The task, dataset and split this model's accuracy is measured against. |
 | `main()` | Hands the above to [`shared/cli.py`](shared/cli.py), which is where each verb is carried out. |
 | `--run` / `--benchmark` | Optional development checks for the recipe's Pipeline Builder path. |
 | `--eval` | Accuracy, on the device (`aipu`) or against the fp32 source (`host`). See **Measure accuracy** above. |
+| `--variant NAME` | Run, benchmark or score a declared variant instead of the standard pipeline. With `--eval` it scores the compiled model only (`--engine aipu`). |
 
 YAML models also carry per-model settings, but `deploy.py` auto-picks how to
 apply them behind the scenes depending on the case. A recipe has no such
@@ -217,6 +275,36 @@ function from your training code (for example a
 anything that isn't already a Pipeline Builder operator is auto-wrapped when
 it's composed inside `build_pipeline`.
 
+## Metis and Europa
+
+One recipe builds a model for every hardware generation it supports. These names near the top
+of the recipe decide which:
+
+- `TARGETS` maps each generation to the compiler settings that differ on that part. The recipe
+  passes the shared settings and then `**TARGETS[GENERATION]` to its `CompilerConfig`.
+  `'omega'` is Metis (4 AI cores) and `'europa'` is Europa (8 AI cores). The comment above
+  `TARGETS` says what its numbers mean: `resources` (`axgraph`) or `resources_used`
+  (`axrelay`) is one core's share of the part's L2, 0.25 on Metis and 0.125 on Europa, times
+  the cores the build uses.
+- `DEFAULT_GENERATION` is the part a run builds for when you name none: `'omega'`, unless the
+  model's compiler settings pin another.
+- `WITHHELD`, only in a recipe that does not build a generation, maps that generation to the
+  reason. `BUILT_BY` lists the commands that build it instead: through `axzoo`, or with the
+  model's recipe for another backend.
+- `AXZOO_GENERATION` names the part for one run. It is case-insensitive. A withheld generation
+  is refused with its `WITHHELD` reason and the `BUILT_BY` commands. Any other name that is not
+  in `TARGETS` is refused with the names that are.
+
+To build for Europa without `axzoo`:
+
+```bash
+AXZOO_GENERATION=europa python resnet18_imagenet_axrelay.py --build
+```
+
+This writes `build/resnet18-imagenet-europa.axm`, beside the Metis build
+`build/resnet18-imagenet.axm`. `axzoo build resnet18_imagenet --generation EUROPA` builds the
+same target through the zoo.
+
 ## Postamble
 
 The compiler leaves the last host-side piece of a model, its postamble (for
@@ -224,19 +312,102 @@ example a detector's box decoding or a classifier's softmax), as a small graph
 inside the `.axm`. By default `op.load` runs that graph on onnxruntime. A recipe
 whose model is covered by a built-in native kernel names it once, as
 `POSTAMBLE`, and passes it to `op.load` in both `build_pipeline` and the
-accuracy leg, so the demo, the benchmark and `--eval` run the same tail:
+accuracy leg, so the demo, the benchmark and `--eval` run the same tail. A
+variant names its own postamble, which replaces this one for that variant's
+chain:
 
 ```python
 POSTAMBLE = Postamble(fused_kernel='UltralyticsYoloPostamble', num_classes=80, dfl_bins=16)
 ```
 
-The kernel changes how the model's output tensors are computed, not what they
-are, and it changes nothing about the build: delete `POSTAMBLE` and its
-`using_postamble=` argument and the same `.axm` runs the onnxruntime tail. When
-you adapt a recipe to a model with a different class count or head, update the
-kernel's parameters to match, or remove it while you bring the model up.
+A kernel named in `POSTAMBLE` changes how the model's output tensors are
+computed, not what they are, and it changes nothing about the build: delete
+`POSTAMBLE` and its `using_postamble=` argument and the same `.axm` runs the
+onnxruntime tail. When you adapt a recipe to a model with a different class
+count or head, update the kernel's parameters to match, or remove it while you
+bring the model up.
 [Postambles](../docs/reference/pipeline-builder/postamble.md) lists the built-in
-kernels and their parameters, and shows how to write your own.
+kernels and their parameters, and shows how to write your own. The kernels in
+[`shared/tails.py`](shared/tails.py) are the exception: they skip part of the
+postamble on purpose, and only an approximate variant names one.
+
+## Approximate variants
+
+A recipe's standard pipeline computes what the model's exported graph computes,
+then the task's decode. Some recipes also declare `VARIANTS`: other chains
+around the same `.axm`, each marked `exact` or `approximate`.
+
+An approximate variant computes less than the model's own graph, on purpose.
+It gives up some accuracy to spend less host time per frame, for example by
+taking the argmax before the upsample instead of after it. The device work and
+the `.axm` are the same, so where the device sets the frame rate the variant
+runs no faster; it frees host cores.
+
+Its note in `VARIANTS` says what it computes, what it costs and what it saves, and
+how to measure both chains on your host; the packaged model card records its
+measured accuracy beside the standard chain's. A variant is named by its fidelity, never by its benefit, so a
+speed row labeled `approximate` is not read as the standard chain's.
+
+```bash
+python semantic_segmentation/yolo26n_sem_cityscapes_axrelay.py --axm <model.axm> --benchmark input.mp4 --variant approximate
+python semantic_segmentation/yolo26n_sem_cityscapes_axrelay.py --axm <model.axm> --eval --variant approximate
+axzoo eval yolo26n_sem_cityscapes --axm <model.axm> --variant approximate
+```
+
+`--variant` prints the note before it runs. A variant is scored only on the
+compiled model, so `--engine host` refuses it. `axzoo benchmark` times the
+standard chain and every variant, one row each.
+
+## Postamble session settings
+
+Some models keep part of their graph on the CPU after the chip: the postamble.
+Unless `POSTAMBLE` names a kernel, `op.load` runs it on onnxruntime, which by
+default uses one thread per physical CPU core. For a graph of many small operations, such
+as a transformer detector's decoder, most of that time goes to keeping the
+threads in step, and fewer threads are faster, most of all on a busy host.
+
+The zoo's configs leave this session on onnxruntime's defaults, because the
+value that is fastest on one host can be slower on another. To tune it for your
+host, state the settings on `POSTAMBLE`, in onnxruntime's own `SessionOptions`
+names:
+
+```python
+POSTAMBLE = Postamble(session_options={'intra_op_num_threads': 16})
+
+
+def build_pipeline(axm_path):
+    return op.seq(
+        preprocess,
+        op.load(str(axm_path), using_postamble=POSTAMBLE),
+        ...
+    )
+```
+
+Any `SessionOptions` attribute of your installed onnxruntime works; see
+[Configure the onnxruntime tail](../docs/reference/pipeline-builder/postamble.md#configure-the-onnxruntime-tail).
+
+The settings are optional: without them onnxruntime's defaults apply. The best
+thread count depends on the model, on your host, and on how many streams and
+frames you keep in flight, and a count that helps on one machine can be slower
+than the default on another. Measure before you set one: in a copy from
+`axzoo fork` (see [Generate an editable recipe](#generate-an-editable-recipe-with-axzoo-fork)),
+edit `POSTAMBLE`, run it on your own input, at the streams and in-flight window you run,
+and compare with the defaults:
+
+```bash
+python my_model_axgraph.py --benchmark input.mp4
+```
+
+Values that differ by a few percent are within the spread of one run, so repeat
+the close ones before you pick. Remove `session_options` to go back to the
+defaults.
+
+The settings apply only to a postamble that runs its graph on onnxruntime:
+- A postamble that names a kernel (`Postamble(kernel=...)`) runs no graph, so
+  `session_options` beside it is refused.
+- A postamble compiled as a `.pt2` program runs on PyTorch, whose thread count
+  belongs to the whole process: set it with `torch.set_num_threads()` before you
+  load any model (`op.load` refuses `session_options` for such a postamble).
 
 ## Pipeline runtime settings
 
@@ -267,7 +438,7 @@ name that is not a board model is rejected where you wrote it.
 
 | Setting | Declared for | What it does |
 | --- | --- | --- |
-| `mvm_limitation` | `110m` | Caps MVM utilisation at that percentage (1 to 100). Some models draw more power at full utilisation than a 110m can dissipate. The compiled artifact is the same either way, so the limit belongs to the run and not to the build. |
+| `mvm_limitation` | `110m` | Caps MVM utilization at that percentage (1 to 100). Some models draw more power at full utilization than a 110m can dissipate. The compiled artifact is the same either way, so the limit belongs to the run and not to the build. |
 
 **Declared for** is where a packaged model asks for the setting, not a claim
 about which boards support it. The setting exists on other boards too, and
@@ -281,7 +452,7 @@ each setting does and why the board is listed for it.
 
 A setting applies to the AI cores running that model, not to the whole card, so
 two models in one pipeline each keep their own and a model that declares
-nothing runs at full utilisation beside one that does. This is the same rule
+nothing runs at full utilization beside one that does. This is the same rule
 the YAML/GStreamer flow uses for its static core ranges.
 
 It is not applied the same way, though, and the difference costs a little.
@@ -314,51 +485,85 @@ YAML/GStreamer path:
 AXELERA_CONFIGURE_BOARD=,90 python detection/yolov8l_coco_axrelay.py --benchmark input.mp4
 ```
 
+## Hardware decode
+
+The current runtime wheel decodes in software whatever you choose, and the
+decode line below says `software`.
+
+`--run` and `--benchmark` decode their input on the GPU when that pays off: by
+default the runtime takes the hardware decoder only when frames can reach the
+pipeline without being downloaded, and decodes in software otherwise. Two flags
+override it:
+
+| Flag | Effect |
+| --- | --- |
+| `--enable-hardware-decoder` | Use the hardware decoder even when every frame has to be downloaded. When none is usable, decode in software and say why. |
+| `--disable-hardware-decoder` | Decode in software. |
+
+Passing both is an error, and `--eval` refuses them: its datasets are read as
+images, so no video is decoded. With neither flag, `AXELERA_VAAPI=1` or `=0`
+in the environment decides; a flag beats the variable.
+
+`--run` ends with the decode path that ran, on standard error, and the
+benchmark report carries the same line:
+
+```
+$ python detection/yolov8n_coco_axrelay.py --run traffic.mp4 --display none
+...
+Decode: hardware, zero-copy
+```
+
+`hardware, frames downloaded` means the GPU decoded but every frame came back
+through the host, which is usually the media driver. The host requirements,
+the Python API and how to read each path are in
+[Hardware Decode](../docs/reference/pipeline-builder/hardware-decode.md).
+
 ## Backend names
 
-Recipes include their backend in the file name, for example `_axrelay.py` or
-`_axgraph.py`. Start from the backend used by the recipe you are adapting
+Recipes include their backend in the file name, for example `_axrelay.py`; an
+axgraph recipe also names its source format, `_axgraph_pt2.py` or
+`_axgraph_onnx.py`. Start from the backend used by the recipe you are adapting
 unless you have a specific reason to move the model to another compiler
 path.
 
 ### `axrelay`
 
 The quantize/compile path behind `deploy.py` and the existing YAML model
-flow. Every recipe committed in this tree today uses it. `load_source()`
-accepts either `.onnx` or `.pt2`, and a single `main()` takes the source
+flow. `load_source()` accepts either `.onnx` or `.pt2`, and a single `main()` takes the source
 through calibration, quantize, and compile in one pass via
 `axelera.compiler.quantize`/`compile`, for example
 [`detection/yolov8n_coco_axrelay.py`](detection/yolov8n_coco_axrelay.py).
 
 ### `axgraph`
 
-The AxMO + `axelera-graph-compiler` path: the newer compiler stack currently
-used for ViT-family compilation (classifiers, and DINOv2 backbones).
-`load_source()` accepts `.pt2` only, no ONNX today. No `axgraph` recipe is
-committed here yet (this tree only ships a committed recipe for a
-`ready`-lifecycle model); once one ships, `axzoo fork <model> --script`
-regenerates it the same way it does for `axrelay` recipes today.
+The `axelera-graph-compiler` path: the newer compiler stack currently used for
+ViT-family compilation (classifiers, and DINOv2 backbones) and for ResNet18, quantized with the
+compiler's torchao quantizer. It takes a `.pt2` or an `.onnx` (converted with the
+graph compiler's ONNX importer), with one recipe per source format,
+`<stem>_axgraph_<fmt>.py`, so each shows its own load step, for example
+[`classification/resnet18_imagenet_axgraph_pt2.py`](classification/resnet18_imagenet_axgraph_pt2.py)
+and [`classification/resnet18_imagenet_axgraph_onnx.py`](classification/resnet18_imagenet_axgraph_onnx.py).
+`axzoo fork <model> --script` regenerates them as it does `axrelay` recipes.
 
 Compiler calls split into two functions instead of `axrelay`'s single
-`main()`: `quantize()` (AxMO) and `compile_to_axm()` (`axelera.graph_compiler`),
-so a build can stop after quantization and resume into compile later. The
-shape below (subject to change until a recipe is committed here):
+`main()`: `quantize()` (`axelera.graph_compiler.quantize.quantize_pt2e`) and
+`compile_to_axm()` (`axelera.graph_compiler.api.compile_single_graph`), so a build
+can stop after quantization, save the quantized graph with `torch.export.save`,
+and resume into compile later. The shape below, as in the committed axgraph
+recipes:
 
 ```python
 def quantize():
-    from axelera.model_optimizer import get_default_config, import_exported_program
-    from axelera.model_optimizer.api import (
-        finalize_optimized_model,
-        prepare_model_for_optimization,
-    )
-    from axelera.model_optimizer.trainer.calibration import calibrate_model
+    import torch
+    from axelera.graph_compiler.quantize import AxeleraQuantizerConfig, quantize_pt2e
 
-    model = import_exported_program(torch.export.load(str(load_source())))
-    axmo_cfg = get_default_config(...)  # model-specific AxMO settings
-    prepare_model_for_optimization(model, axmo_cfg)
-    calibrate_model(model, cal_loader)
-    finalize_optimized_model(model, axmo_cfg)
-    return model
+    model = torch.export.load(str(load_source())).module()
+    images = calibration_files()
+    samples = shared.assets.preprocessed_samples(images, preprocess)
+    calls = [(torch.as_tensor(sample).unsqueeze(0),) for sample in samples]
+    return quantize_pt2e(
+        model, calls[0], calibration_inputs=calls, config=AxeleraQuantizerConfig()
+    )
 
 
 def compile_to_axm(model):
@@ -370,13 +575,19 @@ def compile_to_axm(model):
     compile_single_graph(model, CompilerConfig(pipeline=Pipeline.GENERIC, ...), input_types)
 ```
 
+The standard torchao calls (`prepare_pt2e` with `AxeleraQuantizer`, calibrate,
+`convert_pt2e`, then `finalize`) also work. They skip the quantization algorithms
+the helper runs, so the graphs differ unless those algorithms are off, and then
+in at most one batch-norm fold:
+[Quantizing for the axgraph backend](../docs/user-guides/axgraph-quantization.md).
+
 ## PyTorch model, ONNX, or `.pt2`?
 
 Prefer the PyTorch/`.pt2` path over ONNX even on `axrelay`, where both are
 accepted: it carries more of the original model structure through to the
 compiler and reaches a higher optimization level than an ONNX-converted
-model. On `axgraph` it isn't a choice at all; `.pt2` is the only format it
-ingests.
+model. On `axgraph` an `.onnx` is first converted by the graph compiler's ONNX
+importer, so `.pt2` is its native format.
 
 `.pt2` itself isn't really the point: it's a serialized
 `torch.export.ExportedProgram`, the file form of "instantiate your model and
@@ -408,20 +619,29 @@ the whole difference, and it is why the recipe carries no zoo dependency:
 
 - `axzoo build yolov8n-coco` looks the model up in the catalog, fetches the
   published weights and the calibration images, then compiles.
-- `python yolov8n_coco_axrelay.py` compiles the same model from the URL and
-  checksum already written into the script.
+- `python yolov8n_coco_axrelay.py --build` compiles the same model from the URL
+  and checksum already written into the script.
 
-Accuracy evaluation is the exception on both paths, because the evaluators and
-datasets are part of the zoo rather than of any one model.
+Accuracy evaluation needs one more package on both paths, `axelera-evalsuite`,
+because the evaluators and datasets belong to no one model.
 
 | Command | What it gives you |
 | --- | --- |
-| `axzoo list [GROUP]` | The packaged models grouped by task (`detection`, `classification`, ...), each with the compiler backends it is released on. `--backend` filters by backend. |
-| `axzoo info <model>` | The model card: display name, task, license, upstream (framework, model and version, or source repository and pinned ref), the recipe it generates, default backend, calibration source, and the upstream and expected accuracy. For a model that compiles from a hub checkpoint (the LLM and AxScript models) it names the checkpoint, for example `Source: huggingface Qwen/Qwen3-0.6B`. It also prints the model's `Postamble` exactly as its recipe declares it, with the file that defines the kernel (`none` when the onnxruntime tail runs). For a model whose source artifact is exported, it prints the `axzoo export` command and the absolute path of the export script in your install (a torchvision model has no export script; `info` gives the `torchvision.models` call that loads the same weights instead), and, when the model is built from an upstream repository, the build hook and the `axzoo fork --export` command. |
+| `axzoo list [GROUP]` | The packaged models grouped by task (`detection`, `classification`, ...), each with the compiler backends it is released on. `--backend` filters by backend, `--status` by release status. |
+| `axzoo info <model>` | The model card: display name, task, license, upstream (framework, model and version, or source repository and pinned ref), the recipe it generates, default backend, calibration source, and the upstream and expected accuracy. For a model that compiles from a hub checkpoint (the AxScript models) it names the checkpoint, for example `Source: huggingface Qwen/Qwen3-0.6B`. It also prints the model's `Postamble` exactly as its recipe declares it, with the file that defines the kernel (`none` when the onnxruntime tail runs). For a model whose source artifact is exported, it prints the `axzoo export` command and the absolute path of the export script in your install (a torchvision model has no export script; `info` gives the `torchvision.models` call that loads the same weights instead), and, when the model is built from an upstream repository, the build hook and the `axzoo fork --export` command. |
 | `axzoo info --axm <path>` | The build snapshot recorded in a `.axm` that `axzoo` built: weight format, compiler backend and version, compiler configuration, content hash, pre-compile passes applied, and upstream provenance. It prints only what the build recorded. |
+| `axzoo build <model>` | Fetches the published weights and calibration images, quantizes and compiles to a `.axm` (a directory for an LLM). `--backend` picks the compile path, `--output` the destination. |
+| `axzoo run <model> <input>` | Runs a built model over an image, video, stream or camera and renders the results. `--display none` prints one line per result instead. |
+| `axzoo demo <model>` | Opens a built model's interactive demo, in the browser (`--ui web`, the default) or in this shell (`--ui terminal`). |
 | `axzoo export <model> --format pt2` | Produces the model's source artifact (`pt2` or `onnx`, as `axzoo info` lists) the same way the packaged weight was produced, in an isolated venv. `--to PATH` chooses the destination. See [PyTorch model, ONNX, or `.pt2`?](#pytorch-model-onnx-or-pt2). |
 | `axzoo fork <model> --export` | An editable copy of the script that builds the source artifact from an upstream repository, with a header that records the repository, the pinned ref, the formats and the build parameters. Edit its build function to point at your own checkpoint or variant. Only for models built from an upstream repository; for the others the command says so. |
+| `axzoo benchmark <model> --video PATH` | Times the recipe's standard chain, then each variant it declares, one row each. Each row names the chain and its fidelity, so an approximate speed is never read as the standard one. `--variant NAME` times one chain only (`standard` or a variant). |
+| `axzoo eval <model> --engine host\|aipu` | The two accuracy legs, as in [Measure accuracy](#measure-accuracy). `--variant NAME` scores a declared variant, on `aipu` only. |
 | `axzoo fork <model> --script` | The standalone recipe for the model, regenerated from the installed package (see [Generate an editable recipe](#generate-an-editable-recipe-with-axzoo-fork)). |
+| `axzoo report <model>` | Measures a model's speed and accuracy in one run and writes both to a YAML report. It covers AxScript models, which it builds first where a declared size is missing, and `axrelay` or `axgraph` builds that `axzoo build <model>` already made (`--backend` names which). `--measure perf` or `--measure accuracy` runs one half only. |
+
+The table lists the commands a recipe user reaches for first; the
+[axzoo reference](../docs/reference/tools/axzoo.md) has the rest and every option.
 
 To export your own weights for a packaged architecture, start from
 `axzoo info <model>`: it prints the path of the export script that produced the

@@ -186,7 +186,7 @@ def compile_pipelines(
 
     any_task_needs_tiling = any(isinstance(task.input, operators.Input) for task in nn.tasks)
     for preproc, src in zip(nn.tasks[0].image_preproc_ops.values(), srcs):
-        if src.has_image_preproc or not hwcaps.opencl:
+        if src.has_image_preproc or not hwcaps.cl_operators:
             # We only need to convert color if there are image processing ops
             preproc.insert(0, ConvertColorInput(nn.tasks[0].input.color_format))
         if not any_task_needs_tiling:
@@ -201,7 +201,7 @@ def compile_pipelines(
                 task.preprocess[:0] = task.input.image_processing_on_roi
                 task.input.image_processing_on_roi = []
 
-        if task.preprocess and hwcaps.opencl:
+        if task.preprocess and hwcaps.cl_operators:
             task.preprocess.insert(0, ConvertColorInput(task.input.color_format))
         transforms.run_all_transformers(task.preprocess, hardware_caps=hwcaps)
 
@@ -552,11 +552,14 @@ class PipeManager:
     def run_pipe(self):
         for tracer in self.tracers:
             tracer.start_monitoring()
+        self._device_man.start_device_log(self.tracers)
         if self.tracers:
             time.sleep(1)  # aipu and temp tracers need some time to start
         self._pipeline.run()
 
     def stop_pipe(self):
+        # stop the device log first, so the tracers then see every line it delivered
+        self._device_man.stop_device_log()
         for tracer in self.tracers:
             tracer.stop_monitoring()
         self._pipeline.stop()

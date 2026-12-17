@@ -7,16 +7,32 @@ decode, and the wall clock around them -- is a property of how these artifacts r
 of any one architecture, so a family that timed its runs differently would be a family whose
 numbers cannot go in a table beside the others'.
 
-`lfm2vl` and `qwen3vl` each still carry their own copy of this dataclass, from before there
-was a shared one. They are measured and released against those copies, so they are not
-migrated here in the same change that introduces it; consuming this from all three is the
-follow-up that removes the duplication.
+Every family reads its stats from here. What differs between them is what their vision
+tower is shown (tiles, pictures, video frames) and how finely the host half of a decode step
+is split, so a family subclasses this to add those fields and overrides the matching section
+of ``rows()``, and keeps everything else.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
+
+#: Prompt lengths `axzoo report` times the first token of (`ttft_ms_by_prompt`), those that fit.
+TTFT_PROMPT_LENGTHS = (16, 128, 512, 1024, 1536)
+
+
+def prefill_tok_s(ttft_ms_by_prompt: dict[int, float], batch_size: int = 1) -> float | None:
+    """Prompt tokens per second at the longest swept prompt, every lane counted.
+
+    Its time to first token over its tokens, so it includes what that time includes (the host
+    work around the prefill, and a VLM's tower dispatch). None with no sweep.
+    """
+    if not ttft_ms_by_prompt:
+        return None
+    tokens = max(ttft_ms_by_prompt)
+    ms = ttft_ms_by_prompt[tokens]
+    return round(batch_size * tokens * 1000 / ms, 1) if ms > 0 else None
 
 
 @dataclass
@@ -39,8 +55,9 @@ class RunStats:
     """
 
     prompt_tokens: int = 0
-    #: Positions the prefill graph ingests whatever the prompt's length -- it is compiled for
-    #: the context, and the prompt is padded up to it.
+    #: Positions the prefill graph(s) ingested whatever the prompt's length -- an unchunked
+    #: graph is compiled for the context and the prompt is padded up to it; a chunked one
+    #: ingests whole chunks, the last one padded.
     context_len: int = 0
     #: vision: one dispatch per tile (and one more for a split picture's thumbnail)
     vision_dispatches: int = 0
@@ -51,9 +68,17 @@ class RunStats:
     prefill_device_s: float = 0.0
     prefill_prep_s: float = 0.0  # host: the embedding gather, the causal mask, the scatter
     prefill_host_s: float = 0.0  # final norm + lm_head at the last position
+    #: Device calls the prefill made: one per chunk, or one per token replayed through decode.
+    prefill_dispatches: int = 0
+    #: Query rows those calls computed per sequence, padding included: the whole context for an
+    #: unchunked graph, a whole chunk for each chunk, one row per token replayed through decode.
+    prefill_query_rows: int = 0
     #: Whether the prefill produced a token: it does in a generate() run, not on the
     #: scoring path (logits_to_keep=0).
     prefill_generated: bool = False
+    #: A split batch's rows are prefilled one after another, each alone through the batch-1
+    #: prefill graph: one entry per row, its own prefill's wall clock (device and host).
+    row_prefill_s: list[float] = field(default_factory=list)
     #: decode: one entry per generated token, device and host (prep + lm_head)
     step_device_s: list[float] = field(default_factory=list)
     step_host_s: list[float] = field(default_factory=list)
@@ -82,12 +107,21 @@ class RunStats:
         return self.prefill_device_s + self.prefill_prep_s + self.prefill_host_s
 
     @property
+    def request_prefill_s(self) -> float:
+        """What one request waits for its prompt to be ingested: a split batch's mean row
+        prefill (each row ran alone), else the one prefill this run recorded."""
+        if self.row_prefill_s:
+            return sum(self.row_prefill_s) / len(self.row_prefill_s)
+        return self.prefill_s
+
+    @property
     def prefill_tok_s(self) -> float:
         """Prompt tokens per second of prefill -- a size, not a speed.
 
-        The prefill graph is compiled for ``context_len`` positions and the prompt is padded
-        up to it, so the latency is the same whatever the prompt's length: this number rises
-        with the prompt while nothing gets quicker.
+        An unchunked prefill graph is compiled for ``context_len`` positions and the prompt
+        is padded up to it, so the latency is the same whatever the prompt's length: this
+        number rises with the prompt while nothing gets quicker. A chunked one pads only to
+        the next whole chunk.
         """
         return self.prompt_tokens / self.prefill_s if self.prefill_s else float("nan")
 
@@ -178,3 +212,174 @@ class RunStats:
             f"{self.decode_tok_s:.1f} tok/s ({self.ms_per_token:.0f} ms/token, "
             f"{self.host_share * 100:.0f}% host) | total {self.total_s:.2f} s"
         )
+
+    # --- the report ---------------------------------------------------------------------
+
+    def rows(self) -> list[tuple[str, str, str]]:
+        """(section, metric, value) -- the one source the CLI report reads.
+
+        One method per section, so a family that counts its vision inputs differently, or
+        splits the host half of a decode step further, overrides that section alone.
+        """
+        return [
+            *self.vision_rows(),
+            *self.prefill_rows(),
+            *self.decode_rows(),
+            *self.total_rows(),
+        ]
+
+    def vision_rows(self) -> list[tuple[str, str, str]]:
+        # A split picture is several dispatches, so this counts what the tower encoded,
+        # which is the thing the timings are per.
+        return [
+            ("vision", "dispatches", f"{self.vision_dispatches}"),
+            ("vision", "tokens produced", f"{self.vision_tokens}"),
+            (
+                "vision",
+                "tokens per dispatch",
+                f"{_per(self.vision_tokens, self.vision_dispatches):.0f}",
+            ),
+            *self.vision_timing_rows(),
+        ]
+
+    def vision_timing_rows(self) -> list[tuple[str, str, str]]:
+        return [
+            ("vision", "device", f"{self.vision_device_s * 1e3:.0f} ms"),
+            ("vision", "per dispatch", f"{self.ms_per_dispatch:.0f} ms"),
+            (
+                "vision",
+                "throughput",
+                f"{_per(self.vision_dispatches, self.vision_device_s):.1f} dispatch/s",
+            ),
+            ("vision", "host prep", f"{self.vision_host_s * 1e3:.0f} ms"),
+        ]
+
+    def prefill_rows(self) -> list[tuple[str, str, str]]:
+        # "of N positions": the graph(s) ingest N positions however long the prompt is (the
+        # whole context, or whole chunks), so the rate is the prompt's size and the latency
+        # is the speed.
+        ingest = f"{self.prefill_tok_s:.0f} tok/s"
+        if self.context_len:
+            ingest += f" ({self.prompt_tokens} of {self.context_len} positions)"
+        return [
+            ("prefill", "prompt", f"{self.prompt_tokens} tokens"),
+            ("prefill", "device", f"{self.prefill_device_s * 1e3:.0f} ms"),
+            ("prefill", "host prep", f"{self.prefill_prep_s * 1e3:.0f} ms"),
+            ("prefill", "host lm_head", f"{self.prefill_host_s * 1e3:.0f} ms"),
+            ("prefill", "ingest rate", ingest),
+        ]
+
+    def decode_rows(self) -> list[tuple[str, str, str]]:
+        rows = [
+            # generated counts the prefill's token; the rates below are per decode STEP,
+            # which is one fewer -- see decode_tokens.
+            ("decode", "generated", f"{self.generated_tokens} tokens"),
+            ("decode", "steps", f"{self.decode_tokens}"),
+            ("decode", "speed", f"{self.decode_tok_s:.2f} tok/s"),
+            ("decode", "per token", f"{self.ms_per_token:.1f} ms"),
+            # Only once the run has ended: mid-stream there is no measured clock to divide
+            # by, and the stage sum would make this a duplicate of the row above.
+            *(
+                [("decode", "speed (wall)", f"{self.decode_wall_tok_s:.2f} tok/s")]
+                if not math.isnan(self.wall_s) and self.decode_tokens
+                else []
+            ),
+            (
+                "decode",
+                "device / host",
+                f"{sum(self.step_device_s) * 1e3:.0f} / {self.decode_host_s * 1e3:.0f} ms",
+            ),
+            ("decode", "host share", f"{self.host_share * 100:.0f} %"),
+            *self.decode_host_rows(),
+        ]
+        if self.decode_tokens >= 4:  # a percentile of three samples says nothing
+            rows.append(
+                (
+                    "decode",
+                    "median / p95 token",
+                    f"{self.step_percentile(50):.0f} / {self.step_percentile(95):.0f} ms",
+                )
+            )
+        return rows
+
+    def decode_host_rows(self) -> list[tuple[str, str, str]]:
+        """A family that times the host half of a step in parts lists the parts here."""
+        return []
+
+    def total_rows(self) -> list[tuple[str, str, str]]:
+        rows = [
+            ("total", "time to first token", f"{self.ttft_s:.2f} s ({self.ttft_s * 1e3:.0f} ms)"),
+            ("total", "wall clock", f"{self.total_s:.2f} s"),
+            ("total", "end to end", f"{self.end_to_end_tok_s:.2f} tok/s"),
+        ]
+        if not math.isnan(self.load_s):  # a model whose load was timed
+            rows.insert(0, ("total", "first load", f"{self.load_s:.2f} s"))
+        if not math.isnan(self.wall_s) and self.decode_tokens:  # a finished, timed run
+            per_token = self.other_s * 1e3 / self.decode_tokens
+            rows.insert(
+                -2,  # after TTFT, above the wall clock it is part of
+                ("total", "framework", f"{self.other_s * 1e3:.0f} ms ({per_token:.1f} ms/token)"),
+            )
+        return rows
+
+    def stages(self) -> list[tuple[str, float]]:
+        """Where the wall clock went, in the order the work happens."""
+        stages = [
+            ("vision", self.vision_s),
+            ("prefill", self.prefill_s),
+            ("decode", self.decode_s),
+        ]
+        if self.other_s:
+            stages.append(("other", self.other_s))
+        return stages
+
+    def time_bar(self, width: int = 44) -> str:
+        """The stage split as one bar."""
+        total = max(self.total_s, 1e-9)
+        blocks = {"vision": "█", "prefill": "▓", "decode": "░", "other": "·"}
+        stages = self.stages()
+        # Every stage that took any time keeps a block, so a fast one stays visible; the
+        # widest then gives back what that rounding borrowed, since a bar wider than `width`
+        # wraps the terminal and stops being a bar.
+        cells = [max(1, round(share / total * width)) if share else 0 for _, share in stages]
+        while sum(cells) > width:
+            cells[cells.index(max(cells))] -= 1
+        bar = "".join(blocks[name] * cell for (name, _), cell in zip(stages, cells))
+        legend = "  ".join(f"{blocks[name]} {name} {share * 1e3:.0f} ms" for name, share in stages)
+        return f"{bar}\n{legend}"
+
+    def report(self) -> str:
+        """The rows as an aligned block, for a terminal."""
+        width = max(len(f"{section} {metric}") for section, metric, _ in self.rows())
+        lines, last = [], None
+        for section, metric, value in self.rows():
+            if section != last:
+                lines.append(f"  {section}")
+                last = section
+            lines.append(f"    {metric:<{width}} {value}")
+        return "\n".join(lines)
+
+
+def _per(amount: float, count: float) -> float:
+    return amount / count if count else 0.0
+
+
+def session_rows(history: list[RunStats]) -> list[tuple[str, str]]:
+    """Averages over every run so far -- what the numbers settle at, not one sample."""
+    if not history:
+        return []
+    n = len(history)
+
+    def mean(pick) -> float:
+        return sum(pick(s) for s in history) / n
+
+    return [
+        ("runs", f"{n}"),
+        ("avg vision", f"{mean(lambda s: s.vision_s) * 1e3:.0f} ms"),
+        ("avg prefill", f"{mean(lambda s: s.prefill_s) * 1e3:.0f} ms"),
+        ("avg TTFT", f"{mean(lambda s: s.ttft_s) * 1e3:.0f} ms"),
+        ("avg decode", f"{mean(lambda s: s.decode_tok_s):.2f} tok/s"),
+        ("avg per token", f"{mean(lambda s: s.ms_per_token):.1f} ms"),
+        ("tokens generated", f"{sum(s.generated_tokens for s in history)}"),
+        ("time on device", f"{sum(s.total_s for s in history):.1f} s"),
+    ]

@@ -300,18 +300,23 @@ def _head_slice(buf, head, dim0_extent, dim1_extent):
     return BufferSlice(BufferLoad(buf, [head, Ramp(0, 1, dim0_extent), Ramp(0, 1, dim1_extent)]))
 
 
-def _emit_chained_exp(arg, exp_lut, n_exp_luts, exp_method, acc):
+def _emit_chained_exp(arg, exp_lut, n_exp_luts, exp_method, acc, out=None):
     """Emit the (possibly chained) neg-exp LUT applied to one fp18 value `arg`.
 
     Mirrors the core op's exp handling but for a single scalar (used for alpha).
     Returns the resulting fp18 expression.
+
+    Framework delta (axscript_zoo_integration.md): a multi-LUT ADDITIVE chain goes through
+    `chained_lut_dpu`, which stores each step into a register (`acc` as scratch, `out` as the
+    accumulator), because a DPU store takes a single-operation right-hand side. The previous
+    inline chain looped with `A.serial` from plain Python, where it is not a loop, and summed
+    the LUTs in one expression; it never compiled with more than one LUT ("'ForFrame' object
+    is not iterable"). Qwen3.5 at ctx 4096 hands this op the core SDPA's 2-entry exp LUT.
     """
     if exp_method is ChainedLUTMethod.ADDITIVE and n_exp_luts > 1:
-        out = tir_ops.lut(arg, A.cast(exp_lut[0], _F18))
-        for k in A.serial(1, n_exp_luts):
-            acc = tir_ops.lut(arg, A.cast(exp_lut[k], _F18))
-            out = out + acc
-        return out
+        return chained_lut_dpu(
+            arg, exp_lut, n_exp_luts, method=ChainedLUTMethod.ADDITIVE, tmp=acc, acc=out
+        )
     return chained_lut_dpu(arg, exp_lut, n_exp_luts, method=ChainedLUTMethod.COMPOSITION, tmp=acc)
 
 
@@ -417,6 +422,9 @@ def _flash_qk_softmax(
     seq_len = query.shape[0]
     kv_tile_blocks = imc_k.shape[1]
     head_dim_blocks = imc_k.shape[0]
+    # Port 0 carries the query straight from L1, so the stream is the query's own dtype.
+    # Bound here: `str` is not callable inside the parsed `A.script()` region.
+    _qdtype = str(query.dtype)
 
     dq_scale = A.alloc_buffer(
         tuple([attention_scores_dequantizer_scale.shape[-1]]),
@@ -440,7 +448,7 @@ def _flash_qk_softmax(
     with A.script():
         for m in A.serial(seq_len):
             with A.Datapath(kind=A.DP_MVMEXE, id="flash_qk"):
-                ifd_stream = A.decl_stream(_F32)  # query activations (port 0, MVM)
+                ifd_stream = A.decl_stream(_qdtype)  # query activations (port 0, MVM)
                 port1_stream = A.decl_stream(_F16)  # mask + m_old + l_old (port 1, fused, f16)
                 matmul_stream = A.decl_stream("int32x64")
                 out_stream = A.decl_stream(_F16)  # packed [P|m|l|alpha] row -> scores_stats (f16)
@@ -503,7 +511,9 @@ def _flash_qk_softmax(
                     l_old = A.cast(port1_stream.pop(), _F18)
                     m_new = A.max(m_old, tile_max)
                     aux[0] = m_new - m_old
-                    alpha = _emit_chained_exp(aux[0], exp_lut, n_exp_luts, exp_method, lut_acc)
+                    alpha = _emit_chained_exp(
+                        aux[0], exp_lut, n_exp_luts, exp_method, lut_acc, out=alpha
+                    )
 
                     # P_j = exp(x - m_new) = neg_exp_lut(m_new - x), arg >= 0.
                     if exp_method is ChainedLUTMethod.ADDITIVE and n_exp_luts > 1:
@@ -772,6 +782,22 @@ class SDPAFlash(ScriptOp):
         description="AIPU cores to distribute the query heads over. int -> cores 0..n-1; "
         "tuple -> explicit ids; None (default) -> single core.",
     )
+    # Framework delta (axscript_zoo_integration.md, "Contracts"): runtime query positions, as
+    # llm.sdpa_flash_europa takes them. Qwen3.5 on Metis needs this op at ctx 4096 (the core
+    # SDPA cannot map head_dim 256 there) for chunked prefill and decode, where the queries are
+    # NOT the last seq_len positions.
+    mask_query_positions = Arg(
+        MetisTypes[tir.Buffer, "..."] | None,
+        default=None,
+        kw=True,
+        description="(1, seq_q, 2) float32 per-query-row causal-mask coefficients "
+        "[-PWORD*(querypos//PWORD), querypos%PWORD] (host_inputs.make_mask_query_positions): the "
+        "queries' absolute positions, as a RUNTIME input, so one compiled kernel serves every "
+        "chunk of a chunked prefill and every decode step. Independent of the op's tiling: the "
+        "per-KV-tile part is a compile-time constant added on device. Omitted, the positions "
+        "are baked in at trace time as the LAST seq_len positions of the context. Given, "
+        "attention_mask is read neither on device nor by emulate().",
+    )
 
     def validate(self) -> None:
         _check_python_args(
@@ -870,21 +896,32 @@ class SDPAFlash(ScriptOp):
             )
         n_seq_tiles = seq_len // seq_tile
 
-        # In-DPU causal-mask synthesis constants + per-(seq-tile, kv-tile, row) coeffs.
-        # coeff[s, t, m] = [seed = 64*(t*kv_tile_blocks - qb), qo] where the query's absolute
-        # position is querypos = (context_len - seq_len) + s*seq_tile + m, qb = querypos//64,
-        # qo = querypos%64. Folding the tile base into seed lets the DPU stream just 2 scalars
-        # per row. Built host-side (O(seq*n_kv_tiles), tiny), sliced per (s, t) -- contiguous.
-        _qpos = (context_len - seq_len) + np.arange(seq_len, dtype=np.int64)
-        _qb = _qpos // PWORD
-        _qo = (_qpos % PWORD).astype(np.float32)
-        _coeff = np.zeros((n_seq_tiles, n_kv_tiles, seq_tile, 2, PWORD), dtype=np.float32)
-        for _s in range(n_seq_tiles):
-            for _t in range(n_kv_tiles):
-                _rows = slice(_s * seq_tile, (_s + 1) * seq_tile)
-                _seed = (PWORD * (_t * kv_tile_blocks - _qb[_rows])).astype(np.float32)
-                _coeff[_s, _t, :, 0, :] = _seed[:, None]
-                _coeff[_s, _t, :, 1, :] = _qo[_rows][:, None]
+        # In-DPU causal-mask synthesis coefficients, per (seq tile s, KV tile t, query row m):
+        # [seed = PWORD*(t*kv_tile_blocks - qb), qo], where qb = querypos//PWORD and
+        # qo = querypos%PWORD. That splits into a per-KV-TILE compile-time constant and a
+        # per-ROW part that depends only on the query positions:
+        #
+        #     seed = PWORD*t*kv_tile_blocks  +  (-PWORD*qb)
+        #            \_____ tile_base ______/    \__ positions __/
+        #
+        # so the positions can be a RUNTIME operand (mask_query_positions) of tiling-independent
+        # shape, summed with the tile base in L1 per (s, t), leaving _flash_mask_synth's
+        # arithmetic unchanged. Both terms are multiples of PWORD bounded by the context, so the
+        # fp18 sum is exact. Without the operand the positions are baked in as the last seq_len
+        # positions of the context (one-shot prefill only). Same scheme as sdpa_flash_europa.
+        _positions = None
+        if self.mask_query_positions is None:
+            _qpos = (context_len - seq_len) + np.arange(seq_len, dtype=np.int64)
+            _positions = np.zeros((seq_len, 2, PWORD), dtype=np.float32)
+            _positions[:, 0, :] = (-PWORD * (_qpos // PWORD)).astype(np.float32)[:, None]
+            _positions[:, 1, :] = (_qpos % PWORD).astype(np.float32)[:, None]
+            # The runtime seq-tile index must be a LEADING index (cf. the K/V views).
+            _positions = _positions.reshape(n_seq_tiles, seq_tile, 2, PWORD)
+        # Per-KV-tile base, replicated down the rows so a contiguous (seq_tile, 2) slice pairs
+        # elementwise with a positions slice (column 1 is zero: qo is row-only).
+        _tile_base = np.zeros((n_kv_tiles, seq_tile, 2, PWORD), dtype=np.float32)
+        for _t in range(n_kv_tiles):
+            _tile_base[_t, :, 0, :] = float(PWORD * _t * kv_tile_blocks)
         _lane_ramp = np.arange(PWORD, dtype=np.float32).reshape(1, PWORD)
         _c64 = np.array([[float(PWORD)] * PWORD], dtype=np.float32)
         _step = np.zeros((1, PWORD), dtype=np.float32)
@@ -954,9 +991,17 @@ class SDPAFlash(ScriptOp):
             # and runs its band of query heads. Single-core (cores=None) calls this once.
             # Per-core DDR constants (built from the shared host numpy arrays above) --
             # each core MUST allocate its own copy or non-zero cores read garbage.
-            coeff_const = A.alloc_constant(
-                _coeff.reshape(n_seq_tiles, n_kv_tiles, seq_tile, 2, PWORD), dtype=_F32
-            )
+            if _positions is None:
+                # The runtime operand is read-only and shared by every core.
+                positions_src = A.alloc_buffer(
+                    (n_seq_tiles, seq_tile, 2),
+                    dtype=self.mask_query_positions.dtype,
+                    scope=self.mask_query_positions.scope(),
+                    data=self.mask_query_positions.buffer.data,
+                )
+            else:
+                positions_src = A.alloc_constant(_positions, dtype=_F32)
+            tile_base_const = A.alloc_constant(_tile_base, dtype=_F32)
             lane_ramp_const = A.alloc_constant(_lane_ramp, dtype=_F32)
             c64_const = A.alloc_constant(_c64, dtype=_F32)
             step_lut_const = A.alloc_constant(_step, dtype=_F32)
@@ -1090,12 +1135,22 @@ class SDPAFlash(ScriptOp):
 
                             # Fill the mask region of qk_port1 (cols 0:kvtb): synthesize the causal
                             # mask in-DPU from tiny per-row coords (no DDR mask, no strided mask DMA).
-                            coeff_src = BufferSlice(
-                                BufferLoad(
-                                    coeff_const, [s, t, Ramp(0, 1, seq_tile), Ramp(0, 1, 2)]
-                                )
+                            # coeff = tile_base[t] + positions[s] (see the split form above).
+                            atomic.add(
+                                BufferSlice(
+                                    BufferLoad(
+                                        tile_base_const,
+                                        [t, Ramp(0, 1, seq_tile), Ramp(0, 1, 2)],
+                                    )
+                                ),
+                                BufferSlice(
+                                    BufferLoad(
+                                        positions_src,
+                                        [s, Ramp(0, 1, seq_tile), Ramp(0, 1, 2)],
+                                    )
+                                ),
+                                output=coeff_l1,
                             )
-                            atomic.copy(coeff_src, output=coeff_l1)
                             _flash_mask_synth(
                                 coeff=coeff_l1,
                                 lane_ramp=lane_ramp_const,
@@ -1227,6 +1282,15 @@ class SDPAFlash(ScriptOp):
         context_len = k.shape[2]
 
         mask = self.attention_mask
+        if self.mask_query_positions is not None:
+            # The device synthesises the mask from the runtime positions and never reads
+            # attention_mask, so emulate that mask, not the operand. Rows are
+            # [-PWORD*(pos//PWORD), pos%PWORD], broadcast over the lanes.
+            _p = np.asarray(self.mask_query_positions).reshape(-1, 2, PWORD)
+            _qpos = (-_p[:, 0, 0] + _p[:, 1, 0]).astype(np.int64)
+            _keys = np.arange(context_len)
+            mask = np.where(_keys[None, :] <= _qpos[:, None], 0.0, -10000.0).astype(np.float32)
+            mask = mask.reshape(1, 1, len(_qpos), context_len // PWORD, PWORD)
         _n_mask_leading = mask.ndim - 3
         _mask_batch = mask.shape[0] if _n_mask_leading >= 2 else 1
         _mask_heads = mask.shape[_n_mask_leading - 1] if _n_mask_leading >= 1 else 1

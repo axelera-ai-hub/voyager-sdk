@@ -154,7 +154,9 @@ transform(const AxDataInterface &input, const AxDataInterface &output,
       input_mat(info.ranges).copyTo(output_mat);
     } else {
       if (prop->fill) {
-        output_mat.setTo(*prop->fill);
+        //  The fill is an int8 zero point but the matrix is uint8, where
+        //  setTo would saturate a negative value to 0: write its bit pattern.
+        output_mat.setTo(static_cast<uint8_t>(*prop->fill));
       }
       input_mat.copyTo(output_mat(info.ranges));
     }

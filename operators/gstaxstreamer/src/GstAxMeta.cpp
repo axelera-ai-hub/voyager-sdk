@@ -1,6 +1,7 @@
 // Copyright Axelera AI, 2024
 #include "GstAxMeta.hpp"
 
+#include <algorithm>
 #include <numeric>
 #include <string>
 

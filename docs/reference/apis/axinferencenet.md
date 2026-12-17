@@ -1,3 +1,7 @@
+---
+title: "AxInferenceNet C++ Reference"
+---
+
 # AxInferenceNet C++ Reference
 
 **Note:** This interface is still under development and is subject to change. The core functionality will remain the same, but interfaces and type names may change.
@@ -14,7 +18,7 @@ The Voyager SDK provides a rich set of APIs for C++ computer vision inference, a
 
 * Additional preprocessing such as cropping, letterboxing, normalization, and quantization is performed efficiently.
 
-* Plugins to support postprocess of the inference such as dequantization and Non-Maximal Suppression are provided.
+* Plugins to support postprocessing of the inference output, such as dequantization and Non-Maximal Suppression, are provided.
 
 * Plugins to support performing those operations efficiently on the host are provided for all model-zoo networks, and these can be used as a basis for writing your own decoding plugins.
 
@@ -34,23 +38,23 @@ The plugins that make up the pipeline are not GStreamer-specific, and the same p
 
 The GStreamer elements that Axelera AI provides are documented in [Axelera GStreamer Operators](../pipeline/gst-operators.md).
 
-### class Ax::InferenceNet
+## class Ax::InferenceNet
 
 AxInferenceNet is the engine of the pipeline. It is an asynchronous interface into which the user pushes input frames, and when the frame has exited the pipeline, a callback is issued with the result.
 
 ### push_new_frame
 ```cpp
 void push_new_frame(std::shared_ptr<void> &&buffer,
-      const AxVideoInterface &video, MetaMap &metamap, int stream_id = 0);
+      const AxVideoInterface &video, MetaMap &axmetamap, int stream_id = 0);
 ```
 
 This enqueues a frame into the pipeline. When this frame is complete, the [InferenceDoneCallback](#inferencedonecallback) will be called.
 
-`buffer` this is an opaque handle that is not used directly by AxInferenceNet, but ownership is retained until the frame has exited the pipeline. The user can use this to ensure that any image buffers or associated data of the frame are not deallocated prematurely. It is advised that the user creates their own type, see the worked [AxInferenceNet C++ Example](../../tutorials/examples/axinferencenet-basic.md).
+`buffer` this is an opaque handle that is not used directly by AxInferenceNet, but ownership is retained until the frame has exited the pipeline. The user can use this to ensure that any image buffers or associated data of the frame are not deallocated prematurely. It is advised that the user creates their own type, see the worked example [AxInferenceNet Basic Object Detection](../../tutorials/examples/axinferencenet-basic.md).
 
 `video` this indicates the image data format.
 
-`metamap` this parameter is a reference to a mutable map to receive the results of decoding the inference output.
+`axmetamap` this parameter is a reference to a mutable map to receive the results of decoding the inference output.
 
 `stream_id` it is up to the user whether or how to use this field, it is only used internally when calculating the latency of operators in the pipeline. See [LatencyCallback](#axlatencycallback).
 
@@ -96,7 +100,7 @@ The members of `CompletedFrame` are:
 
 `stream_id` this is the ID passed to [`push_new_frame`](#push_new_frame).
 
-`frame_id` this is a sequentially per-stream ID.
+`frame_id` this is a sequential per-stream ID.
 
 `buffer_handle` this is the handle passed to [`push_new_frame`](#push_new_frame). If the user wishes to gain ownership, they should move out of it thus:
 
@@ -111,7 +115,7 @@ auto user_frame = std::static_pointer_cast<UserFrame>(std::move(completed.buffer
 using LatencyCallback = std::function<void(const std::string &opname, uint64_t throughput_ns, uint64_t latency_ns)>;
 ```
 
-This callback is passed to `Ax::InferenceNet` at construction and is called whenever an operator in the pipeline (e.g., normalization or inference) completes. It can be a default constructed.
+This callback is passed to `Ax::InferenceNet` at construction and is called whenever an operator in the pipeline (e.g., normalization or inference) completes. It can be default-constructed.
 
 The parameters are:
 
@@ -123,13 +127,11 @@ The parameters are:
 
 ## Asynchronous execution
 
-AxInferenceNet chooses how to drive the accelerator from the model's batch size, with no property to set.
+AxInferenceNet drives the accelerator through the asynchronous executor, with no property to set. That executor submits without blocking and receives completions on the runtime's own threads, so several submissions are in flight on one instance at once and the pipeline is always in its low-latency mode. `max_inflight` and `max_pending` bound that concurrency, and `double_buffer` is ignored because the executor does not need it.
 
-A model compiled with a batch size of 1, which is how most Axelera models perform best, runs on the asynchronous executor. That executor submits without blocking and receives completions on the runtime's own threads, so several frames are in flight on one instance at once and the pipeline is always in its low-latency mode. `max_inflight` and `max_pending` bound that concurrency, and `double_buffer` is ignored because the executor does not need it.
+A batched model gathers a batch of frames and submits it as one inference. At end of input a partial batch is submitted, and only its frames are returned.
 
-A batched model runs on the blocking executor, one batch per call on a dedicated worker thread per instance. `double_buffer` applies there.
-
-Frames still reach [InferenceDoneCallback](#inferencedonecallback) in order in both cases. Because a failed frame is reported rather than dropped, a callback should check [`inference_failed`](#inferencedonecallback) before reading the tensor data.
+Frames reach [InferenceDoneCallback](#inferencedonecallback) in order. Because a failed frame is reported rather than dropped, a callback should check [`inference_failed`](#inferencedonecallback) before reading the tensor data.
 
 ## Ax::InferenceNetProperties
 
@@ -165,19 +167,21 @@ struct Ax::InferenceNetProperties {
   Ax::OperatorProperties postproc[Ax::MAX_OPERATORS];
 };
 ```
-`model` path to the Axelera model. If this is compiled using the pipeline builder it will be located at `build/networkname/modelname/1/model.json`
+`model` path to the Axelera model. If this is compiled using the Pipeline Builder it will be located at `build/networkname/modelname/1/model.json`
 
-`double_buffer` double buffering is an optimization to increase throughput by overlaying host to device data transfer with inference execution. It typically improves throughput from 10-40% depending on the model. However, enabling it has a drawback of increasing latency. It applies to batched models only: a batch-size-1 model runs on the asynchronous executor described in [Asynchronous execution](#asynchronous-execution), which keeps several frames in flight per instance instead, and this property is ignored.
+`double_buffer` double buffering is an optimization to increase throughput by overlaying host to device data transfer with inference execution. It typically improves throughput by 10-40% depending on the model. However, enabling it has a drawback of increasing latency. AxInferenceNet ignores it on the asynchronous executor described in [Asynchronous execution](#asynchronous-execution), which keeps several submissions in flight per instance instead. It applies only to a batched model on the level-zero target.
 
-`dmabuf_inputs` enabling this causes the use of Linux DMA Buffers for transferring data to the Metis accelerator. This is ignored on systems that do not support DMA Bufs. This should always be enabled.
+`dmabuf_inputs` enabling this causes the use of Linux DMA Buffers for transferring data to the AIPU. This is ignored on systems that do not support DMA Bufs. This should always be enabled.
 
-`dmabuf_outputs` enabling this causes the use of Linux DMA Buffers for transferring data *from* the Metis accelerator. This is ignored on systems that do not support DMA Buffers. Enabling this causes an increase in throughput but with a trade-off in latency. It should usually be enabled unless the application is very sensitive to latency.
+`dmabuf_outputs` enabling this causes the use of Linux DMA Buffers for transferring data *from* the AIPU. This is ignored on systems that do not support DMA Buffers. Enabling this causes an increase in throughput but with a trade-off in latency. It should usually be enabled unless the application is very sensitive to latency.
 
 `skip_stride` / `skip_count` at present these members are ignored.
 
-`num_children` how many instances of the model should be instantiated per device. Most Axelera models perform best when compiled with a batch size of 1. In this case `num_children` is equal to the number of AIPU cores the model will execute on. Increasing this value up to 4 will increase throughput. But at present it will result in increased latency. In most single model applications this should be passed as 4 unless the application is very sensitive to latency. 0 is considered as equivalent to 1.
+`num_children` how many instances of the model should be instantiated per device. Most Axelera models perform best when compiled with a batch size of 1. In this case `num_children` is equal to the number of AIPU cores the model will execute on. Increasing this value up to the number of AIPU cores on the device (4 on Metis, 8 on Europa) will increase throughput, but at present it will result in increased latency. In most single model applications this should be passed as the device's core count unless the application is very sensitive to latency. 0 is considered as equivalent to 1.
 
-`max_inflight` / `max_pending` these tune the asynchronous executor described in [Asynchronous execution](#asynchronous-execution). `max_inflight` is how many frames may be in flight on one instance; `max_pending` is how many may be submitted but not yet completed. The defaults suit most pipelines. Both are ignored for batched models, and neither is exposed as a GStreamer element property.
+`margin` used in secondary models: before an ROI from `meta` is cropped, its left and right sides are each moved out by this fraction (0 to 1) of its width, and its top and bottom by this fraction of its height. 0 means no margin. The `.axnet` key is `margin`.
+
+`max_inflight` / `max_pending` these tune the asynchronous executor described in [Asynchronous execution](#asynchronous-execution). `max_inflight` is how many submissions may be in flight on one instance; `max_pending` is how many may be submitted but not yet completed. A submission is one frame, or one batch for a batched model. The defaults suit most pipelines. Neither is exposed as a GStreamer element property.
 
 `which_cl` / `max_buffers` these select the OpenCL device and cap the buffer pool. They are not currently documented and should be left at their defaults.
 
@@ -185,25 +189,25 @@ struct Ax::InferenceNetProperties {
 
 `meta` used in secondary models, it indicates the name of the AxMetaBase class which contains the ROI information for performing secondary (or cascaded) inference.
 
-`device` used on hosts that have multiple Metis devices. it should be a comma separated list of device names as obtained from [`axdevice`](../tools/axdevice.md). If empty then the first available device will be used.
+`devices` used on hosts that have multiple Axelera AI devices. It should be a comma separated list of device names as obtained from [`axdevice`](../tools/axdevice.md). If empty then the first available device will be used.
 
 `preproc` / `postproc` a list of properties defining preprocessing and postprocessing operators.
 
-**Note:** The maximum length of each list is 8. This limit is arbitrary and exists for legacy reasons, it will be relaxed in the future.
+**Note:** The maximum length of each list is 8. This limit is arbitrary and exists for legacy reasons, it will be relaxed in the future. The operators must fill the list from index 0 without gaps: a non-empty `lib` after an empty one is an error.
 
-Preprocessing operators are executed on a frame *before* inference. They typically involve operations such as color conversion, scaling, normalization, padding, quantization, and sometimes some data restructuring that is more efficiently performed on the host processor than the Metis. Generally, it is best to fuse as many of these operations together as possible, for example performing normalization and quantization at the same time is faster than having two separate operators. These operators typically consist of one more AxInPlace or AxTransform operators.
+Preprocessing operators are executed on a frame *before* inference. They typically involve operations such as color conversion, scaling, normalization, padding, quantization, and sometimes some data restructuring that is more efficiently performed on the host processor than the AIPU. Generally, it is best to fuse as many of these operations together as possible, for example performing normalization and quantization at the same time is faster than having two separate operators. These operators typically consist of one or more AxInPlace or AxTransform operators.
 
-Postprocessing operators are executed on a frame *after* inference. They typically involve operations such as dequantization, depadding, data restructuring that is more efficiently performed on the host processor than the Metis. Also operations such as NMS, and converting the resulting inference data into AxMetaBase objects for easy access in business logic.
+Postprocessing operators are executed on a frame *after* inference. They typically involve operations such as dequantization, depadding and data restructuring that are more efficiently performed on the host processor than the AIPU, as well as operations such as NMS and converting the resulting inference data into AxMetaBase objects for easy access in business logic.
 
 There are many preprocessing and postprocessing operators provided and they are documented in [Axelera GStreamer Operators](../pipeline/gst-operators.md). Users can also write their own, using the existing operators as inspiration.
 
 Each preproc or postproc operator accepts the following parameters:
 
-`lib` name of the plugin, for example `"libtransform_resize.so"`. The plugin must be loadable via LD_LIBRARY_PATH.
+`lib` name of the plugin, for example `"libtransform_resize.so"`, `"transform_resize"` or an absolute path. A relative name is looked up in the directory named by the `AX_SUBPLUGIN_PATH` environment variable if it is set, otherwise via LD_LIBRARY_PATH.
 
 `options` a semi-colon separated list of colon separated key:value pairs. For example `"width:640;height:640;padding:114;letterbox:1"`.
 
-`mode` relevant only to AxInPlace plugins, and now deprecated. It is ignored.
+`mode` relevant only to AxInPlace plugins, and now deprecated. The value `meta` tells AxInferenceNet that the plugin only reads and writes metadata, so the frame buffer is not mapped for it; any other value is ignored.
 
 `batch` ignored.
 
@@ -213,11 +217,11 @@ Determining the correct options for Ax::InferenceNet requires careful design; co
 
 For this reason there is a utility to create them. When inference.py runs it emits a file at `build/<network>/<network>.axnet` which can be read directly by `Ax::read_inferencenet_properties`.
 
-The format of this file for YOLOV8 might look for example:
+For YOLOv8, for example, the file looks like this:
 
 ```
 model=build/ces2025-ls/yolov8s-fruit/1/model.json
-devices=metis-0:3:0
+devices=metis-0-3-0
 double_buffer=True
 dmabuf_inputs=True
 dmabuf_outputs=True
@@ -256,10 +260,10 @@ std::unique_ptr<InferenceNet> create_inference_net(
 
 Create an instance of Ax::InferenceNet.
 
-`properties` This is used to configure the model, pre and post proc operators,.
+`properties` This is used to configure the model, pre and post proc operators.
 
-`logger` An Ax::Logger instance that collects and forward logging messages.
+`logger` An Ax::Logger instance that collects and forwards logging messages.
 
-`done_callback` this is the callback which is called whenever a frame exits the pipeline, See [InferenceDoneCallback](#inferencedonecallback)
+`done_callback` this is the callback which is called whenever a frame exits the pipeline; see [InferenceDoneCallback](#inferencedonecallback).
 
-`latency_callback` this is the callback whenever an operator completes. It is used to diagnose latency problems., See [LatencyCallback](#axlatencycallback)
+`latency_callback` this is the callback whenever an operator completes. It is used to diagnose latency problems; see [LatencyCallback](#axlatencycallback).

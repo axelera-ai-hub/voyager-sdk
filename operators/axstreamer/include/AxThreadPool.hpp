@@ -34,10 +34,18 @@ template <typename Arg> class threaded_runner
 
   ~threaded_runner()
   {
-    for (auto &w : workers) {
-      w.request_stop();
+    // Stop under the lock, or a worker between its predicate check and its
+    // wait misses the notify. Join before cv and m are destroyed.
+    {
+      std::unique_lock<std::mutex> lock(m);
+      for (auto &w : workers) {
+        w.request_stop();
+      }
     }
     cv.notify_all();
+    for (auto &w : workers) {
+      w.join();
+    }
   }
 
   /// @brief Run a set of tasks in parrallel

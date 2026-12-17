@@ -15,7 +15,7 @@ from .. import config, gst_builder, logging_utils
 from ..torch_utils import torch
 from .base import PreprocessOperator, builtin
 from .context import PipelineContext
-from .utils import insert_color_convert, inspect_resize_status, add_alpha_channel
+from .utils import insert_color_convert, inspect_resize_status, add_alpha_channel, vulkan_option
 
 if not hasattr(Image, "Resampling"):  # if Pillow<9.0
     Image.Resampling = Image
@@ -104,10 +104,11 @@ class Letterbox(PreprocessOperator):
             context.resize_status = types.ResizeMode.LETTERBOX_CONTAIN
 
     def build_gst(self, gst: gst_builder.Builder, stream_idx: str):
-        if gst.getconfig().opencl:
+        if gst.getconfig().cl_operators:
             gst.axtransform(
                 lib='libtransform_resize_cl.so',
-                options=f'width:{self.width};height:{self.height};padding:{self.pad_val};letterbox:1;scale_up:{int(self.scaleup)}',
+                options=f'width:{self.width};height:{self.height};padding:{self.pad_val};letterbox:1;scale_up:{int(self.scaleup)}'
+                + vulkan_option(gst),
             )
         else:
             gst.axtransform(
@@ -240,7 +241,7 @@ class ConvertColor(PreprocessOperator):
 
     def build_gst(self, gst: gst_builder.Builder, stream_idx: str):
         vaapi = gst.getconfig() is not None and gst.getconfig().vaapi
-        opencl = gst.getconfig() is not None and gst.getconfig().opencl
+        opencl = gst.getconfig() is not None and gst.getconfig().cl_operators
         format = f'{self.format.split("2")[1].lower()}'
         insert_color_convert(gst, format, vaapi, opencl)
 
@@ -275,7 +276,7 @@ class ConvertColorInput(PreprocessOperator):
 
     def build_gst(self, gst: gst_builder.Builder, stream_idx: str):
         vaapi = gst.getconfig() is not None and gst.getconfig().vaapi
-        opencl = gst.getconfig() is not None and gst.getconfig().opencl
+        opencl = gst.getconfig() is not None and gst.getconfig().cl_operators
         insert_color_convert(gst, self.format, vaapi, opencl)
 
     def exec_torch(
@@ -341,10 +342,12 @@ class FaceAlign(PreprocessOperator):
         master_key = f'master_meta:{self._where};' if self._where else str()
         association_key = f'association_meta:{self._association};' if self._association else str()
 
-        if gst.getconfig().opencl:
+        if gst.getconfig().cl_operators:
             lib = 'libtransform_facealign_cl.so'
+            vulkan = vulkan_option(gst)
         else:
             lib = 'libtransform_facealign.so'
+            vulkan = ''
         gst.axtransform(
             lib=lib,
             options=f'{master_key}'
@@ -355,7 +358,7 @@ class FaceAlign(PreprocessOperator):
             f'template_keypoints_x:{",".join(map(str, self.template_keypoints_x))};'
             f'template_keypoints_y:{",".join(map(str, self.template_keypoints_y))};'
             f'use_self_normalizing:{int(self.use_self_normalizing)};'
-            f'save_aligned_images:{int(self.save_aligned_images)}',
+            f'save_aligned_images:{int(self.save_aligned_images)}' + vulkan,
         )
 
     def exec_torch(self, image, meta=None):
@@ -1021,10 +1024,11 @@ class Polar(PreprocessOperator):
     format: types.ColorFormat = None
 
     def build_gst(self, gst: gst_builder.Builder, stream_idx: str):
-        opencl = gst.getconfig() is not None and gst.getconfig().opencl
+        opencl = gst.getconfig() is not None and gst.getconfig().cl_operators
         out = get_output_format_spec(self.format)
 
         oplib = 'libtransform_polar_cl.so' if opencl else 'libtransform_polar.so'
+        vulkan = vulkan_option(gst) if opencl else ''
         sizestr = (
             f'size:{self.size};' if self.size else f'width:{self.width};height:{self.height};'
         )
@@ -1034,7 +1038,7 @@ class Polar(PreprocessOperator):
             f'{sizestr}'
             f'inverse:{int(self.inverse)};'
             f'linear_polar:{int(self.linear_polar)};'
-            f'max_radius:{self.max_radius}{out}',
+            f'max_radius:{self.max_radius}{out}' + vulkan,
         )
 
     def exec_torch(self, image):
@@ -1091,7 +1095,7 @@ class Perspective(PreprocessOperator):
             )
 
     def build_gst(self, gst: gst_builder.Builder, stream_idx: str):
-        opencl = gst.getconfig() is not None and gst.getconfig().opencl
+        opencl = gst.getconfig() is not None and gst.getconfig().cl_operators
         matrix = np.array(self.camera_matrix).reshape(3, 3)
         if self.invert:
             matrix = np.linalg.inv(matrix)
@@ -1100,7 +1104,7 @@ class Perspective(PreprocessOperator):
             out = get_output_format_spec(self.format)
             gst.axtransform(
                 lib='libtransform_perspective_cl.so',
-                options=f'matrix:{matrix}{out}',
+                options=f'matrix:{matrix}{out}' + vulkan_option(gst),
             )
         else:
             vaapi = False  # Gst perspective element doesn't respect from offsets and strides in VAsurfaces (GstVideoMeta)
@@ -1131,13 +1135,14 @@ class CameraUndistort(PreprocessOperator):
             raise ValueError("Number of distort coeficients must be 5")
 
     def build_gst(self, gst: gst_builder.Builder, stream_idx: str):
-        if gst.getconfig().opencl:
+        if gst.getconfig().cl_operators:
             out = get_output_format_spec(self.format)
             gst.axtransform(
                 lib='libtransform_barrelcorrect_cl.so',
                 options=f'camera_props:{self.fx},{self.fy},{self.cx},{self.cy};'
                 f'normalized_properties:{int(self.normalized)};'
-                f'distort_coefs:{",".join(str(coef) for coef in self.distort_coefs)}{out}',
+                f'distort_coefs:{",".join(str(coef) for coef in self.distort_coefs)}{out}'
+                + vulkan_option(gst),
             )
         else:
             # for non OpenCL path camera matrix need to be denormalized in yaml file
@@ -1233,7 +1238,7 @@ class VideoFlip(PreprocessOperator):
     ) -> Union[torch.Tensor, types.Image]:
         if self._first:
             LOG.warning("This rotation is not implemented for torch pipeline")
-            self._first = True
+            self._first = False
         return image  # No-op for torch, as rotation is not implemented yet
 
 
@@ -1246,6 +1251,9 @@ class _AddTiles(PreprocessOperator):
     tiling: config.TilingConfig
     model_width: int = 0
     model_height: int = 0
+
+    def _post_init(self):
+        self._first = True
 
     def configure_model_and_context_info(
         self,

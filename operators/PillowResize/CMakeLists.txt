@@ -18,7 +18,12 @@ if(NOT EXISTS ${CMAKE_BINARY_DIR}/CMakeCache.txt)
 
 endif()
 
-SET (CMAKE_CXX_FLAGS "-ftree-vectorize -march=native -O2")
+SET (CMAKE_CXX_FLAGS "-ftree-vectorize -O2")
+include(CheckCXXCompilerFlag)
+check_cxx_compiler_flag(-march=native HAVE_MARCH_NATIVE)
+if(HAVE_MARCH_NATIVE)
+  string(APPEND CMAKE_CXX_FLAGS " -march=native")
+endif()
 
 # (un)set: cmake -DCVV_DEBUG_MODE=OFF ..
 option(CVV_DEBUG_MODE "cvvisual-debug-mode" OFF)

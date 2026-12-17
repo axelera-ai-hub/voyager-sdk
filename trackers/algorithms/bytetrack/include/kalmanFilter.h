@@ -1,3 +1,5 @@
+// Copyright Axelera AI, 2024
+// Derived from ByteTrack (MIT, Copyright (c) 2021 Yifu Zhang), see licenses/LICENSE-bytetrack.txt
 #pragma once
 
 #include "dataType.h"

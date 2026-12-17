@@ -3,6 +3,12 @@ title: "Cascaded Pipelines"
 ---
 # Cascaded Pipelines
 
+> [!WARNING]
+> **Deprecated:** the YAML pipeline flow (`deploy.py`, `inference.py`, YAML network files and
+> `InferenceStream`). Build new applications with the
+> [Pipeline Builder](../reference/pipeline-builder/README.md), starting from a Model Zoo recipe.
+> [Moving from YAML pipelines](../reference/pipeline-builder/README.md#moving-from-yaml-pipelines) gives the replacement for each step.
+
 How to chain two models together so the output of the first feeds the input of the second.
 
 A typical use case: a detector finds objects of interest, then a classifier runs on each detected region to make a finer prediction.
@@ -51,29 +57,39 @@ The SDK ships a ready-to-run cascade: SSD-MobileNetV1 detects objects (filtering
 > The first run will compile both models for your hardware, which takes longer than single-model pipelines. This is a one-time process — subsequent runs use the cached compiled models.
 
 
-The YAML definition for this pipeline is at `ax_models/cascade/ssd-mobilenetv1-resnet50.yaml`:
+The YAML definition for this pipeline is at `ax_models/reference/cascade/with_tracker/ssd-mobilenetv1-resnet50.yaml`. Its `pipeline` section is:
 
 ```yaml
 pipeline:
-  - SSD-MobileNetV1-COCO:
+  - detections:
+      model_name: SSD-MobileNetV1-COCO
       template_path: $AXELERA_FRAMEWORK/pipeline-template/ssd-tensorflow.yaml
       postprocess:
         - decode-ssd-mobilenet:
             conf_threshold: 0.4
             label_filter: bottle
-            overwrite_labels: True
+  - tracking:
+      model_name: tracker
+      input:
+        source: full
+        color_format: RGB
+      cv_process:
         - tracker:
-            algorithm: sort    # optional: adds persistent track IDs
-
-  - ResNet50-ImageNet1K:
+            algorithm: oc-sort
+            bbox_task_name: detections
+  - classifications:
+      model_name: ResNet50-ImageNet1K
       input:
         type: image
         source: roi
-        where: SSD-MobileNetV1-COCO
+        where: tracking
         label_filter: bottle
         which: CENTER
         top_k: 10
       preprocess:
+        - resize:
+            width: 224
+            height: 224
         - torch-totensor:
         - normalize:
             mean: 0.485, 0.456, 0.406
@@ -81,11 +97,9 @@ pipeline:
       postprocess:
         - topk:
             k: 1
-            labels: $$labels$$
-            num_classes: $$num_classes$$
 ```
 
-The optional `tracker` step adds persistent object IDs across frames before the classifier runs. This is useful if you want to track which tracked object has which wine classification over time.
+The `tracking` task adds persistent object IDs across frames before the classifier runs, and the classifier takes its ROIs from it (`where: tracking`). This is useful if you want to know which tracked object has which wine classification over time.
 
 ---
 
@@ -112,7 +126,7 @@ postprocess:
   - decode-ssd-mobilenet:
       label_filter: car
   - tracker:
-      algorithm: oc-sort    # sort, oc-sort, bytetrack, scalarmot
+      algorithm: oc-sort    # sort, scalarmot, oc-sort, bytetrack, tracktrack
 ```
 
 See [GStreamer Operators — inplace_tracker](../reference/pipeline/gst-operators.md#inplace_tracker) for tracking algorithm options.

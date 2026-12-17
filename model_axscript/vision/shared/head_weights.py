@@ -23,10 +23,9 @@ check, reading back as a multiple of the real class count.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import hashlib
-import os
 from pathlib import Path
-import urllib.request
+
+from model_axscript.shared import pinned_fetch
 
 #: Where mmsegmentation writes a decode head's parameters, which is the layout both published
 #: heads are released in. Every key under it is a LAYER, so one this card's `layout` does not
@@ -230,30 +229,11 @@ def refuse_unknown(head, sizes: tuple[str, ...], what: str) -> None:
 
 
 def fetch_pinned(url: str, path: Path, digest: str) -> Path:
-    """`path`, downloaded from `url` once, refused unless its sha256 is `digest`.
-
-    A head fetched over the network decides what the device graph computes, and the only check
-    before this was that a few state-dict keys were present, which a truncated or substituted
-    file can still satisfy. The digest is verified on a cached file too, so a cache corrupted
-    after the download is caught rather than reused for every build after it.
-    """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not path.exists():
-        print(f"[head] downloading {url} -> {path}")
-        # Fetch beside the cache entry and rename, so an interrupted download cannot leave a
-        # truncated file at the path every later build reads. The pid keeps two builds racing
-        # on the shared cache off each other's temporary.
-        part = path.with_name(f"{path.name}.{os.getpid()}.part")
-        try:
-            urllib.request.urlretrieve(url, part)
-            os.replace(part, path)
-        finally:
-            part.unlink(missing_ok=True)
-    actual = hashlib.sha256(path.read_bytes()).hexdigest()
-    if actual != digest:
-        raise ValueError(
-            f"{path} is not the file this recipe is pinned to: its sha256 is {actual}, and "
-            f"{url} is pinned to {digest}. Delete the file so the build fetches it again, or "
-            f"name your own head file in place of a published backbone size."
-        )
-    return path
+    """`pinned_fetch.fetch_pinned`, worded for a published head."""
+    return pinned_fetch.fetch_pinned(
+        url,
+        path,
+        digest,
+        tag="head",
+        remedy="name your own head file in place of a published backbone size",
+    )

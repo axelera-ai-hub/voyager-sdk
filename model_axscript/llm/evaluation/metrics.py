@@ -16,7 +16,6 @@ import logging
 from pathlib import Path
 from typing import Callable, Optional
 
-import numpy as np
 import torch
 
 from ..generate import (
@@ -28,10 +27,15 @@ from ..generate import (
     build_quantized_model,
     decode_prefill_consistency,
     device_perplexity,
+    quantize_options,
 )
+from ..artifact_key import artifact_key, cache_ok, quant_key, write_cache_key
 from ..implementation import get_implementation
+from ...shared.artifact_contract import bucket_graph_name
 from ..models.architecture import get_architecture
 from ..quantized_model import QuantizedModel
+from ..shared.benchmark_size import fixed_length_prompt
+from ...shared.hardware import DEFAULT_CAL_THREADS, calibration_threads
 from .scoring import perplexity
 
 logger = logging.getLogger(__name__)
@@ -126,22 +130,27 @@ class EvalContext:
         in a second pass (DeltaNet) needs it in both places or only the first one works.
         """
         target = next(model.parameters(), torch.empty(0)).device
-        return [b.to(target) if hasattr(b, "to") else b for b in calibration]
+        moved = [b.to(target) if hasattr(b, "to") else b for b in calibration]
+        # Keeps the stacking's sample indices (quant.CalibrationBatches) for the clip search.
+        return calibration.replace(moved) if hasattr(calibration, "rows") else moved
 
     def perf_prompt(self):
-        """The performance-run prompt: the seed text, or a token-id sequence of
-        prompt_tokens tokens (tiled from the seed) for benchmarking TTFT vs length.
+        """The performance-run prompt: the seed text, or exactly prompt_tokens token ids
+        (the seed tiled) for benchmarking TTFT vs length.
 
-        Clamped to context_len - 1 so at least one token can be generated.
+        Exact or refused: a size that leaves the context no position for an answer raises,
+        naming the largest that fits, rather than timing a shorter prompt.
         """
         seed_text = self.prompt if self.prompt is not None else self.config.prompt
         if self.prompt_tokens is None:
             return seed_text
-        n = min(self.prompt_tokens, self.config.context_len - 1)
-        if n != self.prompt_tokens:
-            logger.warning("prompt_tokens %d clamped to %d (context_len)", self.prompt_tokens, n)
-        seed = self.get_tokenizer()(seed_text, return_tensors="np").input_ids[0]
-        return np.tile(seed, n // len(seed) + 1)[:n]
+        largest = self.config.context_len - 1
+        if self.prompt_tokens > largest:
+            raise ValueError(
+                f"prompt_tokens {self.prompt_tokens} leaves no room for an answer in the "
+                f"{self.config.context_len}-token context; at most {largest}"
+            )
+        return fixed_length_prompt(self.get_tokenizer(), seed_text, self.prompt_tokens)
 
     def load_reference(self) -> torch.nn.Module:
         """The float reference model, loaded once and cached.
@@ -154,7 +163,10 @@ class EvalContext:
                 arch = get_architecture(self.architecture)
                 # quantize_lm_head only when asked: architectures without a device head have no
                 # such config field, and passing it would fail their config override.
-                overrides = {"quantize_attention": True}
+                # The implementation's own load flags first, exactly as the build applies them
+                # (`generate.export_quantized_model`), or the gate calibrates a different model.
+                implementation = get_implementation(self.config.implementation)
+                overrides = {**implementation.load_overrides, "quantize_attention": True}
                 if self.device_lm_head:
                     overrides["quantize_lm_head"] = True
                 self._reference = arch.load_pretrained(
@@ -178,60 +190,38 @@ class EvalContext:
         calibration pass is not repeated.
         """
         if self._quantized is None:
+            get_implementation(self.config.implementation).check_build(self.config)
             calib = self._get_calibration()
             logger.info(
                 "calibrating + quantizing reference model (%d calibration samples)", len(calib)
             )
             model = self.load_reference()
-            get_architecture(self.architecture).quantize(
-                model,
-                self._calibration_on(model, calib),
-                smooth_alpha=self.config.smooth_alpha,
-                qk_alpha=self.config.qk_alpha,
+            from ..shared.config import (
+                clip_down_proj_setting,
+                per_token_down_proj_enabled,
+                two_plane_softmax_enabled,
             )
+
+            if two_plane_softmax_enabled(self.config):
+                from ..modules import enable_two_plane_softmax
+
+                enable_two_plane_softmax(model)
+            if per_token_down_proj_enabled(self.config):
+                from ..quant import enable_per_token_input
+
+                enable_per_token_input(model)
+            from ..quant import apply_down_proj_clip
+
+            apply_down_proj_clip(model, self.architecture, clip_down_proj_setting(self.config))
+            arch = get_architecture(self.architecture)
+            with calibration_threads(self._cal_threads()):
+                arch.quantize(
+                    model,
+                    self._calibration_on(model, calib),
+                    **quantize_options(arch, self.config),
+                )
             self._quantized = model
         return self._quantized
-
-    def _quant_key(self) -> dict:
-        """The inputs that determine the quantized bundle (calibration + smoothing)."""
-        c = self.config
-        return {
-            "repo_id": c.repo_id,
-            "architecture": self.architecture,
-            "calib_budget": c.calib_budget,
-            "smooth_alpha": c.smooth_alpha,
-            "qk_alpha": c.qk_alpha,
-            # Quantizes + unties the head, so the bundle itself differs.
-            "device_lm_head": self.device_lm_head,
-        }
-
-    def _artifact_key(self) -> dict:
-        """The inputs that determine the compiled artifact (the bundle + the compile shape)."""
-        c = self.config
-        return {
-            "quant": self._quant_key(),
-            "implementation": c.implementation,
-            "context_len": c.context_len,
-            "chunk_len": c.chunk_len,
-            "num_cores": getattr(c, "num_cores", 1),
-            # A compile-time memory budget: changing it changes the buffer placement, so
-            # a cached artifact built at another value must not be reused.
-            "resources": getattr(c, "resources", 1.0),
-            "phases": sorted(c.phases),
-            "target": c.target,
-            "generation": c.generation,
-        }
-
-    @staticmethod
-    def _cache_ok(d: Path, key: dict) -> bool:
-        """A cached product is reusable if its recorded key matches, OR it predates keyed caching
-        (no cache_key.json -> legacy, trust it)."""
-        f = d / "cache_key.json"
-        return (not f.exists()) or json.loads(f.read_text()) == key
-
-    @staticmethod
-    def _write_cache_key(d: Path, key: dict) -> None:
-        (d / "cache_key.json").write_text(json.dumps(key, indent=2, sort_keys=True, default=str))
 
     def bundle(self):
         """The exported QuantizedModel bundle (calibrate + quantize + record LUT ranges + export).
@@ -243,34 +233,68 @@ class EvalContext:
         cache only feeds the device compile.)
         """
         if self._bundle is None:
+            # Before any download, calibration or implementation exporter: a refused option
+            # costs nothing.
+            get_implementation(self.config.implementation).check_build(self.config)
             bundle_dir = Path(self.config.artifact_dir) / "quantized_model"
-            key = self._quant_key()
+            key = quant_key(self.config)
             if (
                 "quant" not in self.rebuild
                 and (bundle_dir / "quantized_model.json").exists()
-                and self._cache_ok(bundle_dir, key)
+                and cache_ok(bundle_dir, key)
             ):
                 logger.info("reusing quantized bundle at %s (cache key matches)", bundle_dir)
                 self._bundle = QuantizedModel.load(bundle_dir)
             else:
-                arch = get_architecture(self.architecture)
-                if getattr(self.config, "parallel", False) and self._quantized is None:
-                    # Fold LUT-range (+ decode-scale) recording INTO the calibration passes.
-                    arch.set_calibration_recording(self.load_reference(), True)
-                    model = self.quantized_model()
-                    arch.set_calibration_recording(model, False)
-                else:
-                    model = self.quantized_model()
-                    logger.info("recording LUT ranges + exporting quantized bundle")
-                    arch.record_lut_ranges(
-                        model, self._calibration_on(model, self._get_calibration())
-                    )
-                self._bundle = build_quantized_model(self.architecture, model)
+                with calibration_threads(self._cal_threads()):
+                    self._bundle = self._export_bundle()
                 if self.save_quantized_model:
                     self._bundle.save(bundle_dir)
-                    self._write_cache_key(bundle_dir, key)
+                    write_cache_key(bundle_dir, key)
                     logger.info("saved quantized bundle to %s", bundle_dir)
         return self._bundle
+
+    def _cal_threads(self) -> int:
+        """The thread count calibration runs at: the config's, or the default for a config that
+        predates the field (a stand-in, an older subclass). See shared.hardware."""
+        return int(getattr(self.config, "cal_threads", DEFAULT_CAL_THREADS))
+
+    def _export_bundle(self):
+        """Calibrate, quantize, record LUT ranges and export: the uncached half of `bundle()`.
+
+        Its own calibration pass, not the build's `generate.export_quantized_model`, so it is
+        pinned to the configured thread count by `bundle()` as that one is by its caller.
+        """
+        impl = get_implementation(self.config.implementation)
+        bundle = impl.export_quantized_model(self.config)
+        if bundle is not None:
+            return bundle
+        arch = get_architecture(self.architecture)
+        from ..shared.config import (
+            clip_down_proj_enabled,
+            clip_down_proj_setting,
+            per_token_down_proj_enabled,
+            two_plane_softmax_enabled,
+        )
+
+        clipped = clip_down_proj_enabled(self.architecture, clip_down_proj_setting(self.config))
+        # The down_proj clip changes the activations downstream of it after calibration, and
+        # per-token down_proj and the two-plane weights change them only once fake-quantized,
+        # so with any of them on the LUT ranges are recorded after calibration, never folded
+        # into it.
+        per_token = per_token_down_proj_enabled(self.config)
+        two_plane = two_plane_softmax_enabled(self.config)
+        fold = not (clipped or per_token or two_plane)
+        if getattr(self.config, "parallel", False) and self._quantized is None and fold:
+            # Fold LUT-range (+ decode-scale) recording INTO the calibration passes.
+            arch.set_calibration_recording(self.load_reference(), True)
+            model = self.quantized_model()
+            arch.set_calibration_recording(model, False)
+        else:
+            model = self.quantized_model()
+            logger.info("recording LUT ranges + exporting quantized bundle")
+            arch.record_lut_ranges(model, self._calibration_on(model, self._get_calibration()))
+        return build_quantized_model(self.architecture, model)
 
     def get_runtime(self) -> tuple:
         """The compiled artifact, built and loaded once. Returns (runtime, artifact_dir).
@@ -291,11 +315,11 @@ class EvalContext:
                     f"reuse_artifact set but no compiled model at {artifact_dir / 'model.json'}; "
                     "build it first"
                 )
-            key = self._artifact_key()
+            key = artifact_key(self.config)
             if (
                 "artifact" not in self.rebuild
                 and (artifact_dir / "model.json").exists()
-                and self._cache_ok(artifact_dir, key)
+                and cache_ok(artifact_dir, key)
             ):
                 self.runtime_override = self._load_existing_artifact(artifact_dir)
             elif getattr(self.config, "parallel", False):
@@ -312,7 +336,7 @@ class EvalContext:
                     tuple(self.config.phases),
                 )
                 artifact_dir = impl.compile(self.bundle(), self.config)
-                self._write_cache_key(artifact_dir, key)
+                write_cache_key(artifact_dir, key)
                 logger.info("loading runtime from %s", artifact_dir)
                 self.runtime_override = (
                     RuntimeModel(artifact_dir / "model.json", self.num_sub_devices),
@@ -337,6 +361,8 @@ class EvalContext:
         from .scheduler import Job
 
         impl = get_implementation(self.config.implementation)
+        # Before the reference loads below: a refused option costs nothing.
+        impl.check_build(self.config)
         arch = get_architecture(self.architecture)
         artifact_dir = Path(self.config.artifact_dir)
 
@@ -358,11 +384,9 @@ class EvalContext:
                     f"reuse_artifact set but no compiled model at {artifact_dir / 'model.json'}; "
                     "build it first"
                 )
-            key = self._artifact_key()
+            key = artifact_key(self.config)
             cached = (
-                "artifact" not in self.rebuild
-                and have_artifact
-                and self._cache_ok(artifact_dir, key)
+                "artifact" not in self.rebuild and have_artifact and cache_ok(artifact_dir, key)
             )
             if cached or self.reuse_artifact:
                 jobs.append(
@@ -374,8 +398,9 @@ class EvalContext:
                 )
             else:
                 codegen_names = []
-                for kind, phase in impl.codegen_jobs(model_config, self.config):
-                    name = f"codegen:{phase}:{kind}"
+                for kind, phase, kv_span in impl.codegen_jobs(model_config, self.config):
+                    graph_name = bucket_graph_name(phase, kv_span, self.config.context_len)
+                    name = f"codegen:{graph_name}:{kind}"
                     jobs.append(
                         Job(
                             name,
@@ -388,6 +413,7 @@ class EvalContext:
                                 config=self.config,
                                 kind=kind,
                                 phase=phase,
+                                kv_span=kv_span,
                             ),
                             in_process=True,
                         )
@@ -436,13 +462,13 @@ class EvalContext:
         specs: dict = {}
         for name, value in inputs.items():
             if name.startswith("codegen:"):
-                phase, kind, model_json, atex = value
-                device_atex[(phase, kind)] = Path(atex)
-                specs[(phase, kind)] = extract_layer_buffer_spec(Path(model_json))
+                graph_name, kind, model_json, atex = value
+                device_atex[(graph_name, kind)] = Path(atex)
+                specs[(graph_name, kind)] = extract_layer_buffer_spec(Path(model_json))
         artifact_dir = impl.bind_and_author(
             inputs["bundle"], model_config, device_atex, specs, self.config
         )
-        self._write_cache_key(artifact_dir, key)
+        write_cache_key(artifact_dir, key)
         return artifact_dir
 
     def _load_existing_artifact(self, artifact_dir: Path) -> tuple:
@@ -452,13 +478,20 @@ class EvalContext:
             raise FileNotFoundError(
                 f"reuse_artifact set but no compiled model at {model_json}; build it first"
             )
-        built_ctx = int(json.loads((artifact_dir / "pipeline.json").read_text())["context_len"])
+        pipeline = json.loads((artifact_dir / "pipeline.json").read_text())
+        built_ctx = int(pipeline["context_len"])
         if built_ctx != self.config.context_len:
             logger.warning(
                 "reusing artifact at %s: its context_len=%d overrides --context-len %d",
                 artifact_dir,
                 built_ctx,
                 self.config.context_len,
+            )
+            # The ladder goes with the length: the one this artifact was built with (none
+            # recorded: built before buckets, so the single full-context bucket).
+            buckets = pipeline.get("context_buckets")
+            self.config.context_buckets = (
+                tuple(buckets) if buckets is not None and len(buckets) > 1 else None
             )
             self.config.context_len = built_ctx
         logger.info("reusing compiled artifact at %s (skipping quantize + compile)", artifact_dir)

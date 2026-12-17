@@ -17,6 +17,10 @@ from pathlib import Path
 
 MODEL_TAG = "llama-3.2-3b"
 
+# The licence the checkpoint's publisher states (the card's `license`).
+LICENSE = "llama3.2"
+# Licence file: https://github.com/meta-llama/llama-models/blob/8d29d93fa5700a60532e0061a02ffa89d0acd3fc/models/llama3_2/LICENSE
+
 
 def make_config(artifact_dir, cal_device: str = ""):
     """Per-model build+run config (implementation, checkpoint, context length).

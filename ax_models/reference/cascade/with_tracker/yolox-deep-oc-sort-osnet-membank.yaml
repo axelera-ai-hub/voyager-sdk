@@ -9,6 +9,7 @@ description: |
     - Stores embeddings of lost tracks and matches them with new tracks using cosine similarity
     - Currently supported ONLY in OC-SORT implementation (not available in ByteTrack, SORT, etc.)
     - Requires ANY ReID model to generate embeddings (OSNet used here, but can be replaced with other ReID models)
+    - The ReID model must be trained on the tracked class: the model zoo's OSNet used here is trained on people only (Market-1501), which matches the pedestrian detector here
     - Memory bank parameters should be tuned based on the specific use case and ReID model used (at least rec_track_merge_lap_thresh)
 
 pipeline:
@@ -65,10 +66,12 @@ pipeline:
               rec_image_rect_margin: 20  # Pixels from image boundary to consider "out of frame"
               rec_track_min_time_since_update_at_boundary: 6  # Frames before boundary tracks enter memory
               rec_track_min_time_since_update_inside: 70  # Frames before inside tracks enter memory (10s @ 30fps)
-              rec_track_min_age: 50  # Minimum track age (frames) to be eligible for memory bank
+              rec_track_min_age: 50  # Store only tracks older than this many frames (lost frames count too)
               rec_track_merge_lap_thresh: 0.075  # Cosine distance threshold for ID recovery (0.075 = ~0.925 similarity)
               rec_track_memory_capacity: 1000  # Maximum tracks in memory bank
               rec_track_memory_max_age: 54000  # Maximum frames in memory (30min@ 30fps)
+              # rec_track_min_hits: 0  # Minimum frames matched after the one that created the track (0 = no minimum)
+              # rec_merge_keep_most_hits_id: False  # On recovery keep the id matched in more frames, not always the stored one; objects lost inside the image then usually keep their new id
 
 models:
   yolox-pedestrian-onnx:

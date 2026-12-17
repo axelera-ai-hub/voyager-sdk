@@ -1,5 +1,11 @@
 # Training and Deploying Grayscale Models with Voyager SDK
 
+> [!WARNING]
+> **Deprecated:** the YAML pipeline flow (`deploy.py`, `inference.py`, YAML network files and
+> `InferenceStream`). Build new applications with the
+> [Pipeline Builder](../../../docs/reference/pipeline-builder/README.md), starting from a Model Zoo recipe.
+> [Moving from YAML pipelines](../../../docs/reference/pipeline-builder/README.md#moving-from-yaml-pipelines) gives the replacement for each step.
+
 ## Introduction
 
 This tutorial demonstrates how to train, deploy, and build inference pipelines for grayscale-adapted deep learning models using the Voyager SDK. While many computer vision applications prefer grayscale images for specific domains like medical imaging, document scanning, or manufacturing, the computational benefits in modern CNNs are limited since the reduction only affects the first convolutional layer. Most pretrained models are trained on RGB datasets like ImageNet, creating a compatibility challenge when working with grayscale data.

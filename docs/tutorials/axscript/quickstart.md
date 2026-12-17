@@ -1,6 +1,6 @@
 ---
 title: "Compile and Run an AxScript Model"
-description: Build one of the AxScript cards this SDK ships, run it on a Metis device, and read the numbers it prints, before changing anything about it.
+description: Build one of the AxScript cards this SDK ships, run it on an Axelera AI device, and read the numbers it prints, before changing anything about it.
 ---
 # Compile and Run an AxScript Model
 
@@ -8,17 +8,19 @@ description: Build one of the AxScript cards this SDK ships, run it on a Metis d
 > **Experimental.**
 > AxScript is in early access. The set of supported architectures will change.
 
-AxScript is a set of hand-authored recipes that compile a model straight to a Metis artifact,
+AxScript is a set of hand-authored recipes that compile a model straight to an artifact for the AIPU,
 with no pipeline YAML and no graph compiler in between. Each recipe is a CARD, addressed by a
 tag, and each card ships pointing at a public checkpoint. This page reproduces a card exactly as
 it ships. Change nothing yet: a plain build is the baseline every later number is read against.
 
-There are two doors, one per family. `vision` answers for the picture models, `llm` for the text
-models and the vision-language ones, which share a decoder.
+There are three doors, one per family. `vision` answers for the picture models, `llm` for the
+text models, and `vlm` for the vision-language ones: a VLM shares the decoder but takes a
+picture or a clip, so its flags and its score are its own.
 
 ```bash
 python -m model_axscript.vision list
 python -m model_axscript.llm list
+python -m model_axscript.vlm list
 ```
 
 `list` is the source of truth for what your install carries, and the tags below are stand-ins.
@@ -42,13 +44,15 @@ silence.
 runtime. Building is a toolkit, not part of the minimal runtime install:
 
 ```bash
-pip install "torch>=2.8" "transformers>=4.57,<4.58" safetensors
+pip install "torch>=2.8" "transformers>=5.7,<5.8" safetensors
 ```
 
-The two ends are there for different reasons. The floor is an import:
-`transformers.models.qwen3_vl`, which the Qwen3-VL card loads, first ships in 4.57.0, so an
-install below it succeeds and then fails at import. The ceiling is the version the published
-numbers were measured at, and every result this toolkit writes records the `transformers`
+The two ends are there for different reasons. The floor is the generation contract: before
+5.7, `generate()` hands the model a `cache_position` the adapter does not honor, so the
+adapter refuses to run (`AxScript generation needs transformers>=5.7`) rather than decode
+against the wrong cache. The ceiling is the version the published numbers were measured at,
+which is also what `axelera-zoo[llm]` takes (`transformers>=5.7,<5.8`, through
+`axelera-evalsuite[llm]`), and every result this toolkit writes records the `transformers`
 version beside it, so running a different one is a different measurement rather than an error.
 
 **Vision** compiles through the compiler's own vision transformer offload,
@@ -72,15 +76,23 @@ python -m model_axscript.vision build vit_small_patch16_224-imagenet
 python -m model_axscript.llm    build qwen3-0.6b
 ```
 
+Both builds target **Metis**. Every family takes `--generation EUROPA` for a Europa device. The
+generation is compiled into the artifact, and a device of the other generation refuses to load
+it. A vision card keys its build directory by the generation (`build/<tag>/axscript-europa`
+rather than `build/<tag>/axscript`), so its `run` and `benchmark` must name the same
+`--generation` as its `build`; without the flag they look for the Metis build.
+
 The build downloads the card's checkpoint, quantizes it against the card's own calibration set,
 compiles the device graph and writes the artifact to `build/<tag>/axscript`. It is a compile, not
 a download: expect minutes, and expect the calibration pass to use a GPU when one is present
-(`--cal-device cpu` forces CPU).
+(`--cal-device cpu` forces CPU). On the CPU, calibration runs at 8 threads
+whatever the host has, so two machines with the same instruction set (both AVX2, say) build
+the same artifact; `--cal-threads N` names another count.
 
 What lands there is a self-contained artifact. `model.json` is the device graph, `pipeline.json`
 names the stages, `host_params.npz` carries whatever the host computes (a classifier, a pixel
-scale), and `meta.json` records what the build was given. A run needs none of the upstream
-checkpoint.
+scale), and `meta.json` (vision) or `metadata.json` (text and vision-language) records what
+the build was given. A run needs none of the upstream checkpoint.
 
 **One configuration per card.** The input size for a vision card and the context length for a
 text one are COMPILED IN: the device buffers and the attention mask are sized from them, so a
@@ -89,8 +101,9 @@ configuration its published numbers were measured at, and a value it has not mea
 by name before the build starts, because on hardware an unmeasured size surfaces as a device hang
 minutes in rather than as an error.
 
-`build` is not something you run twice. `run` and `benchmark` build first when nothing is there,
-so the commands below work from a clean tree.
+`build` is not something you run twice. A vision model's `run` and `benchmark` build first when
+nothing is there; a language model's build takes up to hours, so its `run`, `benchmark` and `eval`
+refuse a missing artifact and name the `build` to run.
 
 ---
 
@@ -133,13 +146,18 @@ my-photo.jpg: 81.6% of 1369 patches take the fp reference's label, mean patch co
   predicted: wall 46%, floor 26%, person 15%, bench 5%, tree 2%
 ```
 
-A text model takes a prompt instead, and falls back to the card's own when you give none:
+A text model is built once, then takes a prompt (the card's own when you give none):
 
 ```bash
+python -m model_axscript.llm build qwen3-0.6b
 python -m model_axscript.llm run qwen3-0.6b "The capital of France is"
 python -m model_axscript.llm run qwen3-0.6b --interactive
-python -m model_axscript.llm run qwen3-vl-2b-instruct "what is this?" --image photo.jpg
+python -m model_axscript.vlm run qwen3-vl-2b-instruct "what is this?" --image photo.jpg --greedy
 ```
+
+A run decodes the way the checkpoint's `generation_config` says, as transformers' `generate`
+does, and its first line names that setting. Most vision-language checkpoints sample, so two runs
+of one question can answer differently; `--greedy` gives the same answer every time.
 
 ---
 
@@ -161,15 +179,15 @@ python -m model_axscript.vision benchmark vit_small_patch16_224-imagenet my-phot
 
 ## Choose a device
 
-`--device` names one Metis part, by index or by name. The artifact is device-agnostic, so this
-never recompiles:
+`--device` names one Axelera AI device, by index or by name. The artifact runs on any device of the
+AIPU generation it was built for (see [Build it](#build-it)), so this never recompiles:
 
 ```bash
 python -m model_axscript.vision run vit_small_patch16_224-imagenet my-photo.jpg --device 1
-python -m model_axscript.llm    run qwen3-0.6b --device metis-0:2d:0
+python -m model_axscript.llm    run qwen3-0.6b --device metis-0-2d-0
 ```
 
-On a host with several parts this is worth passing rather than leaving to the default, so two
+On a host with several devices this is worth passing rather than leaving to the default, so two
 processes do not land on the same one.
 
 ---
@@ -178,10 +196,11 @@ processes do not land on the same one.
 
 | Fixed when the artifact is built | Chosen at run time |
 |---|---|
-| the weights that were compiled | which Metis part runs it (`--device`) |
+| the weights that were compiled | which device runs it (`--device`) |
 | the input size or context length | the input: images, or a prompt |
 | the kernels and the quantization scheme | every generation parameter, for a text model |
 | the number of AI cores the build spans | |
+| the AIPU generation: Metis, unless the build passed `--generation EUROPA` | |
 
 Asking at run time for something in the left column is refused naming the bound and the rebuild,
 never served as a silently different thing.
@@ -191,7 +210,7 @@ never served as a silently different thing.
 ## Score it
 
 Scoring belongs to whoever owns the task, so it is not one verb. A text card has `eval`, which
-scores through the zoo's evaluation driver and needs `pip install "axelera-zoo[llm-eval]"`:
+scores through the zoo's evaluation driver and needs `pip install "axelera-zoo[llm]"`:
 
 ```bash
 python -m model_axscript.llm eval qwen3-0.6b --tasks wikitext
@@ -208,7 +227,7 @@ axzoo eval vit_small_patch16_224-imagenet --backend axscript
 
 ## Where to go next
 
-* [Serve an AxScript LLM through HuggingFace, or Your Own Front End](llm-huggingface.md) loads a built
+* [Serve an AxScript LLM through Hugging Face, or Your Own Front End](llm-huggingface.md) loads a built
   text or vision-language artifact with the Auto classes, so your existing `generate()` code runs
   it unchanged. It also shows how to drive the engine from a front end of your own.
 * [Build an AxScript Model from Your Own Weights](custom-weights.md) points a card at

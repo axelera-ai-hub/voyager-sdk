@@ -34,7 +34,7 @@ CLS cosine 0.98, where the earlier copy of it reached 0.92.
 python -m model_axscript.vision build dinov2_seg_vits14_ade20k_linear
 python -m model_axscript.vision run dinov2_seg_vits14_ade20k_linear image.jpg
 python -m model_axscript.vision benchmark dinov2_seg_vits14_ade20k_linear image.jpg
-python -m model_axscript.vision run dinov2_seg_vits14_ade20k_linear image.jpg --device metis-0:2d:0
+python -m model_axscript.vision run dinov2_seg_vits14_ade20k_linear image.jpg --device metis-0-2d-0
 ```
 
 `run` prints, per image, how often the device takes the same ADE20K label as the fp reference
@@ -54,7 +54,7 @@ returns, and the refusal prints it.
 
 ## Bring your own weights
 
-The backbone comes from whatever `EncoderSource` the configuration names, and HuggingFace is
+The backbone comes from whatever `EncoderSource` the configuration names, and Hugging Face is
 only the default one (see `model_axscript/vision/shared/source.py`). The head is selected by
 the backbone size the configuration declares, because Meta publishes one head per size and
 pairing a head with a backbone it was not trained on is refused by name.

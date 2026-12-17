@@ -3,6 +3,12 @@ title: "Deploy Custom Weights"
 ---
 # Deploy Custom Weights
 
+> [!WARNING]
+> **Deprecated:** the YAML pipeline flow (`deploy.py`, `inference.py`, YAML network files and
+> `InferenceStream`). Build new applications with the
+> [Pipeline Builder](../reference/pipeline-builder/README.md), starting from a Model Zoo recipe.
+> [Moving from YAML pipelines](../reference/pipeline-builder/README.md#moving-from-yaml-pipelines) gives the replacement for each step.
+
 How to take a Model Zoo architecture and run it with your own trained weights.
 
 The process is: copy a YAML file from `ax_models/zoo/`, update the paths to point at your weights and dataset, and run `./deploy.py`. No code required.
@@ -13,7 +19,7 @@ The process is: copy a YAML file from `ax_models/zoo/`, update the paths to poin
 
 Model Zoo models come with default weights trained on standard datasets (COCO, ImageNet, etc.). To use your own weights — trained on a custom dataset — you modify the YAML pipeline file to point at your files.
 
-The YAML has five top-level sections:
+The YAML has six top-level sections:
 
 | Section | What it does |
 |---------|-------------|
@@ -255,8 +261,8 @@ datasets:
 |---------------|---------|-----------|
 | `ObjDataAdapter` | Object detection (YOLO, COCO formats) | `$AXELERA_FRAMEWORK/ax_datasets/objdataadapter.py` |
 | `TorchvisionDataAdapter` | Classification (ImageNet-style folder structure) | `$AXELERA_FRAMEWORK/ax_datasets/torchvision.py` |
-| `KptDataAdapter` | Keypoint detection | `$AXELERA_FRAMEWORK/ax_datasets/kptdataadapter.py` |
-| `SegDataAdapter` | Semantic and instance segmentation | `$AXELERA_FRAMEWORK/ax_datasets/segdataadapter.py` |
+| `KptDataAdapter` | Keypoint detection | `$AXELERA_FRAMEWORK/ax_datasets/objdataadapter.py` |
+| `SegDataAdapter` | Semantic and instance segmentation | `$AXELERA_FRAMEWORK/ax_datasets/objdataadapter.py` |
 
 ### model-env section
 
@@ -305,4 +311,4 @@ datasets:
 - [Dataset Adapters](../reference/models/adapters.md) — full reference for ObjDataAdapter, TorchvisionDataAdapter, etc.
 - [Cascaded Pipelines](cascaded-pipelines.md) — chain two models together
 - [Compiler Python API](../reference/compiler/compiler-api.md) — programmatic compilation workflow
-- [Performance Metrics](../reference/measurement/performance.md) — validate accuracy after deployment
+- [Measure Accuracy](measure-accuracy.md) — validate accuracy after deployment

@@ -9,7 +9,6 @@ import io
 import itertools
 import queue
 import signal
-import sys
 import threading
 import time
 import traceback
@@ -41,18 +40,36 @@ if TYPE_CHECKING:
 
 
 class InterruptHandler:
-    def __init__(self, stream=None):
-        self.stream = stream
-        self._interrupted = threading.Event()
+    def __init__(self, stream):
+        self.stream = stream  # None once the stream has ended
+        self._interrupted = False
+        self._thread = None
+        #  What a signal does once the stream has ended: what it did before this handler.
+        self._previous = {
+            signal.SIGINT: signal.default_int_handler,
+            signal.SIGTERM: signal.SIG_DFL,
+        }
 
         if threading.current_thread() is threading.main_thread():
-            signal.signal(signal.SIGINT, self)
-            signal.signal(signal.SIGTERM, self)
+            for signum in self._previous:
+                previous = signal.getsignal(signum)
+                if isinstance(previous, InterruptHandler) and previous.stream is None:
+                    # An earlier stream that has ended has nothing to stop: skip it.
+                    previous = previous._previous[signum]
+                self._previous[signum] = previous
+                signal.signal(signum, self)
 
-    def __call__(self, *args):
-        already_interrupted = self._interrupted.is_set()
-        self._interrupted.set()
-        if self.stream is not None:
+    def __call__(self, signum=signal.SIGINT, frame=None):
+        stream = self.stream  # read once: end() may drop it on another thread
+        if stream is None:
+            self._pass_on(signum, frame)
+            return
+        # This runs on the main thread between any two bytecodes, perhaps while it holds a lock
+        # that logging or stop() needs, such as the queue's in get(), so it leaves both to a thread.
+        already_interrupted = self._interrupted
+        self._interrupted = True
+
+        def stop():
             if already_interrupted:
                 LOG.info("Interrupting the inference stream again, active threads:")
                 try:
@@ -62,13 +79,39 @@ class InterruptHandler:
                     LOG.info(f"Failed to list active threads: {e}")
             else:
                 LOG.info("Interrupting the inference stream")
-            return self.stream.stop()
-        else:
-            LOG.error('Unable to stop stream')
-            sys.exit(1)
+            stream.stop()
+
+        self._thread = threading.Thread(target=stop, name="InterruptHandler", daemon=True)
+        self._thread.start()
 
     def is_interrupted(self):
-        return self._interrupted.is_set()
+        return self._interrupted
+
+    def end(self):
+        """Hand later signals to the handlers this one replaced, as the stream has nothing
+        left to stop, and let the stream go.
+
+        A handler the application installed before the stream gets them. Otherwise
+        Ctrl-C raises KeyboardInterrupt and SIGTERM raises SystemExit(143), so the
+        program unwinds through its cleanup; an ignored signal stays ignored.
+        """
+        self.stream = None
+
+    def _pass_on(self, signum, frame):
+        previous = self._previous.get(signum)
+        if callable(previous):
+            previous(signum, frame)
+        elif previous != signal.SIG_IGN:
+            if signum == signal.SIGINT:
+                raise KeyboardInterrupt
+            raise SystemExit(128 + signum)
+
+    def join(self, timeout):
+        # A later signal's thread waits in stop() for an earlier one's, so joining it covers both.
+        if (thread := self._thread) is not None:
+            thread.join(timeout)
+            if thread.is_alive():
+                LOG.warning(f"The inference stream did not stop within {timeout}s")
 
 
 def _create_manager(
@@ -156,6 +199,7 @@ class InferenceStream:
         self._frames_lock = threading.Lock()
         self._frames_executed = 0
         self._stream_lock = threading.Lock()
+        self._stop_lock = threading.Lock()
         self._interrupt_handler = InterruptHandler(self)
         self._id_allocator = pipe.SourceIdAllocator()
         self.hardware_caps = system_config.hardware_caps.detect_caps()
@@ -346,6 +390,7 @@ class InferenceStream:
             pipeline.run_pipe()
         self._started = True
         self._timer.reset()
+        drained = False  # every pipeline has ended or reached the frame limit
         try:
             while self._pipelines or self._queue.qsize() > 0:
                 if self.is_interrupted:
@@ -359,7 +404,10 @@ class InferenceStream:
                         break
                     if msg is _PIPELINE_REMOVED:
                         continue
-                    if msg in (_INTERRUPT_RAISED, _FRAMES_COMPLETED):
+                    if msg is _FRAMES_COMPLETED:
+                        drained = True
+                        break
+                    if msg is _INTERRUPT_RAISED:
                         break
                     if p.evaluator:
                         result = msg.result
@@ -373,12 +421,22 @@ class InferenceStream:
                 if self.frames_executed == 2:
                     self._timer.reset()
                 yield msg
+            else:
+                drained = True
         except Exception as e:
             LOG.error(f'InferenceStream terminated due to {str(e)}')
             LOG.debug(f'{traceback.format_exc()}')
             raise
         finally:
             LOG.trace("InferenceStream._iter() is in finally")
+            # A caller may leave on is_interrupted without calling stop(); the handler's thread
+            # is then still tearing the pipelines down. Bounded, so a hung stop() cannot hold
+            # the process.
+            self._interrupt_handler.join(timeout=30)
+            if drained:
+                # Otherwise pipelines may still run, and stop() ends the handler once they
+                # have stopped.
+                self._interrupt_handler.end()
             self._timer.stop()
             with self._stream_lock:
                 for evaluator in self._pending_evaluators:
@@ -411,10 +469,10 @@ class InferenceStream:
         for event in stream.with_events():
             if fr := event.result:
                 window.show(fr.image, fr.meta, stream_id=fr.stream_id)
-            elif event.type == FrameEventType.stream_error:
-                print(f"Stream {event.stream_id} had an error and has been closed: {event.message}")
+            elif event.type == FrameEventType.source_error:
+                print(f"Source {event.source_id} had an error and has been closed: {event.message}")
             else:
-                print(f"Stream {event.stream_id} had an event: {event.type} {event.message}")
+                print(f"Source {event.source_id} had an event: {event.type} {event.message}")
 
         '''
         return _IterateWithLen(self._iter(), len(self))
@@ -506,6 +564,14 @@ class InferenceStream:
         return self._interrupt_raised or self._interrupt_handler.is_interrupted()
 
     def stop(self):
+        # The interrupt handler's thread may be stopping the pipelines; wait for it.
+        with self._stop_lock:
+            try:
+                self._stop()
+            finally:
+                self._interrupt_handler.end()
+
+    def _stop(self):
         self._interrupt_raised = True
         # put a None, but if the queue is full flush it, do this in a loop until we succeed
         # otherwise the queue may be being fed by the producer

@@ -38,8 +38,14 @@ def extract_layer_buffer_spec(layer_model_json: str | Path) -> dict[str, BufferS
     Strips the trailing _<n> from input names (q_proj_qs_5 -> q_proj_qs).
     """
     model = json.loads(Path(layer_model_json).read_text())
+    # The merged model.json carries IO under graphs.default; older ones at the top level.
+    inputs = model.get("graphs", {}).get("default", {}).get("inputs", model.get("inputs"))
+    if not inputs:
+        raise ValueError(
+            f"{layer_model_json} declares no inputs (unrecognized model.json layout?)"
+        )
     spec: dict[str, BufferSpec] = {}
-    for buf in model.get("inputs", []):
+    for buf in inputs:
         logical = re.sub(r"_\d+$", "", buf["name"])
         spec[logical] = (tuple(buf["shape"]), buf["dtype"])
     return spec

@@ -22,7 +22,7 @@ config.multicore_mode = "batch"
 | Property | Type | Default | Description |
 |----------|------|---------|-------------|
 | `compiler_mode` | `CompilerMode` | `"quantize_and_lower"` | Controls what the compiler does: quantize only, lower only, or both. |
-| `quantization_scheme` | `QuantizationScheme` | `"per_tensor_histogram"` | Quantization algorithm for activations and weights. |
+| `quantization_scheme` | `QuantizationScheme` | `"per_tensor_histogram"` | Quantization algorithm for activations and weights. Alias: `ptq_scheme`. |
 | `quantize_dw_channel_wise` | boolean | `false` | Quantize depthwise convolutions channel-wise instead of per-tensor. |
 | `onnx_opset_version` | integer ≥ 17 | `17` | ONNX opset version used during PyTorch → ONNX conversion. |
 | `quantization_debug` | boolean | `false` | Dump model after quantization for accuracy debugging. |
@@ -58,14 +58,15 @@ config.multicore_mode = "batch"
 
 | Property | Type | Default | Description |
 |----------|------|---------|-------------|
-| `aipu_cores_used` | integer 1–4 | `1` | Number of AIPU cores to compile for. |
-| `multicore_mode` | `MulticoreMode` | `"multiprocess"` | How cores share work. See [Multi-Core Configuration](compiler-configs.md). |
+| `generation` | `HardwareGeneration` (`OMEGA` or `EUROPA`) | `OMEGA` | AIPU generation to compile for: `OMEGA` is Metis. Set it explicitly: the compiled model runs only on this generation. |
+| `aipu_cores_used` | integer 1–4 (Metis) or 1–8 (Europa) | `1` | Number of AIPU cores to compile for. Alias: `aipu_cores`. |
+| `multicore_mode` | `MulticoreMode` | `"multiprocess"` | How cores share work. See [Compiler Configuration](compiler-configs.md#multicore_mode). |
 | `pipeline_spatial_tiles` | boolean | `true` | Software-pipeline tasks across height tiles. |
 | `pipeline_channel_tiles` | boolean | `true` | Software-pipeline tasks across output channel tiles. |
 | `inter_operator_async` | boolean | `true` | Asynchronous scheduling between sequential operators. |
 | `use_list_scheduler` | boolean | `false` | Use resource-aware list scheduler for async scheduling. |
 | `unroll_prologue_epilogue` | boolean | `false` | Unroll prologue/epilogue loops to expose more parallelism. |
-| `use_hw_tokens` | boolean | `true` | Use hardware tokens for synchronisation. |
+| `use_hw_tokens` | boolean | `true` | Use hardware tokens for synchronization. |
 | `group_ifdw_tasks` | boolean | `false` | Hoist IFDW operations earlier for better IMC weightset utilization. |
 | `double_buffer` | boolean | `true` | Double-buffer host↔device data transfers to hide latency. |
 | `host_processes_used` | integer | `1` | Number of host processes for execution. |
@@ -122,18 +123,18 @@ config.multicore_mode = "batch"
 
 | Property | Type | Default | Description |
 |----------|------|---------|-------------|
-| `output_dir` | path string | — | Directory for compiler outputs and deployment artifacts. |
+| `output_dir` | path string | current working directory | Directory for compiler outputs and deployment artifacts. |
 | `remove_output_dir` | boolean | `false` | Clean the output directory before compilation. |
 | `model_name` | string | `""` | Model name used in logging and to select model-specific optimization presets. |
 | `save_error_artifact` | boolean | `false` | Save a ZIP archive with the lowered model and error messages on failure. |
-| `randomize_onnx_model` | boolean | `true` | Randomise cached ONNX model weights before saving the error artifact. |
+| `randomize_onnx_model` | boolean | `true` | Randomize cached ONNX model weights before saving the error artifact. |
 
 ### Hardware and runtime
 
 | Property | Type | Default | Description |
 |----------|------|---------|-------------|
-| `frequency` | integer 20 MHz–800 MHz | `800000000` | Device clock frequency in Hz. |
-| `resources_used` | float (0, 1] | `1.0` | Fraction of memory resources the compiled model may use. |
+| `frequency` | integer 20 MHz–4 GHz | `800000000` | Device clock frequency in Hz. The default is the Metis clock (800 MHz); a Europa device runs at 1200 MHz. |
+| `resources_used` | float (0, 1] | `0.25` | Fraction of memory resources the compiled model may use: a multiple of one core's share, `0.25` on Metis and `0.125` on Europa. Alias: `resources`. |
 | `input_dmabuf` | boolean | `false` | Use DMA for input data transfer. |
 | `output_dmabuf` | boolean | `false` | Use DMA for output data transfer. |
 
@@ -145,8 +146,7 @@ config.multicore_mode = "batch"
 | `profiling_drop_percentile` | float | `0.25` | Drop top and bottom N% of profiling samples to remove outliers. |
 | `trace_tvm_passes` | boolean | `false` | Trace TVM pass execution (start/end times, parent-child relationships). Output: `pass_dependency_graph.json`. |
 | `propagate_span_information` | boolean | `true` | Propagate source-span information through the compiler. |
-| `model_debug_save_dir` | path string | — | Directory to save the quantized/optimized model for debugging. |
-| `quantization_debug` | boolean | `false` | Dump the quantized model for accuracy measurement and debugging. |
+| `model_debug_save_dir` | path string | `/tmp/quantized_and_optimized_model_debug` | Directory to save the quantized/optimized model for debugging. |
 
 ### Advanced — internal paths
 
@@ -197,7 +197,7 @@ Hardware memory map values. **Do not change** unless directed by Axelera support
 | `"cooperative"` | Cores cooperate on a single inference. |
 | `"pipeline"` | Model is split across cores as a pipeline stage. |
 
-See [Multi-Core Configuration](compiler-configs.md) for when to use each mode.
+See [Compiler Configuration](compiler-configs.md#multicore_mode) for when to use each mode.
 
 ### `QuantizationScheme`
 
@@ -233,6 +233,14 @@ See [Multi-Core Configuration](compiler-configs.md) for when to use each mode.
 
 ### `ProfilingLevel`
 
-Trace-line type identifiers used in the profiling output file.
+Trace-line type identifiers used in the profiling output file. Pass the member names to `profiling_levels`.
 
-`[?]` · `[B]` · `[PB]` · `[PE]` · `[K]` · `[M]` · `[T]`
+| Value | Trace line | Description |
+|-------|------------|-------------|
+| `UNKNOWN` | `[?]` | Unclassified trace line. |
+| `DEVICE_BARELOADER` | `[B]` | Device bare loader (not used at present). |
+| `DEVICE_PERF_BUSY` | `[PB]` | Device firmware performance trace: busy time. |
+| `DEVICE_PERF_EVAL` | `[PE]` | Device firmware performance trace: evaluation. |
+| `DEVICE_KERNEL` | `[K]` | Device kernel trace. |
+| `DEVICE_MAIN` | `[M]` | Device main-loop trace. |
+| `HOST_TEMPLATE` | `[T]` | Host-side template trace. |

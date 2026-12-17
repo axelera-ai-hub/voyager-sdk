@@ -165,13 +165,20 @@ gst_axdecoder_update_src_caps(
 static GstFlowReturn
 gst_axdecoder_aggregate(GstAggregator *aggregator, gboolean timeout)
 {
+  // [tracy] see the note in GstAxTransform.cpp. This one is a GstAggregator, so
+  // the zone also covers waiting for every sink pad to produce a buffer.
+  AX_ZONE(PIPELINE, "[gst] axdecode aggregate");
   GstAxdecoder *muxer = GST_AXDECODER(aggregator);
   GST_DEBUG_OBJECT(muxer, "aggregate");
 
   auto &data = *muxer->data;
   if (!data.plugin) {
-    data.plugin = std::make_unique<Ax::LoadedDecode>(
-        data.logger, std::move(*data.shared), data.options, nullptr, data.mode);
+    // [tracy] "post": decode_to_meta consumes inference OUTPUT tensors to
+    // produce metadata, so a decode element is post-processing by construction.
+    // This is the one standalone element whose phase is knowable without a new
+    // property; axtransform and axinplace exist on both sides and stay "[?]".
+    data.plugin = std::make_unique<Ax::LoadedDecode>(data.logger,
+        std::move(*data.shared), data.options, nullptr, data.mode, "post");
   }
 
   bool main_sinkpad_has_buffer

@@ -44,6 +44,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from ...implementation import HostKernel, register_implementation
+from ..batching_helpers import batch_view, rows_view
 from ..multicore_layer import (
     ModelSpec,
     MulticoreDecoderImplementation,
@@ -175,6 +176,8 @@ def make_domyn_layer_kernel(
     phase: str,
     chunk_len: int | None = None,
     cores: int = 1,
+    batch_size: int = 1,
+    kv_span: int | None = None,
 ):
     """Build the DomynLayerFunctional IRModule for one Domyn Small decoder layer.
 
@@ -182,15 +185,29 @@ def make_domyn_layer_kernel(
     "prefill" (seq_len = chunk_len or ctx_len). Chunked prefill builds the query side
     for chunk_len positions while the KV cache stays full ctx_len; the host threads the
     cache via ``seq_pos``. ``cores>1`` head-shards SDPA across AI cores.
+
+    ``batch_size>1`` processes that many sequences per call: the per-sequence IO
+    (hidden_states / residual_in, rope_trig, attn_mask) and the KV cache carry a batch
+    axis, while the norms and the projection / MLP matmuls see batch_size*seq_len rows
+    (see layer_dims / rows_view) so their weights stream once per call rather than once
+    per sequence (see make_qwen3_layer_kernel / make_llama_layer_kernel for the same
+    batch/rows contract).
+
+    ``kv_span`` is used for context length bucketing when one can execute a prefill or decode
+    step on a sequence that is known to be shorter than the full context length that was allocated for.
+    It should be a length shorter than `ctx_len`, which will result in speedups
+    When unspecified, defaults to the full `ctx_len`.
     """
     from axelera.compiler.alto import axol
     from axelera.compiler.alto import script as A
     from axelera.compiler.alto.axol.common import BufferInfo
     from axelera.compiler.alto.axol.utils.lut_chain import ChainedLUTMethod
 
+    from ...ops.call_liveness import update_kv_cache as update_kv_cache_live
     from ...ops.quantized_matmul_activation import (
         quantized_matmul_activation,
         quantized_matmul_activation_multicore,
+        slice_n,
     )
     from ...ops.relu2_quantize import relu2_quantize
 
@@ -202,12 +219,21 @@ def make_domyn_layer_kernel(
         phase=phase,
         chunk_len=chunk_len,
         spec=DOMYN_SPEC,
+        batch_size=batch_size,
+        kv_span=kv_span,
     )
     seq_len, hidden_dim, hidden_dim_pw = d.seq_len, d.hidden_dim, d.hidden_dim_pw
+    batch, rows = d.batch_size, d.rows
     head_dim, head_dim_pw = config.head_dim, d.head_dim_pw
     num_q_heads, num_kv_heads, context_len = d.num_q_heads, d.num_kv_heads, d.context_len
     q_out_dim, q_out_dim_pw, kv_out_dim_pw = d.q_out_dim, d.q_out_dim_pw, d.kv_out_dim_pw
     intermediate_dim, intermediate_dim_pw = d.intermediate_dim, d.intermediate_dim_pw
+    kv_span = int(d.kv_span)
+
+    def _kv_slice(buf):
+        """Slices the relevant prefix over the KV cache corresponding to kv_span.
+        Made a function to avoid TVMScript converting conditional to T.if_then_else."""
+        return buf if kv_span == context_len else slice_n(buf, 2, 0, kv_span)
 
     # The host RoPE tables and the q/k weight permutation must agree with the kernel on
     # the rotary width, and the permutation only exists for an even rotary_dim inside a
@@ -238,8 +264,9 @@ def make_domyn_layer_kernel(
     class DomynLayerFunctional:
         @A.prim_func
         def main(
-            seq_pos: A.Buffer((1,), "uint64x64", scope=A.DDR),
-            hidden_states: A.Buffer((1, seq_len, hidden_dim_pw), "float32x64", scope=A.DDR),
+            # the position in the KV cache for each batch index, packed to 64
+            seq_pos: A.Buffer((-(-batch // 64),), "uint64x64", scope=A.DDR),
+            hidden_states: A.Buffer((batch, seq_len, hidden_dim_pw), "float32x64", scope=A.DDR),
             ln1_lut: A.Buffer((2,), "float32x64", scope=A.DDR),
             q_proj_qparams: A.Buffer((2 * hidden_dim_pw,), "float32x64", scope=A.DDR),
             q_proj_w: A.Buffer((q_out_dim_pw, hidden_dim), "int8x64", scope=A.DDR),
@@ -248,22 +275,28 @@ def make_domyn_layer_kernel(
             k_proj_dq: A.Buffer((1, 1, 2 * kv_out_dim_pw), "float32x64", scope=A.DDR),
             v_proj_w: A.Buffer((kv_out_dim_pw, hidden_dim), "int8x64", scope=A.DDR),
             v_proj_dq: A.Buffer((1, 1, 2 * kv_out_dim_pw), "float32x64", scope=A.DDR),
-            rope_trig: A.Buffer((1, seq_len, head_dim_pw), "float32x64", scope=A.DDR),
+            rope_trig: A.Buffer((batch, seq_len, head_dim_pw), "float32x64", scope=A.DDR),
             k_cache_qparams: A.Buffer((2 * head_dim_pw,), "float32x64", scope=A.DDR),
             v_qparams: A.Buffer((2 * head_dim_pw,), "float16x64", scope=A.DDR),
-            k_cache: A.Buffer((1, num_kv_heads, context_len, head_dim_pw), "int8x64", scope=A.DDR),
-            v_cache: A.Buffer((1, num_kv_heads, context_len, head_dim_pw), "int8x64", scope=A.DDR),
+            k_cache: A.Buffer(
+                (batch, num_kv_heads, context_len, head_dim_pw), "int8x64", scope=A.DDR
+            ),
+            v_cache: A.Buffer(
+                (batch, num_kv_heads, context_len, head_dim_pw), "int8x64", scope=A.DDR
+            ),
             q_attn_qparams: A.Buffer((2 * head_dim_pw,), "float32x64", scope=A.DDR),
             sdpa_exp_lut: A.Buffer((2,), "float32x64", scope=A.DDR),
             sdpa_inv_lut: A.Buffer((2,), "float32x64", scope=A.DDR),
             sdpa_scores_dq_scale: A.Buffer((1, 1, 1, 1), "float32x64", scope=A.DDR),
             sdpa_weights_q_scale: A.Buffer((1, 1, 1, 1), "float32x64", scope=A.DDR),
             sdpa_output_dq_scale: A.Buffer((1, 1, 1, 1), "float32x64", scope=A.DDR),
-            attn_mask: A.Buffer((1, 1, seq_len, context_len // 64), "int8x64", scope=A.DDR),
+            # Head-broadcast (dim 1 == 1); the batch axis is per-sequence so each
+            # sequence's left-pad slots can be masked independently.
+            attn_mask: A.Buffer((batch, 1, seq_len, kv_span // 64), "int8x64", scope=A.DDR),
             o_qparams: A.Buffer((2 * q_out_dim_pw,), "float16x64", scope=A.DDR),
             o_proj_w: A.Buffer((hidden_dim_pw, q_out_dim), "int8x64", scope=A.DDR),
             o_proj_dq: A.Buffer((1, 1, 2 * hidden_dim_pw), "float32x64", scope=A.DDR),
-            residual_in: A.Buffer((1, seq_len, hidden_dim_pw), "float32x64", scope=A.DDR),
+            residual_in: A.Buffer((batch, seq_len, hidden_dim_pw), "float32x64", scope=A.DDR),
             ln2_lut: A.Buffer((2,), "float32x64", scope=A.DDR),
             up_proj_qparams: A.Buffer((2 * hidden_dim_pw,), "float32x64", scope=A.DDR),
             up_proj_w: A.Buffer((intermediate_dim_pw, hidden_dim), "int8x64", scope=A.DDR),
@@ -297,7 +330,7 @@ def make_domyn_layer_kernel(
             # through L1 -- so the gain and bias are folded into the quantize below
             # (fold_norm_affine_into_quant), which is where they are applied.
             ln1 = axol.core.layer_norm_two_pass_kahan(
-                hidden_states,
+                rows_view(hidden_states, rows, hidden_dim_pw),
                 ln1_lut,
                 eps_const[0:1],
                 (hidden_dim,),
@@ -305,19 +338,21 @@ def make_domyn_layer_kernel(
             )
             # q/k/v share one SmoothQuant group (identical input qs/qz), so quantize
             # the norm output to int8 once and feed all three matmuls. q_proj_qparams
-            # carries input_layernorm's gain/bias folded in.
-            qkv_q = quantize_activation(ln1, q_proj_qparams, (seq_len,), hidden_dim_pw)
+            # carries input_layernorm's gain/bias folded in. Token-parallel (rows)
+            # layout from here to the head split: batch folds into the row count so
+            # the norm and the three matmuls below stream their weights once per call.
+            qkv_q = quantize_activation(ln1, q_proj_qparams, (rows,), hidden_dim_pw)
 
             q5 = quantized_matmul_activation(
                 qkv_q, q_proj_w, q_proj_dq, output=BufferInfo(dtype="float16x64")
             )
-            q5_4d = axol.atomic.reshape(q5, shape=(1, seq_len, num_q_heads, head_dim_pw))
+            q5_4d = axol.atomic.reshape(q5, shape=(batch, seq_len, num_q_heads, head_dim_pw))
             q_heads = axol.core.transpose(q5_4d, dims=(0, 2, 1, 3))
 
             k5 = quantized_matmul_activation(
                 qkv_q, k_proj_w, k_proj_dq, output=BufferInfo(dtype="float16x64")
             )
-            k5_4d = axol.atomic.reshape(k5, shape=(1, seq_len, num_kv_heads, head_dim_pw))
+            k5_4d = axol.atomic.reshape(k5, shape=(batch, seq_len, num_kv_heads, head_dim_pw))
             k_heads = axol.core.transpose(k5_4d, dims=(0, 2, 1, 3))
 
             # No QK-Norm: projection -> RoPE directly. The K chain is authored BEFORE
@@ -328,29 +363,29 @@ def make_domyn_layer_kernel(
             # the q/k weight permutation put each rotary pair's halves a half-head apart.
             k_roped = axol.core.rope(k_heads, rope_trig)
             k_update = quantize_activation(
-                k_roped, k_cache_qparams, (num_kv_heads, seq_len), head_dim_pw
+                k_roped, k_cache_qparams, (num_kv_heads, seq_len), head_dim_pw, batch=batch
             )
 
             v5 = quantized_matmul_activation(
                 qkv_q, v_proj_w, v_proj_dq, output=BufferInfo(dtype="float16x64")
             )
-            v5_4d = axol.atomic.reshape(v5, shape=(1, seq_len, num_kv_heads, head_dim_pw))
+            v5_4d = axol.atomic.reshape(v5, shape=(batch, seq_len, num_kv_heads, head_dim_pw))
             v_heads = axol.core.transpose(v5_4d, dims=(0, 2, 1, 3))
             v_update = quantize_activation(
-                v_heads, v_qparams, (num_kv_heads, seq_len), head_dim_pw
+                v_heads, v_qparams, (num_kv_heads, seq_len), head_dim_pw, batch=batch
             )
 
-            k_out, v_out = axol.core.update_kv_cache(k_update, v_update, k_cache, v_cache, seq_pos)
+            k_out, v_out = update_kv_cache_live(k_update, v_update, k_cache, v_cache, seq_pos)
 
             q_roped = axol.core.rope(q_heads, rope_trig)
             q_attn = quantize_activation(
-                q_roped, q_attn_qparams, (num_q_heads, seq_len), head_dim_pw
+                q_roped, q_attn_qparams, (num_q_heads, seq_len), head_dim_pw, batch=batch
             )
 
             attn_out = axol.core.scaled_dot_product_attention(
                 q_attn,
-                k_out,
-                v_out,
+                _kv_slice(k_out),
+                _kv_slice(v_out),
                 sdpa_scores_dq_scale,
                 sdpa_exp_lut,
                 sdpa_inv_lut,
@@ -373,23 +408,26 @@ def make_domyn_layer_kernel(
             )
 
             attn_t = axol.core.transpose(attn_out, dims=(0, 2, 1, 3))
-            attn_flat = axol.atomic.reshape(attn_t, shape=(1, seq_len, q_out_dim_pw))
+            # Back to token-parallel rows for o_proj + the MLP.
+            attn_flat = axol.atomic.reshape(attn_t, shape=(1, rows, q_out_dim_pw))
 
             o6 = quantized_matmul_activation(
                 attn_flat, o_proj_w, o_proj_dq, output=BufferInfo(dtype="float32x64")
             )
 
-            residual = axol.atomic.add(residual_in, o6)
+            # residual_in keeps the (batch, seq, hidden) IO shape; o6 (an o_proj output)
+            # is in the rows layout, so it is viewed back out before the add.
+            residual = axol.core.add(residual_in, batch_view(o6, batch, seq_len, hidden_dim_pw))
 
             ln2 = axol.core.layer_norm_two_pass_kahan(
-                residual,
+                rows_view(residual, rows, hidden_dim_pw),
                 ln2_lut,
                 eps_const[0:1],
                 (hidden_dim,),
                 invsqrt_method="additive",
             )
             # up_proj_qparams carries post_attention_layernorm's gain/bias folded in.
-            up_q = quantize_activation(ln2, up_proj_qparams, (seq_len,), hidden_dim_pw)
+            up_q = quantize_activation(ln2, up_proj_qparams, (rows,), hidden_dim_pw)
 
             # float16 out, not float32: this is the widest matmul in the layer
             # (N = intermediate_dim/64 blocks), and its L1 output tile at float32 is
@@ -409,9 +447,9 @@ def make_domyn_layer_kernel(
             # relu(up)**2 + the down-projection input quantize in one datapath. The
             # reshapes are free views; the intermediate is the widest tensor in the
             # layer, so each avoided pass over it is worth a lot of DDR bandwidth.
-            up_2d = axol.atomic.reshape(up, shape=(seq_len, intermediate_dim_pw))
+            up_2d = axol.atomic.reshape(up, shape=(rows, intermediate_dim_pw))
             mlp_q_2d = relu2_quantize(up_2d, down_proj_qparams)
-            mlp_q = axol.atomic.reshape(mlp_q_2d, shape=(1, seq_len, intermediate_dim_pw))
+            mlp_q = axol.atomic.reshape(mlp_q_2d, shape=(1, rows, intermediate_dim_pw))
 
             d6 = _mlp_matmul(
                 mlp_q,
@@ -421,7 +459,7 @@ def make_domyn_layer_kernel(
                 output=BufferInfo(dtype="float32x64"),
             )
 
-            A.output(axol.atomic.add(residual, d6))
+            A.output(axol.core.add(residual, batch_view(d6, batch, seq_len, hidden_dim_pw)))
 
     return DomynLayerFunctional
 
@@ -575,6 +613,13 @@ class DomynMetisImplementation(MulticoreDecoderImplementation):
         the pass-through channels. Combined with the q/k head-channel permutation
         (see partial_rope_head_permutation) this makes the plain half-rotation RoPE
         kernel reproduce Nemotron's partial rotation, with no partial-RoPE kernel.
+
+        ``positions`` is the batched host contract's ``(batch, n_positions)`` array
+        (``layout.positions``, one row per sequence -- a left pad decouples a
+        sequence's cache slot from its RoPE position, so each row carries its own).
+        Vectorized over both axes at once rather than routed through
+        ``_rope_tables_batched`` (one row at a time), since the frequency padding
+        above has no per-row state to get wrong.
         """
         head_dim = int(host_params["head_dim"])
         inv_freq = np.asarray(host_params["rope_inv_freq"], dtype=np.float64).reshape(-1)
@@ -586,11 +631,12 @@ class DomynMetisImplementation(MulticoreDecoderImplementation):
             )
         freqs = np.zeros(half, dtype=np.float64)  # zero freq => identity pair
         freqs[: inv_freq.size] = inv_freq
-        pos = np.atleast_1d(np.asarray(positions, dtype=np.float64))
-        angles = pos[:, None] * freqs[None, :]
+        pos = np.atleast_2d(np.asarray(positions, dtype=np.float64))  # (batch, n_positions)
+        batch, n_positions = pos.shape
+        angles = pos[:, :, None] * freqs[None, None, :]
         rope_pw = half // PWORD
-        cos = np.cos(angles).astype(np.float32).reshape(1, pos.size, rope_pw, PWORD)
-        sin = np.sin(angles).astype(np.float32).reshape(1, pos.size, rope_pw, PWORD)
+        cos = np.cos(angles).astype(np.float32).reshape(batch, n_positions, rope_pw, PWORD)
+        sin = np.sin(angles).astype(np.float32).reshape(batch, n_positions, rope_pw, PWORD)
         return np.ascontiguousarray(np.concatenate([sin, cos], axis=2))
 
     # The final norm is a LayerNorm1P, not an RMSNorm: it subtracts the mean and adds a

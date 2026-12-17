@@ -132,7 +132,7 @@ def make_vision_embed_kernel(cfg: "Lfm2VlVisionConfig", cores: int = 1):
                 output=BufferInfo(dtype="float32x64"),
             )
             tokens = _pad_tokens(embedded, n_pad, hidden_pw)
-            A.output(axol.atomic.add(tokens, pos_const, output=BufferInfo(dtype=_HIDDEN_DTYPE)))
+            A.output(axol.core.add(tokens, pos_const, output=BufferInfo(dtype=_HIDDEN_DTYPE)))
 
     return Lfm2VlEmbed
 
@@ -212,12 +212,19 @@ def _connector_mlp(merged, qparams, fc1_w, fc1_dq, gelu_lut, fc2_w, fc2_dq, d):
     )
 
 
-def _make_connector_plain(cfg: "Lfm2VlVisionConfig", cores: int):
+def _make_connector_plain(
+    cfg: "Lfm2VlVisionConfig", cores: int, *, fold=None, hidden_dtype: str = _HIDDEN_DTYPE
+):
     """The connector with no LayerNorm of its own (both released LFM2.5-VLs).
 
     post_layernorm at vision width -> PixelUnshuffle fold -> GELU MLP. The norm's beta is
     folded into the fc1 input quantizer's zero point, tiled over the fold's sub-tokens,
     so the norm carries no bias stream.
+
+    ``fold`` maps the normed ``(1, seq, hidden_pw)`` tokens to ``(merged_seq, merged_pw)``
+    rows during tracing; None is the reshape that merge-block order makes free. A tower
+    whose tokens arrive in another order (LFM3-VL's raster) passes its own, with the
+    ``hidden_dtype`` its layers emit.
     """
     from axelera.compiler.alto import axol
     from axelera.compiler.alto import script as A
@@ -226,11 +233,17 @@ def _make_connector_plain(cfg: "Lfm2VlVisionConfig", cores: int):
 
     d = _connector_dims(cfg, cores)
 
+    # Chosen here, not in the body: a conditional in a prim_func body is traced on both arms.
+    def merge(normed):
+        if fold is not None:
+            return fold(normed)
+        return axol.atomic.reshape(normed, shape=(d.merged_seq, d.merged_pw))
+
     @A.ir_module
     class Lfm2VlConnector:
         @A.prim_func
         def main(
-            hidden_states: A.Buffer((1, d.seq, d.hidden_pw), _HIDDEN_DTYPE, scope=A.DDR),
+            hidden_states: A.Buffer((1, d.seq, d.hidden_pw), hidden_dtype, scope=A.DDR),
             pnorm_w: A.Buffer((d.hidden_pw,), "float32x64", scope=A.DDR),  # D-major
             pnorm_lut: A.Buffer((d.norm_luts,), "float32x64", scope=A.DDR),
             # [scale, zp] per merged channel, the norm's beta folded into zp.
@@ -252,7 +265,7 @@ def _make_connector_plain(cfg: "Lfm2VlVisionConfig", cores: int):
                 weight_buffer=pnorm_w,
                 invsqrt_method="additive",
             )
-            merged = axol.atomic.reshape(normed, shape=(d.merged_seq, d.merged_pw))
+            merged = merge(normed)
             A.output(
                 _connector_mlp(
                     merged, mfc1_qparams, mfc1_w, mfc1_dq, mgelu_lut, mfc2_w, mfc2_dq, d
@@ -457,11 +470,15 @@ def compile_kernel(
     cores: int = 1,
     promote: bool = True,
     generation: str = DEFAULT_GENERATION,
+    target_control_ir: bool = False,
+    kernel_name: str = "kernel",
 ):
-    """Compile one alto module; returns (model.json, model.atex).
+    """Compile one alto module; returns (model.json, the graph-renderer artifact).
 
     ``generation`` ("OMEGA" | "EUROPA") changes the core count, the memory sizes and hence
-    the schedule, so it must be the same for every kernel of one artifact.
+    the schedule, so it must be the same for every kernel of one artifact. Under
+    ``target_control_ir`` the artifact is the ControlIR model.json and ``kernel_name`` (the
+    graph's kind_symbol) names its C entry points.
 
     ``resources`` is pinned to this kernel's fair share of device memory
     (``num_cores / NUM_AI_CORES``) rather than the default 1.0: a VLM keeps TWO artifacts
@@ -470,33 +487,29 @@ def compile_kernel(
     """
     from axelera.compiler.alto.compiler.config import AltoConfig, HardwareGeneration, Target
     from axelera.compiler.alto.compiler.device.hw_specs import NUM_AI_CORES
-    from axelera.compiler.alto.compiler.driver import compile as alto_compile
 
-    out_dir = Path(out_dir)
+    from ...graph_descriptor import compile_alto_artifact
+
     hw = HardwareGeneration[str(generation).upper()]
-    alto_compile(
+    return compile_alto_artifact(
         module,
         AltoConfig(
-            output_dir=out_dir,
+            output_dir=Path(out_dir),
             generation=hw,
             target=Target.AICORE_SIM if target is None else target,
             num_cores=cores,
             resources=max(cores, 1) / NUM_AI_CORES[hw],
-            enable_tiling_injection=True,
             enable_buffer_promotion=promote,
             enable_llm_support=True,
             assign_unique_input_pools=True,
             unpack_axm_archive=True,
             clean_output_dir=True,
-            emit_atex_artifacts=True,
+            emit_atex_artifacts=not target_control_ir,
+            target_control_ir=target_control_ir,
             emit_alto_config=True,
         ),
+        kernel_name,
     )
-    model_jsons = sorted(out_dir.rglob("model.json"))
-    atexes = sorted(out_dir.rglob("model.atex"))
-    if not model_jsons or not atexes:
-        raise RuntimeError(f"compile produced no model.json/model.atex under {out_dir}")
-    return model_jsons[0], atexes[0]
 
 
 def build_vision_graph(
@@ -507,6 +520,7 @@ def build_vision_graph(
     cores=1,
     promote=True,
     generation: str = DEFAULT_GENERATION,
+    target_control_ir: bool = False,
 ):
     """Author the whole tower as one graph: embed -> depth x block -> connector.
 
@@ -516,7 +530,7 @@ def build_vision_graph(
     are bound as its own outlined weights. ``generation`` goes to every kernel compile and to
     the graph renderer. Returns (out_dir, specs).
     """
-    from ...graph_descriptor import KindContract, author_graph_model
+    from ...graph_descriptor import KindContract, author_graph_model, kind_symbol
 
     out_dir = Path(out_dir)
     cfg = model.config
@@ -529,6 +543,8 @@ def build_vision_graph(
             cores=cores,
             promote=promote,
             generation=generation,
+            target_control_ir=target_control_ir,
+            kernel_name=kind_symbol("encode", name),
         )
         return atex, extract_layer_buffer_spec(model_json)
 
@@ -561,6 +577,7 @@ def build_vision_graph(
         buffers,
         threaded_inputs=frozenset({"hidden_states"}),
         generation=str(generation).lower(),
+        target_control_ir=target_control_ir,
     )
     # The few scalars a run needs that are not in the graph: the geometry, the host
     # pixel-quant scale, the mask shape and the generation this was built for. With these

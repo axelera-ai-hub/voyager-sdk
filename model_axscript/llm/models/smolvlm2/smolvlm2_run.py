@@ -40,11 +40,11 @@ This is the SmolVLM2 model card's own quickstart, with ONE line different -- the
 
 ``example()`` below is exactly that, runnable: the front door with no other flag runs it.
 
-    python -m model_axscript.llm run smolvlm2-256m-video-instruct
-    python -m model_axscript.llm run smolvlm2-256m-video-instruct "What is the total due?" \\
+    python -m model_axscript.vlm run smolvlm2-256m-video-instruct
+    python -m model_axscript.vlm run smolvlm2-256m-video-instruct "What is the total due?" \\
         --image invoice.png
-    python -m model_axscript.llm run smolvlm2-256m-video-instruct --video clip.webm --frames 8
-    python -m model_axscript.llm run smolvlm2-256m-video-instruct --image photo.jpg --interactive
+    python -m model_axscript.vlm run smolvlm2-256m-video-instruct --video clip.webm --frames 8
+    python -m model_axscript.vlm run smolvlm2-256m-video-instruct --image photo.jpg --interactive
 
 Sampler flags left unset are not passed to ``generate()`` at all -- the artifact's own
 ``generation_config`` decides, which is what a stock HF model would do. That config is the
@@ -61,8 +61,10 @@ from __future__ import annotations
 
 import argparse
 import logging
-from queue import Empty
-from threading import Thread
+
+from ...shared.vl_session import questions as _questions
+from ...shared.vl_session import sampling_kwargs, stream_answer
+from ....shared.decoding import decoding_line
 
 logger = logging.getLogger(__name__)
 
@@ -104,25 +106,6 @@ def example(model, max_new_tokens: int = 64):
     generated_texts = processor.batch_decode(generated_ids, skip_special_tokens=True)
     print(generated_texts[0])
     return generated_texts[0]
-
-
-def sampling_kwargs(args) -> dict:
-    """Only the generate() parameters the user actually asked for.
-
-    Everything left out stays whatever the artifact's own ``generation_config`` says -- the
-    same thing that would happen with a stock HF model. Passing our own defaults instead
-    would quietly override the checkpoint's.
-    """
-    knobs = {"max_new_tokens": args.max_new_tokens}
-    if args.greedy:
-        knobs["do_sample"] = False
-    elif args.do_sample:
-        knobs["do_sample"] = True
-    for name in ("temperature", "top_k", "top_p", "min_p", "repetition_penalty"):
-        value = getattr(args, name)
-        if value is not None:
-            knobs[name] = value
-    return knobs
 
 
 def user_turn(text: str, *, images=None, video=None, processor=None, first: bool = True) -> dict:
@@ -174,61 +157,6 @@ def build_inputs(model, question: str, *, images=None, video=None, history=None)
             text=[text], videos=[[frames]], video_metadata=[[metadata]], return_tensors="pt"
         )
     return processor(text=text, images=list(images or []) or None, return_tensors="pt")
-
-
-#: How long a stream waits for the next token before assuming generation is wedged. Well
-#: clear of a slow first token (vision + a full prefill) but not an infinite hang. A backstop
-#: only: a `generate` that RAISES ends the stream at once (see below).
-_STREAM_TIMEOUT_S = 300.0
-
-
-def stream_answer(model, inputs, **generate_kwargs):
-    """Yield the answer chunk by chunk: HF's documented streaming pattern.
-
-    ``generate`` runs in a thread and ``TextIteratorStreamer`` hands back text as tokens
-    land.
-
-    A ``generate`` that raises never reaches the streamer's end signal, so an unguarded
-    ``yield from streamer`` waits FOR EVER -- every refusal the model makes before its first
-    token (a prompt and an answer that cannot share the context, a splice the tile count
-    disagrees with, a device that will not open) would hang the caller with its traceback on
-    stderr and nothing to catch. So the thread's exception is captured, the streamer is
-    ended on the way out so the reader wakes immediately, and it is re-raised here: the
-    refusal reaches the REPL's own handler, which reports it and takes the next question.
-    The read also has a timeout, for a generation that wedges without raising.
-    """
-    from transformers import TextIteratorStreamer
-
-    streamer = TextIteratorStreamer(
-        model.tokenizer, skip_prompt=True, skip_special_tokens=True, timeout=_STREAM_TIMEOUT_S
-    )
-    failure = []
-
-    def run():
-        try:
-            model.generate(**inputs, streamer=streamer, **generate_kwargs)
-        except BaseException as exc:  # re-raised in the caller below
-            failure.append(exc)
-            # Wake the reader now rather than leaving it on the timeout: the exception is
-            # already known, and 300s of silence is not a report.
-            streamer.end()
-
-    thread = Thread(target=run)
-    thread.start()
-    try:
-        try:
-            yield from streamer
-        except Empty:
-            # Nothing arrived within the timeout. A dead generate is the likely cause and its
-            # exception is the useful one, so let the finally clause raise that instead.
-            if not failure and thread.is_alive():
-                raise TimeoutError(
-                    f"no token in {_STREAM_TIMEOUT_S:.0f}s and generate is still running"
-                ) from None
-    finally:
-        thread.join()
-        if failure:
-            raise failure[0]
 
 
 def ask(model, question: str, *, images=None, video=None, stream=True, history=None, **kwargs):
@@ -300,19 +228,6 @@ def _attach(line: str, frames: int):
     count = int(sources[1]) if len(sources) == 2 else frames
     video = load_video_frames(sources[0], count)  # refuses a picture with a ValueError
     return None, video, f"[video] {len(video[0])} frames attached"
-
-
-def _questions(first: str | None):
-    """``--prompt`` if there was one, then whatever is typed, until EOF/Ctrl-D."""
-    if first:
-        print(f"\n> {first}")
-        yield first
-    while True:
-        try:
-            yield input("\n> ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            return
 
 
 def repl(model, images, video, *, frames: int, stream=True, first_question=None, **kwargs) -> int:
@@ -435,6 +350,8 @@ def main(argv=None) -> int:
         print(f"\n> [1 image] {_DEFAULT_QUESTION}")  # the copy-paste example
         example(model, args.max_new_tokens)
         return 0
+    # The tour above decodes greedily on purpose; everything below follows `knobs`.
+    print(decoding_line(model, knobs))
 
     # Unreadable or mismatched media is this CLI's own refusal -- a message and a status --
     # rather than a traceback out of PIL or the frame sampler. The loaders say what is wrong

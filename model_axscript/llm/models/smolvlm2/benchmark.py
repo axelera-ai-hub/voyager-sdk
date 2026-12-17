@@ -13,7 +13,9 @@ Two numbers, from one compiled artifact (built by ``llm compile
     ``encode`` adds on top.
   * TEXT -- decode tokens/s (steady state, prefill excluded) + TTFT, from a
     text-only prompt through the text decoder artifact. No image embeds are
-    spliced, so nothing of the vision path is in this number.
+    spliced, so nothing of the vision path is in this number. `--prompt-tokens N` at the
+    vlm door makes that prompt exactly N tokens, every position the decoder prefills; one
+    size, not a list.
 
 Deliberately NOT one end-to-end figure: the two stages have different units and
 scale with different things (frames vs prompt length), so a combined tok/s would
@@ -24,7 +26,11 @@ Run it (needs a device):
 
     python -m model_axscript.llm.models.smolvlm2.benchmark --artifact-dir ~/smolvlm-artifact
     python -m model_axscript.llm.models.smolvlm2.benchmark --artifact-dir ~/smolvlm-artifact \
-        --frames 32 --max-new-tokens 128 --json
+        --iters 32 --max-new-tokens 128 --json
+
+Through the family door, which forwards both flags:
+
+    python -m model_axscript.vlm benchmark <tag> --iters 256 --warmup 32
 
 Frames are synthetic noise at the checkpoint's own tile geometry: latency is
 data-independent, and this keeps the measurement free of image fetching and frame
@@ -36,12 +42,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import logging
 from math import isqrt
 from pathlib import Path
 from statistics import median
 from time import perf_counter
 
+from ...shared import vl_benchmark as bench
 from ...shared.config import GenerationConfig
 
 #: The text seed for a direct caller of `measure_for_report`. Taken from the one place a
@@ -50,17 +56,21 @@ from ...shared.config import GenerationConfig
 _DEFAULT_PROMPT = GenerationConfig.prompt
 
 
-def measure_vision(vision, *, frames: int, warmup: int) -> dict:
+def measure_vision(vision, *, frames: int, warmup: int, pixels=None) -> dict:
     """Time the vision path per frame: full ``encode`` and encoder-only
-    ``encode_vision``, both on one untiled frame. Returns medians + fps."""
+    ``encode_vision``, both on one untiled frame. Returns medians + fps.
+
+    ``pixels`` is one preprocessed picture (``picture_pixels``), timed instead of noise."""
     import torch
 
-    # One frame at the tile geometry the graphs were compiled for. seq_real patches of
-    # patch_size => a (patch_size*sqrt(seq_real))^2 tile; that is the checkpoint's tile size
-    # up to the trailing partial patch the conv crops anyway (2.2B: 378 vs 384), so the
-    # patch count -- and therefore the latency -- is the compiled one.
-    side = vision.patch_size * isqrt(vision.seq_real)
-    pixels = torch.randn(1, 3, side, side)
+    if pixels is None:
+        # One frame at the tile geometry the graphs were compiled for. seq_real patches of
+        # patch_size => a (patch_size*sqrt(seq_real))^2 tile; that is the checkpoint's tile
+        # size up to the trailing partial patch the conv crops anyway (2.2B: 378 vs 384), so
+        # the patch count -- and therefore the latency -- is the compiled one.
+        side = vision.patch_size * isqrt(vision.seq_real)
+        pixels = torch.randn(1, 3, side, side)
+    side = int(pixels.shape[-1])
 
     for _ in range(warmup):  # prime the graphs (first dispatch pays kernel setup)
         vision.encode(pixels)
@@ -85,6 +95,16 @@ def measure_vision(vision, *, frames: int, warmup: int) -> dict:
         "connector_ms": (encode_s - encoder_s) * 1e3,
         "fps": 1.0 / encode_s,
     }
+
+
+def picture_pixels(src: str, repo_id: str):
+    """One picture as the tower receives it in a real run: the checkpoint's own processor,
+    no splitting (one block at the checkpoint tile), shaped ``(1, 3, tile, tile)``."""
+    from .processor import load_image, make_processor
+
+    processor = make_processor(repo_id, do_image_splitting=False).image_processor
+    pixels = processor(load_image(src), return_tensors="pt")["pixel_values"]
+    return pixels.reshape(-1, *pixels.shape[-3:])[:1]
 
 
 def _synthetic_tile(side: int):
@@ -124,24 +144,6 @@ def _checkpoint_tile(model) -> int:
     return int(side)
 
 
-logger = logging.getLogger(__name__)
-
-
-def _answer(model, inputs, generated) -> str | None:
-    """The generated text alone, with the prompt's own tokens sliced off the front.
-
-    Best-effort: this is evidence a reader compares between reports, and a decoder that
-    cannot be read back is not a reason to lose a whole perf row, so a failure returns
-    nothing and the writer then records no request at all rather than a partial one.
-    """
-    try:
-        prompt_len = inputs["input_ids"].shape[1]
-        return model.processor.batch_decode(generated[:, prompt_len:], skip_special_tokens=True)[0]
-    except Exception:  # noqa: BLE001 - see the docstring
-        logger.warning("could not decode the benchmark answer", exc_info=True)
-        return None
-
-
 def measure_for_report(
     model, *, max_new_tokens: int, vision_iters: int, prompt: str = _DEFAULT_PROMPT, image=None
 ) -> dict:
@@ -162,8 +164,6 @@ def measure_for_report(
     `prompt` is passed in rather than defaulted per family: two families answering different
     questions are not comparable rows.
     """
-    import dataclasses
-
     # Deferred: the run module imports this one for its own benchmark verb, so a module-scope
     # import back into it is a cycle.
     from .smolvlm2_run import build_inputs
@@ -183,34 +183,57 @@ def measure_for_report(
     # that way -- the tower spans that many pixels -- so the dispatch is unchanged.
     frame = _synthetic_tile(side) if image is None else image.convert("RGB").resize((side, side))
     inputs = build_inputs(model, prompt, images=[frame])
-    # One warmup request: a fresh instance pays kernel setup on its first prefill and first
-    # decode step that no second request sees. Two tokens primes both graphs, and the timed
-    # run prefills from position 0 again, so it cannot change what the measurement answers.
-    model.generate(**inputs, max_new_tokens=2, do_sample=False)
-    model.history.clear()  # a warmup is not a run; keep it out of the session averages
-    # Greedy: a benchmark that samples is not comparable with itself.
-    generated = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
-    stats = model.stats
+    generated = bench.timed_request(model, inputs, max_new_tokens)
+    return bench.report_measurement(
+        model.stats,
+        prompt=prompt,
+        response=bench.answer_text(model.processor, inputs, generated),
+        repo_id=model.repo_id,
+        context_len=model.context_len,
+        generation=model.generation,
+        cores=model.num_cores,
+        image_size=[side, side],
+        load_s=model.load_s,
+        vision={**vision, "latency_ms": vision["encode_ms"]},
+    )
+
+
+def report_frame(model, image):
+    """The report's picture as `measure_for_report` times it: RGB at the checkpoint tile.
+
+    `vlm_batch.measure_batch` applies it before the batch row's requests, so a batch row and
+    its batch-1 row tile the same picture the same way.
+    """
+    side = _checkpoint_tile(model)
+    return image.convert("RGB").resize((side, side))
+
+
+def prepare_row(model, prompt: str, image):
+    """One request (a picture and a question) ready for a batched decoder, `vlm_batch`'s seam.
+
+    The processor renders and tiles it exactly as `build_inputs` does for a single request,
+    and every tile goes through the batch-1 tower; the batch is the decoder's alone.
+    """
+    from ...vlm_batch import PreparedRow
+    from .smolvlm2_run import build_inputs
+
+    inputs = build_inputs(model, prompt, images=[image])
+    started = perf_counter()
+    embeds = model.runner._image_embeds(model._tiles(inputs["pixel_values"]))
+    vision_s = perf_counter() - started
+    ids = [int(t) for t in inputs["input_ids"][0].tolist()]
+    return PreparedRow(ids=ids, context=embeds, vision_s=vision_s)
+
+
+def batch_handles(model) -> dict:
+    """The decoder pieces `vlm_batch.drive_rows` drives, off a loaded artifact."""
+    runner = model.runner
     return {
-        "prompt": prompt,
-        "response": _answer(model, inputs, generated),
-        "repo_id": model.repo_id,
+        "impl": runner.text_impl,
+        "runtime": runner.text_runtime,
+        "tokenizer": model.tokenizer,
+        "host_params": runner.host_params,
         "context_len": model.context_len,
-        "generation": model.generation,
-        "cores": model.num_cores,
-        "image_size": [side, side],
-        "load_s": model.load_s,
-        "vision": {**vision, "latency_ms": vision["encode_ms"]},
-        "request": {
-            "prompt_tokens": stats.prompt_tokens,
-            "prefill_ms": stats.prefill_s * 1e3,
-            "ttft_ms": stats.ttft_s * 1e3,
-            "generated": stats.generated_tokens,
-            "decode_tok_s": stats.decode_tok_s,
-            "ms_per_token": stats.ms_per_token,
-            "end_to_end_tok_s": stats.end_to_end_tok_s,
-        },
-        "stats": dataclasses.asdict(stats),
     }
 
 
@@ -225,10 +248,11 @@ def measure_text(
 ):
     """Time text-only generation on the decoder artifact: TTFT + steady-state tok/s.
 
-    ``prompt_tokens`` benchmarks a synthetic prompt of that many tokens (the seed text
-    tiled, via ``EvalContext.perf_prompt``) instead of the seed itself: TTFT scales with
+    ``prompt_tokens`` benchmarks a synthetic prompt of exactly that many tokens (the seed
+    text tiled, via ``EvalContext.perf_prompt``) instead of the seed itself: TTFT scales with
     prompt length, so a number is only comparable at a stated length (e.g. 1k of a 4k
-    context). Clamped to context_len - 1 there, so one token can still be generated.
+    context). The prompt holds no picture, so it is every position the decoder prefills. A
+    size that leaves no position for an answer is refused, not shortened.
     """
     from ...generate import GenerationConfig, benchmark_generation
     from ...evaluation.metrics import EvalContext
@@ -238,10 +262,13 @@ def measure_text(
             "no tokenizer for this artifact (offline HF cache?); the text measurement "
             "needs one to tokenize the prompt"
         )
+    context_len = int(manifest["context_len"])
+    if prompt_tokens is not None:  # the answer needs its positions too, as in every VL bench
+        bench.refuse_sizes((prompt_tokens,), max_new_tokens, context_len)
     config = GenerationConfig(
         implementation=manifest["implementation"],
         repo_id=manifest["repo_id"],
-        context_len=int(manifest["context_len"]),
+        context_len=context_len,
         chunk_len=manifest.get("chunk_len"),
         max_new_tokens=max_new_tokens,
     )
@@ -270,7 +297,7 @@ def format_report(vision: dict, text: dict, manifest: dict) -> str:
         f"{vision['encoder_only_ms']:.1f} encoder + {vision['connector_ms']:.1f} shuffle+connector"
         if vision["connector_ms"] >= 0
         else f"encoder alone read {vision['encoder_only_ms']:.1f}, ABOVE the full path"
-        f" -- run has not settled, raise --frames/--warmup"
+        f" -- run has not settled, raise --iters/--warmup"
     )
     return "\n".join(
         [
@@ -295,28 +322,34 @@ def _parser() -> argparse.ArgumentParser:
         description="Measure SmolVLM2 vision fps and text tok/s on device, separately.",
     )
     p.add_argument("--artifact-dir", required=True, help="compiled SmolVLM2 artifact dir")
+    # `--iters`, as the other VLM benchmarks spell it, because the family door owns
+    # `--frames` (frames sampled from `--video`) and refuses it outside `run`: the report's
+    # "raise --iters/--warmup" advice must reach this parser through
+    # `python -m model_axscript.vlm benchmark <tag>`. `--frames` stays for direct callers.
     p.add_argument(
+        "--iters",
         "--frames",
+        dest="frames",
+        metavar="N",
         type=int,
         default=64,
         help="frames to time (median is reported). Below ~32 the median is still riding the "
         "first dispatches and reads fast enough to invert the encoder/connector split.",
     )
     p.add_argument("--warmup", type=int, default=8, help="untimed warmup frames")
+    p.add_argument(
+        "--image",
+        default=None,
+        metavar="PATH_OR_URL",
+        help="picture to time through the vision tower, a path or an http(s) URL "
+        "(default: noise at the compiled tile; latency is data-independent)",
+    )
     # None, so `EvalContext.perf_prompt` falls through to the config's declared prompt
     # instead of this parser restating it. Today's string is unchanged either way.
     p.add_argument(
         "--prompt",
         default=None,
         help="text-only prompt for the tok/s run (default: the declared seed prompt)",
-    )
-    p.add_argument(
-        "--prompt-tokens",
-        type=int,
-        default=None,
-        help="benchmark a synthetic prompt of this many tokens (--prompt tiled) instead of "
-        "--prompt itself: TTFT scales with prompt length, so quote it at a stated length "
-        "(e.g. 1024 of a 4096 context). Clamped to context_len - 1.",
     )
     p.add_argument("--max-new-tokens", type=int, default=64)
     p.add_argument("--skip-vision", action="store_true")
@@ -325,18 +358,33 @@ def _parser() -> argparse.ArgumentParser:
     return p
 
 
-def measure(argv=None) -> dict:
+def measure(argv=None, *, prompt_tokens: tuple[int, ...] | None = None) -> dict:
+    """`prompt_tokens`: the size the door parsed from `--prompt-tokens`; one size here."""
     args = _parser().parse_args(argv)
+    size = bench.one_size(prompt_tokens)
+    bench.refuse_an_untimed_size(size, "--skip-text", args.skip_text)
     from .multicore_impl import VLM_MANIFEST, load_runner
 
     artifact_dir = Path(args.artifact_dir).expanduser()
     manifest = json.loads((artifact_dir / VLM_MANIFEST).read_text())
+    if size is not None:  # before the load: the context is the manifest's
+        bench.refuse_sizes(
+            (size,),
+            args.max_new_tokens,
+            int(manifest["context_len"]),
+            default_answer=not bench.typed(argv, "--max-new-tokens"),
+        )
     runner = load_runner(artifact_dir)  # one connection: text + vision + connector
 
     vision = (
         {}
         if args.skip_vision
-        else measure_vision(runner.vision, frames=args.frames, warmup=args.warmup)
+        else measure_vision(
+            runner.vision,
+            frames=args.frames,
+            warmup=args.warmup,
+            pixels=picture_pixels(args.image, manifest["repo_id"]) if args.image else None,
+        )
     )
     text = (
         {}
@@ -346,7 +394,7 @@ def measure(argv=None) -> dict:
             artifact_dir,
             manifest,
             prompt=args.prompt,
-            prompt_tokens=args.prompt_tokens,
+            prompt_tokens=size,
             max_new_tokens=args.max_new_tokens,
         )
     )
@@ -359,14 +407,14 @@ def measure(argv=None) -> dict:
     return results
 
 
-def main(argv=None) -> int:
+def main(argv=None, *, prompt_tokens: tuple[int, ...] | None = None) -> int:
     """CLI entry: measure, print, and report a STATUS -- not the measurements.
 
     The family entry does ``return action_main(argv) or 0`` and the model's ``__main__``
     passes that to ``sys.exit``, so returning the results dict here would exit 1 with the
     dict dumped to stderr. Callers that want the numbers call ``measure`` directly.
     """
-    measure(argv)
+    measure(argv, prompt_tokens=prompt_tokens)
     return 0
 
 

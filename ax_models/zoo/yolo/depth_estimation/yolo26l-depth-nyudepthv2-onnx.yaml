@@ -29,9 +29,9 @@ models:
   yolo26l-depth-nyudepthv2-onnx:
     class: AxONNXModel
     class_path: $AXELERA_FRAMEWORK/ax_models/base_onnx.py
-    weight_path: weights/yolo26l-depth.onnx
-    weight_url: https://media.axelera.ai/artifacts/model_cards/weights/yolo/depth_estimation/yolo26l-depth.onnx
-    weight_md5: 3d415a4cfe75f07a822a57875c666e3d
+    weight_path: weights/yolo26l-depth_ultralytics_v8.4.204.onnx
+    weight_url: https://media.axelera.ai/artifacts/model_cards/weights/yolo/depth_estimation/yolo26l-depth_ultralytics_v8.4.204.onnx
+    weight_md5: 8ac7b6e4925aac329b4839a636817753
     task_category: DepthEstimation
     input_tensor_layout: NCHW
     input_tensor_shape: [1, 3, 768, 768]

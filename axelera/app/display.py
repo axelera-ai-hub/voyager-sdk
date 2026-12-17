@@ -20,17 +20,18 @@ from __future__ import annotations
 try:
     from axelera.runtime2.display import *  # noqa: F403
     from axelera.runtime2.display import (  # underscore names are not covered by ``import *``
-        _BlockingFrame,  # noqa: F401
         _ClearState,  # noqa: F401
+        _closed_source,  # noqa: F401
         _CloseSource,  # noqa: F401
         _Frame,  # noqa: F401
         _Image,  # noqa: F401
-        _Layer,  # noqa: F401
         _OpenSource,  # noqa: F401
         _Rectangle,  # noqa: F401
+        _RenderFrame,  # noqa: F401
         _SetOptions,  # noqa: F401
         _StreamMessage,  # noqa: F401
         _Text,  # noqa: F401
+        _font_px,  # noqa: F401
         _scale_visibility,  # noqa: F401
     )
     import axelera.runtime2.display as _rt2_display

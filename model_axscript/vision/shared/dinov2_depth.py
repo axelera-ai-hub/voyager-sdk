@@ -222,9 +222,19 @@ class Dinov2DepthSource(DinoBackboneGeometry):
         return Dinov2LinearDepth(backbone, weight, bias).eval()
 
     def make_processor(self, image_size: int | None = None):
+        """The upstream's processor, stretching the whole frame to ONE square shape.
+
+        Meta runs this head on the whole NYU image, so the frame is stretched rather than
+        centre-cropped: every ground-truth pixel then has a prediction once the depth is
+        stretched back (`depth.undo_prepare`).
+        """
         from .calibration import make_processor
 
-        return make_processor(self.repo_id, image_size or self.image_size)
+        size = image_size or self.image_size
+        processor = make_processor(self.repo_id, size)
+        processor.size = {"height": size, "width": size}
+        processor.do_center_crop = False
+        return processor
 
     def backbone_of(self, ref):
         return ref.backbone

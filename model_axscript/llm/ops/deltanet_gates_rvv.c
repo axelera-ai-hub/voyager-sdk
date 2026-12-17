@@ -56,23 +56,27 @@ rvv_deltanet_gates(cfunc_ctx_t *ctx)
 
   ptrdiff_t bstride = (ptrdiff_t) (lanes * sizeof(float));
 
+  float pos_a_h[heads], bias_h[heads]; // stack copies (ax_copy_f32)
+  ax_copy_f32(pos_a_h, pos_a_data, heads);
+  ax_copy_f32(bias_h, dt_bias_data, heads);
   for (uint64_t h = 0; h < heads; h++) {
-    float neg_pos_a = -pos_a_data[h];
-    float bias = dt_bias_data[h];
+    float neg_pos_a = -pos_a_h[h];
+    float bias = bias_h[h];
 
     for (uint64_t t = 0; t < seq;) {
-      size_t vl = __riscv_vsetvl_e32m8(seq - t);
+      // m4: the softplus and sigmoid chains spill at LMUL=8. See _rvv_prelude.c.
+      size_t vl = __riscv_vsetvl_e32m4(seq - t);
 
-      vfloat32m8_t vm = __riscv_vle32_v_f32m8(mask_data + t, vl);
+      vfloat32m4_t vm = __riscv_vle32_v_f32m4(mask_data + t, vl);
 
-      vfloat32m8_t va = __riscv_vlse32_v_f32m8(a_data + t * lanes + h, bstride, vl);
-      vfloat32m8_t sp = ax_vsoftplus_f32m8(__riscv_vfadd_vf_f32m8(va, bias, vl), vl);
-      __riscv_vse32_v_f32m8(g_data + h * seq + t,
-          __riscv_vfmul_vv_f32m8(__riscv_vfmul_vf_f32m8(sp, neg_pos_a, vl), vm, vl), vl);
+      vfloat32m4_t va = __riscv_vlse32_v_f32m4(a_data + t * lanes + h, bstride, vl);
+      vfloat32m4_t sp = ax_vsoftplus_f32m4(__riscv_vfadd_vf_f32m4(va, bias, vl), vl);
+      __riscv_vse32_v_f32m4(g_data + h * seq + t,
+          __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(sp, neg_pos_a, vl), vm, vl), vl);
 
-      vfloat32m8_t vb = __riscv_vlse32_v_f32m8(b_data + t * lanes + h, bstride, vl);
-      __riscv_vse32_v_f32m8(beta_data + h * seq + t,
-          __riscv_vfmul_vv_f32m8(ax_vsigmoid_f32m8(vb, vl), vm, vl), vl);
+      vfloat32m4_t vb = __riscv_vlse32_v_f32m4(b_data + t * lanes + h, bstride, vl);
+      __riscv_vse32_v_f32m4(beta_data + h * seq + t,
+          __riscv_vfmul_vv_f32m4(ax_vsigmoid_f32m4(vb, vl), vm, vl), vl);
 
       t += vl;
     }

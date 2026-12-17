@@ -19,8 +19,12 @@ Chunk algebra (entry state S0, tokens 1..T in the chunk, A_t = prod_{j<=t} alpha
 
 Drop-in interface-compatible with gated_deltanet_recurrent_fp (same q/k/v/ab/s0 ->
 output/state, head-major, state carry / state_inplace RMW) plus a chunk size.
+
+Inputs are clipped to finite bounds, so finite garbage in padded tokens after the prompt cannot
+reach the real output rows; NaN padding is not covered. state_out of a padded chunk includes the
+pad tokens: to continue from it, give the pads beta = 0 and alpha = 1.
 """
-from axelera.compiler.alto.axol import atomic
+from axelera.compiler.alto.axol import atomic, core
 from axelera.compiler.alto.axol.utils import to_tuple
 from axelera.compiler.alto.compiler.config import HardwareGeneration
 from axelera.compiler.alto.compiler.device import PWORD
@@ -33,6 +37,10 @@ from tvm import tir
 
 # mypy: disable-error-code="attr-defined, index, arg-type"
 # flake8: noqa: C901
+
+# Bound on |v| and on each solved Vnew row: far above any valid value, and low enough that
+# 64-term sums of products with |M|, |P| <= Dk = 128 stay finite in fp18.
+_VBOUND = 1e8
 
 
 def _f18(x):
@@ -51,7 +59,15 @@ def _mm18(Amat, Bmat):
 
 
 def _chunk_fp18(qn, kn, vn, alpha, beta, S0, C):
-    """fp18 chunked gated-delta rule for one head. Returns (out (seq,Dv), final S (Dk,Dv))."""
+    """fp18 chunked gated-delta rule for one head. Returns (out (seq,Dv), final S (Dk,Dv)).
+
+    Inputs and solved rows are clipped as the device op bounds them: q, k, alpha and beta to
+    [-1, 1], v and each solved Vnew row to +-_VBOUND."""
+    vbound = _f18(np.float32(_VBOUND))
+    qn, kn = np.clip(qn, -1.0, 1.0), np.clip(kn, -1.0, 1.0)
+    vn = np.clip(vn, -vbound, vbound)
+    # beta takes alpha's [-1, 1]: on the device both load into one buffer.
+    alpha, beta = np.clip(alpha, -1.0, 1.0), np.clip(beta, -1.0, 1.0)
     seq, _Dk = qn.shape
     S = _f18(S0.copy())
     out = np.zeros((seq, vn.shape[1]), np.float32)
@@ -91,7 +107,7 @@ def _chunk_fp18(qn, kn, vn, alpha, beta, S0, C):
             s = _f18(RHS[t])
             for i in range(t):
                 s = _f18(s - _f18(M[t, i] * Vnew[i]))
-            Vnew[t] = s
+            Vnew[t] = np.clip(s, -vbound, vbound)
 
         P = _f18(_f18(R) * QK) * Ltri
         out[c0 : c0 + T] = _f18(_f18(A_t[:, None] * QS0) + _mm18(P, Vnew))
@@ -167,8 +183,18 @@ class GatedDeltaNetChunkFp(ScriptOp):
     def validate(self) -> None:
         if self._dk() // PWORD != self._nb():
             raise ValueError(f"Dk == Dv required: Dk={self._dk()} NB={self._nb()}.")
-        if self._seq() % self._chunk() != 0:
-            raise ValueError(f"seq ({self._seq()}) must be a multiple of chunk ({self._chunk()}).")
+        if self._chunk() != self._seq():
+            raise ValueError(
+                f"chunk ({self._chunk()}) must equal seq ({self._seq()}): the device op solves "
+                "the whole seq as one chunk, so a smaller chunk would make interpret diverge "
+                "from it."
+            )
+        if self._seq() > PWORD or self._seq() % 16 != 0:
+            raise ValueError(
+                f"seq ({self._seq()}) must be a multiple of 16 and at most {PWORD}: the device op "
+                "holds the whole seq as one chunk in the lanes of a pword and spreads it in 16-lane "
+                "tiles. Split a longer sequence into calls chained through state_out."
+            )
 
     def infer_outputs(self) -> dict[str, BufferInfo]:
         bh, seq, nb = self._bh(), self._seq(), self._nb()
@@ -189,7 +215,7 @@ class GatedDeltaNetChunkFp(ScriptOp):
         for blk in range(nb):
             vb = atomic.reshape(atomic.copy(vec[:, blk : blk + 1]), shape=(1, 1))
             atomic.copy(
-                atomic.vector_transpose(atomic.repeat(vb, (PWORD, 1)), 0, 1),
+                atomic.vector_transpose(core.repeat(vb, (PWORD, 1)), 0, 1),
                 output=dst[blk * PWORD : (blk + 1) * PWORD, :],
             )
 
@@ -198,7 +224,7 @@ class GatedDeltaNetChunkFp(ScriptOp):
         Copies src into a fresh (1,1) first so it tolerates a grid-var slice / reshape view."""
         tmp = A.alloc_buffer((1, 1), "float32x64", scope=A.L1)
         atomic.copy(src, output=tmp)
-        atomic.copy(atomic.vector_transpose(atomic.repeat(tmp, (PWORD, 1)), 0, 1), output=dst64)
+        atomic.copy(atomic.vector_transpose(core.repeat(tmp, (PWORD, 1)), 0, 1), output=dst64)
 
     def _matvec(self, mat, vrow, out, row, L, W) -> None:
         """out[row,0,b] = Σ_{l<L} mat[l,b] * vrow[l,0] (mat a 2D (L,W) buffer).
@@ -425,27 +451,33 @@ class GatedDeltaNetChunkFp(ScriptOp):
                             rhsp[b0 + i, 0, w] = o.pop()
 
     def _solve_diag(self, M_bcast, src, Vnew, b0, rows, w) -> None:
-        """Blocked solve, diagonal block (one Dv-block w): solve (I+M_kk) Vnew[b0:b1, w] = src[b0:b1, w]
+        """Blocked solve, diagonal block (one Dv-block w): solve (I+M_kk) Vnew[b0:b1, w] = src rows
         by forward substitution -- Bs-row register-feedback solve (Bs<=16 unrolled, fits instruction
-        memory). M_kk on IFD0, src on IFD1; register feedback acc[i] reads acc[j<i]."""
+        memory). M_kk on IFD0, src on IFD1; register feedback acc[i] reads acc[j<i].
+        src is (rows+2, 1, 1): [-bound, +bound, then the rows]; each solved row is clamped to it.
+        """
         f32, f18 = "float32x64", "float18x64"
         with A.script():
             with A.Datapath(core=None):
                 fm = A.decl_stream(f32)  # IFD0: M[b0:b1, b0:b1]
-                fr = A.decl_stream(f32)  # IFD1: src[b0:b1, w]
+                fr = A.decl_stream(f32)  # IFD1: -bound, +bound, src rows
                 o = A.decl_stream(f32)
                 for i in A.serial(rows):
                     for j in A.serial(rows):
                         with A.IFD(num=0):
                             fm.push(M_bcast[b0 + i, b0 + j, 0])
-                for i in A.serial(rows):
+                for i in A.serial(rows + 2):
                     with A.IFD(num=1):
-                        fr.push(src[b0 + i, 0, w])
+                        fr.push(src[i, 0, 0])
                 acc = A.dpu.registers(A.dpu.RegBank.B)  # rows
                 with A.DPU():  # forward substitution; acc[j<i] is the register feedback
                     r = A.var(f18)
                     m = A.var(f18)
                     t2 = A.var(f18)
+                    lo = A.var(f18)
+                    hi = A.var(f18)
+                    lo = A.cast(fr.pop(), f18)
+                    hi = A.cast(fr.pop(), f18)
                     for i in A.serial(rows):
                         r = A.cast(fr.pop(), f18)
                         for j in A.serial(rows):
@@ -453,7 +485,8 @@ class GatedDeltaNetChunkFp(ScriptOp):
                             if j < i:
                                 t2 = m * acc[j]
                                 r = r - t2
-                        acc[i] = r
+                        r = A.max(r, lo)
+                        acc[i] = A.min(r, hi)
                 with A.DPU():  # drain
                     for i in A.serial(rows):
                         o.push(A.cast(acc[i], f32))
@@ -510,6 +543,93 @@ class GatedDeltaNetChunkFp(ScriptOp):
                     for w in A.serial(nb):
                         with A.ODR():
                             outb[row0 + i, 0, w] = o.pop()
+
+    def _output_matmul_t(self, Kg_bcast, AQS0, Vnew, outb, row0, rows, T) -> None:
+        """_output_matmul with the broadcast operand read transposed: outb[r,w] = AQS0[r,w] +
+        sum_j Kg_bcast[j,r] * Vnew[j,w]. The state update reads Kgamma (T, Dk) broadcast row-major
+        as Kgamma^T, so it reuses the key spread instead of spreading Kgamma^T again. A twin, not a
+        flag: the TVM parser parses both branches of an in-body Python if."""
+        nb = self._nb()
+        f32, f18 = "float32x64", "float18x64"
+        with A.script():
+            with A.Datapath(core=None):
+                fb = A.decl_stream(f32)  # IFD0: Vnew[j, w] (whole chunk x nb)
+                fa = A.decl_stream(
+                    f32
+                )  # IFD1: AQS0[row0+i, w] (init) then Kg[j, row0+i] (j-outer)
+                o = A.decl_stream(f32)
+                for j in A.serial(T):
+                    for w in A.serial(nb):
+                        with A.IFD(num=0):
+                            fb.push(Vnew[j, 0, w])
+                for i in A.serial(rows):
+                    for w in A.serial(nb):
+                        with A.IFD(num=1):
+                            fa.push(AQS0[row0 + i, 0, w])
+                for j in A.serial(T):
+                    for i in A.serial(rows):
+                        with A.IFD(num=1):
+                            fa.push(Kg_bcast[j, row0 + i, 0])
+                acc = A.dpu.registers(A.dpu.RegBank.B)  # rows*nb
+                with A.DPU():  # init acc = AQS0[block]
+                    for i in A.serial(rows):
+                        for w in A.serial(nb):
+                            acc[i * nb + w] = A.cast(fa.pop(), f18)
+                with A.DPU():  # acc[i,w] += sum_j Kg[j,row0+i] * Vnew[j,w]  (HW loop over chunk j)
+                    bw = A.array(f18, nb)
+                    m = A.var(f18)
+                    t2 = A.var(f18)
+                    for j in A.serial(T):
+                        for w in A.serial(nb):
+                            bw[w] = A.cast(fb.pop(), f18)  # Vnew[j, w]
+                        for i in A.serial(rows):
+                            m = A.cast(fa.pop(), f18)  # Kg[j, row0+i]
+                            for w in A.serial(nb):
+                                t2 = m * bw[w]
+                                acc[i * nb + w] = acc[i * nb + w] + t2
+                with A.DPU():  # drain
+                    for i in A.serial(rows):
+                        for w in A.serial(nb):
+                            o.push(A.cast(acc[i * nb + w], f32))
+                for i in A.serial(rows):
+                    for w in A.serial(nb):
+                        with A.ODR():
+                            outb[row0 + i, 0, w] = o.pop()
+
+    def _scale_rows(self, mat, r, T, W) -> None:
+        """In place mat[j,l] *= r[j] for a (T, W, 1) broadcast buffer, r (T,1,1) broadcast.
+        mat streams through IFD0 and back out through the ODR, each pword read before it is
+        written; r on IFD1, pushed once per quarter row so one HW-loop step holds W//4 products
+        (a whole row does not fit the DPU instruction memory; atomic.mul's broadcast form does
+        not fit it either)."""
+        f32, f18 = "float32x64", "float18x64"
+        q = W // 4
+        with A.script():
+            with A.Datapath(core=None):
+                fm = A.decl_stream(f32)
+                fr = A.decl_stream(f32)
+                o = A.decl_stream(f32)
+                for j in A.serial(T):
+                    for li in A.serial(W):
+                        with A.IFD(num=0):
+                            fm.push(mat[j, li, 0])
+                for j in A.serial(T):
+                    for h in A.serial(4):
+                        with A.IFD(num=1):
+                            fr.push(r[j, 0, 0])
+                with A.DPU():
+                    rv = A.var(f18)
+                    x = A.var(f18)
+                    for jh in A.serial(4 * T):
+                        rv = A.cast(fr.pop(), f18)
+                        for e in A.serial(q):
+                            x = A.cast(fm.pop(), f18)
+                            x = x * rv
+                            o.push(A.cast(x, f32))
+                for j in A.serial(T):
+                    for li in A.serial(W):
+                        with A.ODR():
+                            mat[j, li, 0] = o.pop()
 
     def _scan_A(self, alpha, A_buf, T) -> None:
         """Cumulative decay A_t = A_{t-1} * alpha_t carried in one DPU register across a
@@ -634,8 +754,13 @@ class GatedDeltaNetChunkFp(ScriptOp):
         _one_c = A.alloc_constant(_np.ones((1, 1, PWORD), _np.float32), dtype=f32, scope=A.DDR)
         _zcv = A.alloc_constant(_np.zeros((T, 1, nb, PWORD), _np.float32), dtype=f32, scope=A.DDR)
         _zero11 = A.alloc_constant(_np.zeros((1, 1, PWORD), _np.float32), dtype=f32, scope=A.DDR)
-        zero64 = A.alloc_constant(
-            _np.zeros((PWORD, 1, PWORD), _np.float32), dtype=f32, scope=A.DDR
+        # Input bounds [-1, 1, -B, B] (the solve reuses [-B, B]) as DDR constants: a scalar
+        # operand would become a constant in core-local L1, which is never initialised.
+        bounds = (-1.0, 1.0, -_VBOUND, _VBOUND)
+        bound_c = A.alloc_constant(
+            _np.repeat(_np.array(bounds, _np.float32)[:, None, None, None], PWORD, -1),
+            dtype=f32,
+            scope=A.DDR,
         )
 
         with A.grid(bh_n) as bidx:
@@ -646,30 +771,47 @@ class GatedDeltaNetChunkFp(ScriptOp):
             K = A.alloc_buffer((T, 1, nb), f32, scope=A.L1)
             Q = A.alloc_buffer((T, 1, nb), f32, scope=A.L1)
             V = A.alloc_buffer((T, 1, nb), f32, scope=A.L1)
-            al = A.alloc_buffer((T, 1, 1), f32, scope=A.L1)
-            be = A.alloc_buffer((T, 1, 1), f32, scope=A.L1)
-            atomic.copy(self.q[bh, :, :, :], output=Q)
-            atomic.copy(self.k[bh, :, :, :], output=K)
-            atomic.copy(self.v[bh, :, :, :], output=V)
-            atomic.copy(self.ab[bh, :, :, 0:1], output=al)  # (seq,1,1) == (T,1,1); no reshape
-            atomic.copy(self.ab[bh, :, :, 1:2], output=be)
+            # [alpha | beta] in one contiguous DMA; two column loads were strided 256 B transfers.
+            abl = A.alloc_buffer((T, 1, 2), f32, scope=A.L1)
+            # Bound every input. The causal masks below (M, P, the output sum) multiply the rows
+            # after t by an exact 0, and 0 * inf is NaN: a padded token after the prompt that
+            # overflows would reach the real rows before it. Lossless on valid input: q, k are unit
+            # vectors, beta lies in [0, 1], and alpha is at most 1 (the exp LUT that produces it
+            # returns values down to about -0.01, which the per-token op also takes as they are).
+            bnd = A.alloc_buffer((4, 1, 1), f32, scope=A.L1)
+            atomic.copy(bound_c, output=bnd)
+            for src, dst, b in (
+                (self.q[bh, :, :, :], Q, 0),
+                (self.k[bh, :, :, :], K, 0),
+                (self.v[bh, :, :, :], V, 2),
+                # [alpha | beta] share one buffer, so both take alpha's [-1, 1] (beta's valid
+                # [0, 1] lies inside it).
+                (self.ab[bh, :, :, :], abl, 0),
+            ):
+                raw = A.alloc_buffer(tuple(int(d) for d in dst.shape), f32, scope=A.L1)
+                atomic.copy(src, output=raw)
+                lo = atomic.copy(bnd[b : b + 1, :, :])
+                hi = atomic.copy(bnd[b + 1 : b + 2, :, :])
+                atomic.copy(atomic.minimum(atomic.maximum(raw, lo), hi), output=dst)
+            al = abl  # the scans read alpha as al[t, 0, 0]
+            be = abl[:, :, 1:2]
 
-            # Kt: transpose K (T tokens x Dk) -> (Dk, C-in-lanes). Per Dk-block, pad T->64
-            # and vector_transpose (rows<->lanes), so Kt[dk] lane c = K[c, dk] (lanes>=T zero).
+            # Kt: transpose K (T tokens x Dk) -> (Dk, C-in-lanes) with ONE vector_transpose of
+            # K as a (64, NB) block (rows<->lanes over all Dk blocks at once), so Kt[dk] lane c =
+            # K[c, dk]. T < 64 pads K to 64 rows first (lanes >= T zero).
             Kt = A.alloc_buffer((dk, 1), f32, scope=A.L1)
-            for blk in range(nb):
-                Kpad = A.alloc_buffer((PWORD, 1), f32, scope=A.L1)
-                atomic.copy(zero64, output=Kpad)
-                # copy the strided K-column to a fresh contiguous (T,1,1) buffer first --
-                # reshaping the strided slice directly aliases the whole K buffer (T*nb)
-                # at a smaller claimed size (T) -> buffer-aliasing error.
-                kcol = A.alloc_buffer((T, 1, 1), f32, scope=A.L1)
-                atomic.copy(K[:, :, blk : blk + 1], output=kcol)
-                atomic.copy(atomic.reshape(kcol, shape=(T, 1)), output=Kpad[0:T, :])
-                atomic.copy(
-                    atomic.vector_transpose(Kpad, 0, 1),
-                    output=Kt[blk * PWORD : (blk + 1) * PWORD, :],
+            if T == PWORD:
+                atomic.vector_transpose(atomic.reshape(K, shape=(T, nb)), 0, 1, output=Kt)
+            else:
+                Kpad = A.alloc_buffer((PWORD, nb), f32, scope=A.L1)
+                zero_pad = A.alloc_constant(
+                    _np.zeros((PWORD - T, nb, PWORD), _np.float32), dtype=f32, scope=A.DDR
                 )
+                # Zero only the pad rows: on the device a zero fill of all of Kpad is not
+                # ordered before the copy of K into Kpad[0:T].
+                atomic.copy(zero_pad, output=Kpad[T:PWORD, :])
+                atomic.copy(atomic.reshape(K, shape=(T, nb)), output=Kpad[0:T, :])
+                atomic.vector_transpose(Kpad, 0, 1, output=Kt)
 
             KKb = A.alloc_buffer((T, 1, 1), f32, scope=A.L1)
             QKb = A.alloc_buffer((T, 1, 1), f32, scope=A.L1)
@@ -688,8 +830,8 @@ class GatedDeltaNetChunkFp(ScriptOp):
             # in one datapath (output-row loop folded into the DPU via per-row register accumulators),
             # 4 launches total. Spread K,Q to broadcast columns KB[(T,dk,1)] (KB[i] = row i broadcast);
             # the broadcast operand is T*dk pwords = 2 MiB at C=64. Materialising K and Q at once
-            # = 4 MiB = all L1, so reuse one buffer: spread K -> KB, do KK + KS0, then overwrite
-            # KB with Q, do QK + QS0.
+            # = 4 MiB = all L1, so reuse one buffer: spread Q -> KB, do QK + QS0, then overwrite
+            # KB with K, do KK + KS0, and keep the K spread for the state update.
             KB = A.alloc_buffer((T, dk, 1), f32, scope=A.L1)
 
             F16L = 16  # float32x16 lanes for VTRSP (f32x64 -> f32x16 alias factor PWORD//F16L)
@@ -701,7 +843,7 @@ class GatedDeltaNetChunkFp(ScriptOp):
                 # in 16-lane chunks: per (out-chunk c, out-lane-chunk j) push the c-th 16-lane chunk
                 # F16L times (repeat) then A.vtrsp the 16x16 tile (ODR, single store/pop) -> row p =
                 # broadcast16(lane c*16+p); the SCALE j-tiles fill all 64 output lanes.
-                # Used for K/Q (R=T,W=dk,S=nb), M/P (R=T,W=C,S=1), Kgᵀ (R=dk,W=T,S=1).
+                # Used for K/Q (R=T,W=dk,S=nb), M/P (R=T,W=C,S=1), R[T-1] (R=1,W=T,S=1).
                 f16 = "float32x16"
                 src_a = A.alloc_buffer((R, 1, S * SCALE), f16, data=src.data)  # f32x16 aliases
                 dst_a = A.alloc_buffer((R, W, SCALE), f16, data=dst.data)
@@ -729,12 +871,12 @@ class GatedDeltaNetChunkFp(ScriptOp):
                 for r0 in range(0, T, tile):
                     self._matmul_cw(KB, S0, dst, min(tile, T - r0), dk, nb, r0)
 
-            _spread_bcast(K, KB, T, dk, nb)
-            self._matmul_cc(KB, Kt, KKb, T, dk)
-            _proj_tiled(KB, KS0)
             _spread_bcast(Q, KB, T, dk, nb)
             self._matmul_cc(KB, Kt, QKb, T, dk)
             _proj_tiled(KB, QS0)
+            _spread_bcast(K, KB, T, dk, nb)
+            self._matmul_cc(KB, Kt, KKb, T, dk)
+            _proj_tiled(KB, KS0)
 
             # Decay scan (two fused carry datapaths): A_t = cumprod(alpha); R[t,i] = A_t/A_i.
             self._scan_A(al, Abuf, T)
@@ -742,7 +884,7 @@ class GatedDeltaNetChunkFp(ScriptOp):
 
             # M = beta R KK (strict-lower); P = R QK (lower incl diag); RHS = beta(V - A KS0).
             # Fully vectorised over the T rows (full-buffer elementwise, no per-row slicing).
-            atomic.copy(atomic.mul(atomic.mul(atomic.mul(Rbuf, KKb), be), slts), output=Mbuf)
+            atomic.copy(core.mul(atomic.mul(atomic.mul(Rbuf, KKb), be), slts), output=Mbuf)
             atomic.copy(atomic.mul(Rbuf, QKb), output=Pbuf)
             atomic.copy(atomic.mul(be, atomic.sub(V, atomic.mul(Abuf, KS0))), output=RHS)
             atomic.copy(atomic.mul(Abuf, QS0), output=AQS0)  # diag(A) Q S0, vectorised
@@ -757,15 +899,24 @@ class GatedDeltaNetChunkFp(ScriptOp):
             Bs = 16
             NBk = (T + Bs - 1) // Bs
             sb = [min(kk * Bs, T) for kk in range(NBk + 1)]
+
+            def _bounded_rows(src, b0, rws, w):  # [-bound, +bound, src[b0:b0+rws, w]]
+                buf = A.alloc_buffer((rws + 2, 1, 1), f32, scope=A.L1)
+                atomic.copy(bnd[2:4, :, :], output=buf[0:2, :, :])
+                atomic.copy(src[b0 : b0 + rws, :, w : w + 1], output=buf[2 : rws + 2, :, :])
+                return buf
+
             for kk in range(NBk):
                 b0, rws = sb[kk], sb[kk + 1] - sb[kk]
                 if b0 > 0:
                     self._solve_offdiag(M_bcast, RHS, Vnew, rhsp, b0, rws)
                     for w in range(nb):
-                        self._solve_diag(M_bcast, rhsp, Vnew, b0, rws, w)
+                        self._solve_diag(
+                            M_bcast, _bounded_rows(rhsp, b0, rws, w), Vnew, b0, rws, w
+                        )
                 else:
                     for w in range(nb):  # block 0: no off-diagonal, solve RHS directly
-                        self._solve_diag(M_bcast, RHS, Vnew, b0, rws, w)
+                        self._solve_diag(M_bcast, _bounded_rows(RHS, b0, rws, w), Vnew, b0, rws, w)
 
             # O = AQS0 + P Vnew: broadcast P then matmul over the chunk with AQS0 init.
             # Tiled over output rows so rows*nb <= 64.
@@ -779,17 +930,16 @@ class GatedDeltaNetChunkFp(ScriptOp):
 
             atomic.copy(outb, output=self.output[bh, :, :, :])
 
-            # State: S_T = A_{T-1} S0 + Kgammaᵀ @ Vnew (Kgamma[i] = R[T-1,i] k_i). Build Kgammaᵀ
-            # C-in-lanes from Kt*R[T-1], broadcast-spread it, init from A_{T-1} S0, then reuse
-            # _output_matmul tiled over dk. KgT_bcast reuses KB's memory (free after front-end).
+            # State: S_T = A_{T-1} S0 + Kgamma^T @ Vnew (Kgamma[i] = R[T-1,i] k_i). KB still holds
+            # the K spread, so Kgamma broadcast = KB scaled per row by R[T-1,i] broadcast (the same
+            # products a spread of Kt*R[T-1] gives, at a T-pword spread instead of a T*dk one); init
+            # from A_{T-1} S0, then _output_matmul_t (transposed read) tiled over dk.
             rl_src = A.alloc_buffer((1, 1, 1), f32, scope=A.L1)
             atomic.copy(Rbuf[T - 1, :, :], output=rl_src)
-            KgT_lanes = A.alloc_buffer(
-                (dk, 1), f32, scope=A.L1
-            )  # Kgammaᵀ C-in-lanes: lane i = Kg[i,l]
-            atomic.copy(atomic.mul(Kt, atomic.reshape(rl_src, shape=(1, 1))), output=KgT_lanes)
-            KgT_bcast = A.alloc_buffer((dk, T, 1), f32, data=KB.data, scope=A.L1)  # reuse KB mem
-            _spread_bcast(KgT_lanes, KgT_bcast, dk, T, 1)
+            rl_b = A.alloc_buffer((1, T, 1), f32, scope=A.L1)  # rl_b[0,i] = R[T-1,i] broadcast
+            _spread_bcast(rl_src, rl_b, 1, T, 1)
+            rl_col = A.alloc_buffer((T, 1, 1), f32, data=rl_b.data, scope=A.L1)
+            self._scale_rows(KB, rl_col, T, dk)  # KB[i,l] = Kgamma[i,l] broadcast
             ab_src = A.alloc_buffer((1, 1, 1), f32, scope=A.L1)
             atomic.copy(Abuf[T - 1, :, :], output=ab_src)
             AS_init = A.alloc_buffer((dk, 1, nb), f32, scope=A.L1)  # A_{T-1} * S0
@@ -802,7 +952,7 @@ class GatedDeltaNetChunkFp(ScriptOp):
             S_out = A.alloc_buffer((dk, 1, nb), f32, scope=A.L1)
             stile = PWORD // nb
             for r0 in range(0, dk, stile):
-                self._output_matmul(KgT_bcast, AS_init, Vnew, S_out, r0, min(stile, dk - r0), T)
+                self._output_matmul_t(KB, AS_init, Vnew, S_out, r0, min(stile, dk - r0), T)
 
             if self.state_inplace:
                 atomic.copy(atomic.reshape(S_out, shape=(dk, nb)), output=self.s0[bh, :, :])

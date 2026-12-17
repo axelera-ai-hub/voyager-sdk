@@ -30,7 +30,7 @@ The carried state is initialised from s0 and (with state_inplace) written back i
 place -- the persistent-cache RMW the decoder layer uses for the recurrent state (cf.
 causal_conv1d); otherwise it is emitted as state_out.
 """
-from axelera.compiler.alto.axol import atomic
+from axelera.compiler.alto.axol import atomic, core
 from axelera.compiler.alto.axol.utils import to_tuple
 from axelera.compiler.alto.compiler.config import HardwareGeneration
 from axelera.compiler.alto.compiler.device import PWORD
@@ -147,7 +147,7 @@ class GatedDeltaNetRecurrentFp(ScriptOp):
         for blk in range(nb):
             vb = atomic.reshape(atomic.copy(vec[:, blk : blk + 1]), shape=(1, 1))
             atomic.copy(
-                atomic.vector_transpose(atomic.repeat(vb, (PWORD, 1)), 0, 1),
+                atomic.vector_transpose(core.repeat(vb, (PWORD, 1)), 0, 1),
                 output=dst[blk * PWORD : (blk + 1) * PWORD, :],
             )
 
