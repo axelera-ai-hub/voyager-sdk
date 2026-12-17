@@ -8,6 +8,11 @@ from os import listdir
 from os.path import isdir, join
 from pathlib import Path
 import subprocess
+import sys
+
+if __name__ == '__main__':
+    # Application Framework is not a package, so add it to the path to import it
+    sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '../..')))
 
 from axelera.app import config
 

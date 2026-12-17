@@ -1,69 +1,108 @@
-# Voyager SDK release notes v1.9.0
+# Voyager SDK release notes v1.10.0
 
-- [Voyager SDK release notes v1.9.0](#voyager-sdk-release-notes-v190)
-  - [Voyager SDK release notes v1.9.0](#voyager-sdk-release-notes-v190-1)
+- [Voyager SDK release notes v1.10.0](#voyager-sdk-release-notes-v1100)
+  - [Voyager SDK release notes v1.10.0](#voyager-sdk-release-notes-v1100-1)
+    - [Release Support](#release-support)
+    - [Deprecation Notice](#deprecation-notice)
     - [Release Qualification](#release-qualification)
   - [Installation and Compatibility](#installation-and-compatibility)
+    - [IMPORTANT - Driver upgrade is mandatory (and the driver is renamed)](#important---driver-upgrade-is-mandatory-and-the-driver-is-renamed)
+    - [Firmware](#firmware)
+    - [AxModel format](#axmodel-format)
     - [Installation](#installation)
-    - [Deployed model compatibility](#deployed-model-compatibility)
     - [Release Compatibility Matrix](#release-compatibility-matrix)
   - [New Features / Support](#new-features--support)
+    - [Europa](#europa)
+      - [Hardware comparison](#hardware-comparison)
+      - [Models and generative AI on Europa](#models-and-generative-ai-on-europa)
+      - [Device runtime, boot and firmware update on Europa](#device-runtime-boot-and-firmware-update-on-europa)
+      - [Power, thermal and monitoring](#power-thermal-and-monitoring)
+      - [Runtime and compute](#runtime-and-compute)
+      - [Compiler](#compiler)
     - [New Axelera AI Cards and Systems](#new-axelera-ai-cards-and-systems)
     - [Host Platform Support](#host-platform-support)
-      - [Operating systems and kernels](#operating-systems-and-kernels)
-      - [Windows native Pipeline Builder](#windows-native-pipeline-builder)
-    - [New Neural Networks Supported](#new-neural-networks-supported)
-      - [Beta: axzoo and model recipes](#beta-axzoo-and-model-recipes)
-      - [New models in the YAML zoo](#new-models-in-the-yaml-zoo)
-      - [Beta: ViTs](#beta-vits)
-      - [Beta: LLMs and VLMs](#beta-llms-and-vlms)
-    - [Pipeline Builder API](#pipeline-builder-api)
-      - [New task types and operators](#new-task-types-and-operators)
-      - [Video decode and sources](#video-decode-and-sources)
-      - [Display and rendering](#display-and-rendering)
-    - [YAML Pipelines](#yaml-pipelines)
-      - [Demo scripts and examples](#demo-scripts-and-examples)
+      - [Operating systems, kernels and CPUs](#operating-systems-kernels-and-cpus)
+    - [Model Zoo, `axzoo` and model recipes](#model-zoo-axzoo-and-model-recipes)
+      - [\[Beta\] `axzoo`](#beta-axzoo)
+      - [AxGraph \[Beta\] models](#axgraph-beta-models)
+      - [Licences and weights](#licences-and-weights)
+      - [New Models Supported](#new-models-supported)
     - [Model Compiler](#model-compiler)
-      - [Alpha: AxeleraScript (AxScript)](#alpha-axelerascript-axscript)
-    - [Generative-model enablement](#generative-model-enablement)
-      - [Alpha: AxScript LLM/VLM toolkit](#alpha-axscript-llmvlm-toolkit)
-    - [Runtime](#runtime)
-    - [Tools](#tools)
-  - [Breaking Changes](#breaking-changes)
-  - [Fixed Issues Since v1.8.0](#fixed-issues-since-v180)
-  - [Known Issues and Limitations](#known-issues-and-limitations)
-    - [Memory leak in GStreamer software video decode (gst-libav 1.24.2)](#memory-leak-in-gstreamer-software-video-decode-gst-libav-1242)
-    - [New models supported](#new-models-supported)
+      - [\[Beta\] AxGraph Compiler](#beta-axgraph-compiler)
+      - [\[Alpha\] AxScript Compiler](#alpha-axscript-compiler)
+      - [AxRelay](#axrelay)
     - [Pipeline Builder](#pipeline-builder)
-    - [Runtime, driver, firmware](#runtime-driver-firmware)
+      - [New Pipeline Builder features](#new-pipeline-builder-features)
+      - [Faster pipelines with `.optimized()`](#faster-pipelines-with-optimized)
+      - [GPU pre-processing with Vulkan](#gpu-pre-processing-with-vulkan)
+      - [Video sources](#video-sources)
+      - [Display and rendering](#display-and-rendering)
+      - [Tracking](#tracking)
+      - [Sharing the card and using several cores](#sharing-the-card-and-using-several-cores)
+      - [Find your bottleneck](#find-your-bottleneck)
+      - [Saved pipelines and other changes](#saved-pipelines-and-other-changes)
+      - [YAML pipelines (additions)](#yaml-pipelines-additions)
+    - [Generative AI](#generative-ai)
+      - [AxScript LLM/VLM toolkit](#axscript-llmvlm-toolkit)
+    - [Runtime](#runtime)
+    - [CLI and tools](#cli-and-tools)
+  - [Breaking Changes](#breaking-changes)
+  - [Fixed Issues Since v1.9.0](#fixed-issues-since-v190)
+  - [Known Issues and Limitations](#known-issues-and-limitations)
+    - [IMPORTANT - Memory leak in GStreamer software video decode (`gst-libav` 1.24.2)](#important---memory-leak-in-gstreamer-software-video-decode-gst-libav-1242)
+    - [Europa](#europa-1)
+    - [Model Zoo](#model-zoo)
+    - [Pipeline Builder](#pipeline-builder-1)
+    - [Compiler](#compiler-1)
+    - [Runtime, driver & firmware](#runtime-driver--firmware)
     - [Other](#other)
-  - [System Requirement](#system-requirement)
+  - [System Requirements](#system-requirements)
     - [Development Environment](#development-environment)
     - [Runtime Environment](#runtime-environment)
   - [Further Support](#further-support)
 
 
-## Voyager SDK release notes v1.9.0
-Voyager SDK v1.9.0 is a content rich release: it greatly improves the Model Zoo coverage with a single build/run/eval/report workflow, makes the Pipeline Builder substantially faster and more capable, ships a native Windows runtime and re-brands the Metis product line.
+## Voyager SDK release notes v1.10.0
 
-- **Generative AI and transformer Support:** compilation and execution of generative AI and transformer-based models (incl. LLMs, VLMs and ViTs). Our toolchain is augmented with **AxScript** and with **AxGraph** to help users port their models to our platform.
-  - **AxScript:** a Python-based Domain Specific Language which can be used to program Axelera AI platforms at a low level, giving the developer full power and flexibility. AxScript can be used to implement Generative AI models, CNNs, ViTs etc. directly (either by hand, or with the help of an AI agent). See [Axelera script blog](https://axelera.ai/blog/axelerascript-one-language-every-inference-workload-solved) for an overview and benefits and the [AxScript Language Guide](docs/reference/axscript/axelerascript_guide.md) included in this release.
-  - **AxGraph**: our new Graph Compiler based on MLIR, with preliminary support for generative AI and transformer-based models is Experimental.
-  - The existing compiler is now referred to as **AxRelay**, in all documentation and code examples. It supports CNNs and is still the recommended production path for the models it supports.
-  - The release adds support for several state-of-the-art LLMs, VLMs and ViTs. See [Model Zoo](https://docs.axelera.ai/sdk/reference/models/model-zoo/).
-- **Pipeline Builder API is stable** (`axelera-runtime2` 1.0.0), with higher performance and a wealth of new features. For example, native post-processing kernels replace the onnxruntime "postamble" tail, a new fusion pass runs pre-processing as a single fused OpenCL kernel (up to 10x faster than OpenCV), new scheduler defaults raise YOLOv8n 720p throughput from 377 to 682 fps on 4 cores, and a portable `.axe` pipeline format records a pipeline end to end.
-See [Pipeline Builder API documentaion](docs/reference/pipeline-builder/api/README.md) 
-- **Model Zoo migration to the Pipeline Builder API**: The zoo's models now reach you as standalone Python recipes instead of YAML, in `model_recipes/`. One file per model, self-contained, showing the whole path a production deployment takes: calibration, quantization, compilation with the model's tuned settings, and the end-to-end inference pipeline wired in a few lines with Pipeline Builder. Nothing is hidden in a catalog, so every knob that shaped the published numbers is a line you can read and change.
-  - **Run it, measure it, reproduce it.** Run a recipe to get throughput and a rendered result window straight away. Add `--eval`, with `pip install axelera-evalsuite`, to reproduce the published accuracy on the same scoring path the figures were taken with.
-  - **Start from the closest model.** `axzoo list` shows the catalog, `axzoo info <model>` shows where a model comes from upstream and how it is exported, and `axzoo fork <model>` copies the recipe, its config or its export script into your own project, so a reference model becomes the starting point for your own weights.
-- **AxScript models ship as code**, in `model_axscript/`, one Python package per model with its kernels. A `model_recipes/` file is a model's resolved configuration; an AxScript recipe is its implementation, so the part you change is the kernel. Build, run, benchmark and eval with `python -m model_axscript.vision` or `python -m model_axscript.llm`, and since quantization runs on your machine from the published checkpoint, a fine-tune of a shipped architecture rebuilds by changing one line. See [Model Recipes documentation](model_recipes/README.md).
-- **Native Windows support for the Pipeline Builder**: an MSVC `win_amd64` wheel of `axelera-runtime2` (Python 3.10 to 3.14). Includes a Vulkan-based renderer, and trackers are supported. Pipelines run natively; model compilation remains Linux/WSL2.
-- **Product re-branding.** `axdevice` and the application framework now use the new board names: Axelera Embedded **110m / 113m / 111c**, Axelera Edge **130p / 232p**, Axelera Server **150p**. `--board` replaces `--metis` in the application framework. Product names starting with "1" have a Metis chip, "2" have a Europa chip (note: Europa is not yet supported in this SDK release). See [Axelera updated naming blog](https://axelera.ai/blog/same-amazing-products-updated-naming) for more information. Scripts that parse `axdevice` output must be reviewed.
-- **Driver upgrade is mandatory**: Linux `metis-dkms` **1.7.15** (minimum 1.7.0) and Windows `MetisDriver` **1.4.5** (minimum 1.4.0). No Metis firmware re-flash is required.
+Voyager SDK v1.10.0 is the first release to support both generations of the Axelera AI Processing Unit: **Metis** (production) and **Europa** (for pre-production use only). The main new features in this release are as follows:
+
+- **Europa support across the stack, for pre-production use.** Covered:
+  - Support for the **Axelera Edge 232p PCIe card**, the first card with Axelera's new Europa AIPU
+  - All Model Zoo models run on Europa: Computer Vision, LLMs and VLMs.
+  - **Qwen3.8-27B available [Alpha]** on the 64GB Axelera Edge 232p PCIe card.
+  - Firmware, driver, runtime, tools and documentation for Europa.
+- **A single host driver for Metis and Europa.** The driver is renamed `axelera-driver-dkms` on Linux, and `AxeleraDriver` on Windows. A driver upgrade is mandatory.
+- **Pipeline Builder** reaches General Availability (GA) and is fit for production use.
+- **Model Zoo:**
+  - All computer vision models now have a single-file model recipe in model_recipes/, showing how it can be compiled and run.
+  - New generative AI models **[Alpha]** from the **LFM3**, **Domyn** and **Ministral 3** families, as well as **Qwen 3.8-27B** (multi-modal part of Qwen 3.8 is not enabled yet) on Europa.
+- **AxGraph [Beta]**, the first public release of our new graph compiler stack with a PyTorch-standard **torchao** quantizer.
+- **Firmware upgrades** are faster and easier; no power cycle needed.
+- **AxMonitor** runs standalone (without root privileges) and has a web UI.
+- **Improved container support**: Voyager SDK runtime can run in unprivileged Docker containers.
+- **Platform support**
+  - Support for Python 3.14.
+  - Support for PyTorch 2.15.
+  - Support for Ubuntu 26.04 as a host operating system.
+
+### Release Support
+
+Axelera AI will provide bug fixes for the Voyager SDK v1.10 release branch for 12 months from its release date, until December 21st, 2027, and security fixes for 24 months, until December 21st, 2028 for production use cases. Fixes will be delivered as patch releases (v1.10.x) and cover stability issues, accuracy regressions, and security vulnerabilities in the SDK and its bundled dependencies. New features, models, and host platforms will not be added to this release.
+
+Extended support beyond 24 months is available as an optional paid service, on a per-contract basis; contact your Axelera AI representative for details. This support commitment applies only to v1.10.
+
+### Deprecation Notice
+
+As the Voyager SDK evolves towards the future, we will retire legacy components and APIs in favor of new ones which can support new Axelera AI platforms, a wider range of state-of-the-art models and use cases, offering higher accuracy, performance and efficiency. In particular:
+
+- The **YAML pipeline flow** (including `deploy.py` for model deployment, `inference.py` and `InferenceStream` for running inference, YAML files for models and pipelines) is **deprecated** and will be removed in an upcoming release in Q1'27. It is succeeded by **Pipeline Builder** which is ready for production use, with same-or-better support vs the legacy YAML-based pipelines. You are encouraged to start migrating your applications to Pipeline Builder today.
+- **AxRelay**, the legacy compiler will in the future be fully replaced by the **AxGraph** graph compiler. AxGraph brings significantly higher model & operator coverage, as well as better performance and accuracy. AxGraph will be production-ready in an upcoming release in Q1'27. Accordingly, AxRelay will be deprecated in Q1'27 and removed from the SDK in Q2'27.
 
 ### Release Qualification
 
-This is a production-ready release of Voyager SDK. Software components and features that are in development are marked with one of the following maturity labels:
+This is a production-ready release of Voyager SDK for **Metis**. For **Europa** it is a **pre-production** release: suitable for evaluation, development and pre-production deployments, but not for production deployments.
+
+Software components and features that are in development are marked with one of the following maturity labels:
 
 - **Experimental:** May change or be removed without notice; no support guarantees.
 - **Alpha:** Usable but incomplete; breaking changes possible.
@@ -71,343 +110,669 @@ This is a production-ready release of Voyager SDK. Software components and featu
 
 ## Installation and Compatibility
 
-**IMPORTANT: Driver upgrade is mandatory**
+### IMPORTANT - Driver upgrade is mandatory (and the driver is renamed)
 
-The minimum supported PCIe driver is raised on both Linux and Windows. Older drivers are rejected by the runtime.
+The minimum supported PCIe driver is raised on both platforms, and older drivers are rejected by the runtime. One driver package now supports both Metis and Europa.
 
-- Linux: install `metis-dkms` **1.7.15** (minimum supported: 1.7.0). `axdevice driver --install` downloads and installs the version pinned by the SDK.
-- Windows: install **MetisDriver-1.4.5** (minimum supported: 1.4.0).
+- **Linux**: install `axelera-driver-dkms` **1.8.6**. Use `axdevice driver --install` to install the pinned version.
+  - The kernel module is renamed `metis` to `axelera_aipu`, and the sysfs class `/sys/class/metis` to `/sys/class/axelera_aipu`. `/sys/class/metis` remains as a symlink, but it appears only after the first device has probed.
+  - The package is renamed `metis-dkms` to `axelera-driver-dkms`. An empty transitional `metis-dkms` package performs the switch.
+    - On Debian based systems `apt upgrade` switches automatically; `apt-get upgrade` **holds the switch back**; use `apt install axelera-driver-dkms` or `axdevice driver --install` instead. Afterwards, `sudo apt remove metis-dkms` drops the transitional package.
+    - On Red Hat based systems `dnf upgrade` switches automatically.
+  - Going back to a driver older than 1.8.1 requires `sudo apt purge axelera-driver-dkms metis-dkms` first. SDK 1.9 and earlier run on any 1.8.x driver when installed with `--no-driver`.
+- **Windows**: install **AxeleraDriver 1.5.0**. The driver, INF, service and `.sys` file are renamed from `MetisOmega`. Devices appear as "Axelera AI Metis AIPU" / "Axelera AI Europa AIPU", and the device interface GUID is unchanged. The new `install-windows.ps1` removes old drivers and installs the new one (see Installation).
+
+### Firmware
+
+- On Metis, a firmware update is not required. See [Compatibility Matrix](https://github.com/axelera-ai-hub/voyager-sdk/blob/release/v1.10/RELEASE_COMPATIBILITY_MATRIX.md).
+- On Europa, a firmware update is mandatory.
+
+> **IMPORTANT: Special Firmware update procedure for Europa EAP (Early Access Program) boards.**
+>
+> If you have a Europa **232p EAP version, recognizable by its AUX power connector** (later versions no longer need it), please follow this [special firmware update procedure](https://github.com/axelera-ai-hub/voyager-sdk/blob/release/v1.10/RELEASE_COMPATIBILITY_MATRIX.md#special-firmware-update-procedure-for-europa-eap-early-access-program-boards). The regular updater (`axdevice --flash-update`) will work for future updates after this.
+
+- **Regular Firmware update command**: for both Metis and Europa boards, the firmware can be upgraded using `axdevice --flash-update`, which will update both the device firmware and board controller to the versions recommended by the release, in one pass and with no power cycle, on both Linux and Windows.
+  - `interactive_flash_update` still works but is deprecated; it will be completely removed in upcoming releases.
+
+### AxModel format
+
+- **AxModel moves from 5.0 to 6.0**: every model declares at least one graph, and inputs/outputs move under `graphs/<name>`.
+- The v1.10 runtime converts AxModel 5.x (flat and v5 graph documents) on load, so **models deployed with v1.9.0 still load**.
+- Models compiled with v1.10.0 **cannot be loaded by a v1.9 runtime**.
+- Re-deploying with the v1.10.0 toolchain is recommended, to pick up the compiler and fused-postamble improvements described below.
+- The graph compiler (AxGraph) now writes an Execution Plan (`execution_plan.json`, plan version 1.3) instead of `manifest.json`. The runtime reads plan versions 1.x up to 1.3.
 
 ### Installation
 
-- `quick-start.sh` (new) installs the SDK from the version recorded in `VERSION.TXT`, which is now shipped in the SDK installer directory.
-- **Pip install:** Installation via pip is now the supported path. As in previous releases, the full SDK installation requires both `axelera-devkit[all]` and `axelera-rt` packages. A runtime-only environment requires only `axelera-rt` but will not include `inference.py`, visual rendering and the `--save-output` option; those can be enabled by installing `axelera-rt[all]`.
-- New system packages: `libpci-dev` (axcmd) and `python3-pip` are installed by `install-dependencies.sh`. `libzip` is no longer required by the runtime.
-- **Windows**: 1.9.x installers, plus `pip install axelera-runtime2` for native pipelines. The Vulkan renderer needs a GLSL compiler (`glslangValidator`) on PATH; see the updated `windows-setup.md`.
-- `pip` must stay below 26.2 in SDK environments (26.2 breaks `.pth`-based isolated builds); the SDK images and constraints pin it.
-- **Classic installer** `install.sh` moved from pipenv to uv. `--gen-pipfile` is a deprecated alias for `--gen-uv-input`. `uv` is now an installer prerequisite. The classic installer remains deprecated.
-
-> **Deprecation notice**: The classic SDK installer (`install.sh`) is deprecated and still shipped in 1.10.0. Installation via `pip` is the supported path for new and existing environments; the installer will be removed in a later release.
-
-### Deployed model compatibility
-
-A model deployed with v1.8.0 still loads on the v1.9.0 runtime: the `.axm` format version is unchanged. Re-deploying with the v1.9.0 toolchain is recommended to pick up the compiler improvements listed below (default memory allocator, fused requantize, new kernels). The manifest inside a `.axm` adds version 2.0, recording quantization parameters, padding and axis order per tensor instead of as parallel arrays; the runtime still reads 1.1 manifests and ignores manifest fields it does not represent.
+- `install.sh` (a.k.a. "classic installer") is deprecated and no longer shipped or documented as an installation method. See `docs/user-guides/sdk-install.md` for the recommended installation method.
+- **[Beta] Python 3.14** is supported: SDK environments and release wheels cover **Python 3.10 to 3.14**
+  - **Python 3.10 end of life:** Python 3.10 reached the end of life on 2026-10-01. While we support it for this release, we advise against using it in production.
+  - **[Deprecation warning]** Support for Python 3.10 will be dropped in a future release.
+- **Torch support:** Support for PyTorch extended up to PyTorch version 2.15.0
+- **Ubuntu 26.04**: Supported, with no changes in the installation flow. The officially validated distributions remain Ubuntu 22.04 and 24.04.
+- **Windows**:
+  - The `axelera-runtime` **wheel is now built natively with MSVC** as a single self-contained `win_amd64` wheel.
+  - **[Deprecation warning]** `axelera-win-device-installer.exe` and `axelera-win-runtime-installer.exe` are deprecated and will be removed in a future version.
+    - `axelera-rt` now ships all the required dependencies and the Python wheels are built natively for Windows. Installation instructions in `docs/user-guides/windows-setup.md` have been updated.
+  - **New** `install-windows.ps1` (quick-start style): abstracts away the installation instructions
+    - Grants the Lock-pages-in-memory privilege.
+    - Removes old drivers and installs AxeleraDriver with pnputil (`-Switchtec` for the 150p).
+    - Installs Python 3.13 via winget, creates `venv-win` and installs the 1.10.0 wheels.
+    - Optionally installs the Vulkan SDK.
+- **NVIDIA Jetson**: new `docs/user-guides/jetson-setup.md` and `tools/jetson/axl-jetson-kernel.sh`, which builds an L4T kernel with DMABUF heaps (tested on R39.2 / JetPack 7.2 and R36.4.3).
+- **[Alpha] RiscV64 hosts support**:
+  - Almost the complete VoyagerSDK inference feature set available on RiscV hosts. For more details see the complete notes in RISC-V User Guide.
 
 ### Release Compatibility Matrix
 
-Recommended and supported board controller, flashed firmware and PCIe driver versions for each Voyager SDK release are maintained in the Voyager SDK Release Compatibility Matrix [here](https://github.com/axelera-ai-hub/voyager-sdk/blob/latest/RELEASE_COMPATIBILITY_MATRIX.md). Consult it before installing or upgrading a card or a Voyager SDK release.
+The following document describes the recommended and supported versions of firmware and driver per Voyager SDK release. Consult it before installing or upgrading a card or Voyager SDK release:  
+[RELEASE_COMPATIBILITY_MATRIX](https://github.com/axelera-ai-hub/voyager-sdk/blob/release/v1.10/RELEASE_COMPATIBILITY_MATRIX.md)
+
+> **Tip!** `axversion` outputs the SDK version and `axversion --driver` outputs the driver version. `axdevice` outputs the firmware and board controller firmware version, and now also the loaded driver version.
 
 ## New Features / Support
 
+### Europa
+
+Europa is Axelera's new AIPU (AI Processing Unit).
+
+v1.10.0 supports Europa silicon for **pre-production** use; production deployments are not yet supported. Metis and Europa are documented together: unless a page says otherwise, everything in the customer documentation applies to both generations.
+
+#### Hardware comparison
+
+|  | Metis | **Europa** |
+| --- | --- | --- |
+| AI cores | 4 | **8** |
+| Default clock | 800 MHz | **1200 MHz** |
+| Peak INT8 | \~214 TOPS | **\~629 TOPS** |
+| DDR | Up to 16 GB | **Up to 64 GB** |
+| Products | Axelera Embedded 110m, 113m, 111c; Axelera Edge 130p; Axelera Server 150p | **Axelera Edge 232p** |
+
+- See also `hardware-install.md` regarding hardware installation instructions.
+- Europa devices (as reported by axdevice) are named `europa-0-<bus>-0` (e.g. `europa-0-2-0`).
+
+#### Models and generative AI on Europa
+
+A model compiled for Metis needs to be recompiled to run on Europa.
+
+- AxGraph can compile models for both Europa and Metis.
+- the `axzoo` tool and build scripts for AxScript models take `--generation EUROPA`.
+- YAML pipelines: `deploy.py` / `inference.py` detect the device and compile for it (override with `--board`)
+
+**Chat with an LLM or VLM on Europa** using prebuilt models, see the new guide `docs/user-guides/llm-vlm-europa.md`.
+
+LLM and VLM performance on Europa is reported in section [New Models Supported: LLMs](#llms-and-vlms).
+
+#### Device runtime, boot and firmware update on Europa
+
+**IMPORTANT**: special firmware update instructions for customers who have a Europa 232p EAP (Early Access Program) card, recognizable by its AUX power connector: see [Special Firmware update procedure for Europa EAP (Early Access Program) boards](https://github.com/axelera-ai-hub/voyager-sdk/blob/release/v1.10/RELEASE_COMPATIBILITY_MATRIX.md#special-firmware-update-procedure-for-europa-eap-early-access-program-boards).
+
+- **Cold boot and reboot**:
+  - `axdevice --reboot` cold-boots a Europa card through its board controller. This is a new addition if you received an Europa EAP board and release. If you are new to Europa, please refer to the help menu to learn more on this command
+
+#### Power, thermal and monitoring
+
+- **Active power control (APC) on Europa**:
+  - A closed loop measures the 12 V and 3V3 rails at 500 Hz and adjusts hardware operation to stay within a power limit.
+  - `axdevice --set-power-limit` can be used to set a custom power limit on Europa. Setpoint range is 25 W to 75 W (default).
+- **Auxiliary power detection** by strap test at boot. With aux power connected (on 232p cards that have one), power control is off and getting or setting the power limit will report "external power".
+- On Europa cards, it is no longer necessary to manually set MVM limits to throttle HW operations. Users can set a power limit directly. The manual MVM limit is rejected on Axelera Edge 232p.
+- **Thermal**:
+  - Throttling thresholds: AI cores and SoC throttling on at 80 °C / off at 77 °C; PVE throttling on at 85 °C / off at 82 °C.
+  - The Linux driver exposes the Europa temperature through hwmon (Linux kernel's hardware monitoring subsystem), so it shows in `sensors`.
+- `axmonitor` monitors Europa: power on the Axelera Edge 232p, per-core `thermal_warning` / `thermal_throttling` events, and a thermal events report.
+- `axddr` tests Europa DDR banks (DDR0 & DDR1):
+  - `fastcheck` (about 15 s) is the default on Europa and prints a seed; replay a run with `--seed`.
+  - `fullcheck` is new.
+  - `--chunk-size` defaults to 64 MiB on Europa.
+
+#### Runtime and compute
+
+- The `axrunmodel` benchmarking tool uses all AI cores by default, `clock_profile` defaults to 1200 MHz, and `clock_profile_core_N` / `mvm_utilisation_core_N` take N up to 7.
+
+#### Compiler
+
+- The AxScript and AxGraph paths compile natively for Europa. AxRelay can compile for Europa too (`generation=europa`)
+
 ### New Axelera AI Cards and Systems
 
-This release does not add support for any new Axelera cards.
+- **Axelera Edge 232p** (1-chip Europa PCIe card, see the Europa section above).
+- **Axelera Embedded AI-SBC MP 2 GB and 8 GB** memory variants.
 
 ### Host Platform Support
 
-#### Operating systems and kernels
+#### Operating systems, kernels and CPUs
 
-- **Linux kernel support remains 5.4 to 6.17**; driver now supports Yocto releases kirkstone, scarthgap and wrynose.
-- **Python 3.10 to 3.13** for SDK environments; the native Windows `axelera-runtime2` wheel is built for 3.10 to 3.14.
-- **Windows**: dynamic large-page allocation in `libaxldev` falls back to regular pages with a warning instead of failing when the lock-pages privilege is missing.
-
-#### Windows native Pipeline Builder
-
-- `axelera-runtime2` is available as a native MSVC `win_amd64` wheel (Python 3.10 to 3.14) with trackers and the Vulkan renderer (Win32 surface). Pipelines and recipes run natively on Windows; model compilation support is still limited to Linux (or WSL2).
+- Officially supported distributions remain **Ubuntu 22.04 LTS and 24.04 LTS**; Ubuntu 26.04 is supported by the installer and build scripts but has not received the same level of testing as 22.04 and 24.04.
+- Linux kernel support remains **5.4 up to mainline**. The driver now builds on **kernel 7.2**.
+- **Python** support from **3.10** to **3.14**.
+- **PyTorch** support up to **2.15**.
+- **NVIDIA Jetson** setup guide and kernel build script (see `docs/user-guides/jetson-setup.md` for more information).
+- **Windows**:
+  - Self-contained MSVC runtime wheel (see also Installation section).
+  - AxeleraDriver 1.5.0 is now certified for both Metis and Europa.
+  - New `axdevice` subcommands on Windows: `cmd`, `mem`, `dma`, `trace`, `dma-regs`, `fwtrace` and `grant-large-pages`.
+- Embedded GPUs:
+  - Jetson Orin, i.MX95 Mali-G310 and Mali-G610 Vulkan/OpenCL fixes.
+  - OpenCL works on Rusticl / Raspberry Pi.
 
 The full list of Validated Host Systems for Axelera Metis Cards is available [here](https://docs.axelera.ai/docs/hardware/metis/common/validated-host-systems).
 
-### New Neural Networks Supported
+### Model Zoo, `axzoo` and model recipes
 
-Voyager SDK model zoo includes computer vision tasks and LLMs. The model zoo is moving from YAML to `axzoo`. Both ship in v1.9.0:
-
-- `axzoo` - each model is a Python recipe built on Pipeline Builder. `axzoo` does not depend on `axelera.app`, so a recipe runs standalone. From the next release, new models are added to `axzoo` only.
-- YAML zoo - `axelera.app` deploy using `deploy.py` and run as a GStreamer pipeline using `inference.py` remain supported.
-
-#### Beta: axzoo and model recipes
-
-The Python model zoo introduced in v1.8 as an Alpha is now a public beta (`axelera-zoo` 0.9.0) and the primary way models are built, run and evaluated.
-
-- **Recipes:**
-  - An `axzoo` model recipe replaces a YAML declaration with the code that runs. Nothing is resolved behind a schema: the calibration, the compiler call and the pipeline are lines you read, change and diff.
-- **Compile:**
-  - `axzoo` models can be compiled with:
-    - AxRelay, the compiler behind the YAML zoo CNNs
-    - AxGraph, the new graph compiler
-    - AxScript, which allows models and kernels to be created using a low-level API directly.
-
-Not every model is released on every compilation path. `axzoo list` shows which paths a model is released on, and `axzoo info <model>` names the one it builds by default. Individual model recipes make this explicit. They also read well to a coding agent, which can learn the toolchain from a few examples instead of relying on SDK internals.
-
-Pre-compiled models are available with `axdownloadmodel`; use `axdownloadmodel --target metis` to select the device generation.
-
-See [AxScript LLM/VLM toolchain](#alpha-axscript-llmvlm-toolkit) for `axzoo` features on such as run, eval and benchmark.
-
-- **Published Model Cards and Recipes:**
-
-109 model cards (86 vision, 11 text LLM, 7 VLM) and 65 standalone recipes under `model_recipes/` are available. 79 YAML zoo cards are migrated.
-
-| Task | axzoo model cards released recipes |
-| --- | --- |
-| Image classification (top-1) | resnet18, resnet34, resnet50, resnet101, resnet152, resnext50_32x4d, wide_resnet50, densenet121, efficientnet_b0, mobilenetv2, mobilenetv3_large, mobilenetv3_small, yolo11n_cls |
-| Object detection (COCO mAP50-95) | yolov5n, yolov5s, yolov5s_v5, yolov5m, yolov5l, yolov7, yolov8n, yolov8s, yolov8m, yolov8l, yolov9t, yolov9s, yolov9m, yolov9c, yolov10n, yolov10s, yolov10b, yolo11n, yolo11s, yolo11m, yolo11l, yolo11x, yolo26n, yolo26s, yolo26m, yolo26l, yolox_s, yolox_m |
-| Pose estimation (COCO mAP50-95) | yolov8n_pose, yolov8s_pose, yolov8m_pose, yolov8l_pose, yolo11n_pose, yolo11l_pose |
-| Instance segmentation (COCO mAP50-95) | yolov8n_seg, yolov8s_seg, yolov8m_seg, yolov8l_seg, yolo11n_seg, yolo11l_seg, yolact_resnet50 |
-| Semantic segmentation (Cityscapes mIoU) | yolo26n_sem, yolo26s_sem, yolo26m_sem, yolo26l_sem, yolo26x_sem, yolo26n_sem_logits |
-| Monocular depth (NYU delta1) | yolo26n_depth, yolo26s_depth, yolo26m_depth, yolo26l_depth, yolo26x_depth |
-
-#### New models in the YAML zoo
-
-For a full list of supported YAML zoo models and data about their performance and accuracy see [here](https://docs.axelera.ai/sdk/reference/models/model-zoo/).
-
-Models that are supported but not included in the model zoo are documented [here](https://github.com/axelera-ai-hub/voyager-sdk/blob/latest/docs/reference/models/additional-models.md).
-
-| Model Name | Resolution | Source Format |
-| --- | --- | --- |
-| YOLACT ResNet-50 (yolact-resnet50-coco-onnx) | 550x550 | ONNX |
-| YOLO26 {n,s,m,l,x} depth (yolo26*-depth-nyudepthv2-onnx) | 640x640 | ONNX |
-
-> **Warning:** The YAML-based model zoo, along with `deploy.py` and `inference.py` will be deprecated in a future release; existing scripts and application code should be migrated to use model recipes and the Pipeline Builder API. The Pipeline Builder API that replaces them is stable (`axelera-runtime2` 1.0.0).
-
-- MobileNetV4-small accuracy. Activations feeding depthwise convolutions are now observed per channel, cutting the int8 top-1 loss from 3.25 to 1.51 points (72.23 against a 73.74 FP32 reference, full ImageNet validation split).
-- YOLO26 semantic segmentation now tracks the current Ultralytics export. The recipes pin 8.4.146, where Ultralytics reduces the class axis inside the graph, so the model declares a (1, 1024, 1024) uint8 class map instead of (1, 19, 1024, 1024) float32 logits. Same weights, same accuracy; what changes is the tail the postamble reproduces. `yolo26n-sem-cityscapes-logits` stays on the 8.4.52 export for consumers that need the per-class scores.
-
-For convenience, pre-compiled models are available to download by running `axdownloadmodel` in the parent folder of Voyager SDK.
-
-#### Beta: ViTs
-
-The following models are available as AxScript models. Run with `python -m model_axscript.vision {list,build,run,benchmark} <tag>`.
-
-- ViT-S/16, ViT-B/16, ViT-L/16 (top-1 0.8084 / 0.8362 / 0.8521)
-- DINOv2-S/14
-- DINOv2 segmentation S/B/L (ADE20K)
-- DINOv2 depth (NYU, linear head)
-- Depth-Anything-V2-small
-
-#### Beta: LLMs and VLMs
-
-**LLMs**
-
-| Model | Max Context Length |
-| --- | --- |
-| qwen3-0.6b | 4096 |
-| qwen3-1.7b | 4096 |
-| qwen3-4b | 4096 |
-| qwen3-8b | 4096 |
-| llama-3.2-1b | 4096 |
-| llama-3.2-3b | 4096 |
-| llama-3.1-8b | 4096 |
-| lfm2-700m | 4096 |
-| lfm2.5-350m | 4096 |
-| lfm2.5-1.2b | 4096 |
-| domyn-10b | 4096 |
-
-**VLMs**
-
-| Model |
-| --- |
-| qwen3-vl-2b-instruct |
-| qwen3-vl-8b-instruct |
-| smolvlm2-256m |
-| smolvlm2-500m |
-| smolvlm2-2.2b |
-| lfm2.5-vl-450m |
-| lfm2.5-vl-3b |
-
-> **Note**: The ViT, LLM & VLM models are not supported under Windows OS in this release 
-
-See **Generative-model enablement** below for the model table.
-
-### Pipeline Builder API
-
-This release makes the Pipeline Builder API stable (`axelera-runtime2` 1.0.0) and brings a wealth of new features. The Pipeline Builder API generates pipelines which are faster end-to-end and gives the developer control over the kernels implementing the model postamble.
-
-Highlights:
-
-- **Native kernels for the model's postamble.** Previously model postamble subgraph ran in onnxruntime; in this release the developer can supply their own kernels via the `using_postamble` parameter of `op.load()`.
-- **Pre-process fusion:** `.optimized()` folds color conversion, resize, letterbox, center-crop, normalization and quantization into one kernel resulting in up to 10.4x higher performance; `--optimize {auto,cl,simd,none}` forces a backend, and a forced kernel that could not be applied now warns instead of quietly running on the CPU; `collect_declines()` tells you why fusion could not be applied.
-- **Improved pipeline scheduling and throughput.** Default queue depths are now tuned per AIPU core, with asynchronous frame submission/completion resulting in higher throughput, for example +81% for yolov8n-coco at 720p.
-- **Improved multi-threaded scaling.** Kernel operators no longer serialize on the Python interpreter lock (GIL). An 8-thread preprocessing workload at 640x640 improved from 0.2x to 7.8x scaling. OpenCL operators are also now safe to share across threads.
-- **Improved video pipelining** through zero-copy buffer import. Image resize from 1080p to 640x640 and 4K to 640x640 is 3x faster.
-- **Multi-stream**: `Scheduler.as_available`, `round_robin`, `with_callback` and `multistream` share one core pool across streams. A new `multipipeline_multimodel` example runs five models across five streams on one core pool.
-- **Profiling**: A new profiler attributes each operator to its model and its role, preamble or postamble, instead of merging same-named ops from different models into one row; it adds a Faults column to separate work from waiting and reports device occupancy, host cores used and achieved in-flight depth.
-- **Packaged pipelines (.axe)**: A pipeline can be saved to a file and loaded back with its real input shape and format, its per-task metadata, and the custom operators it needs declared and checked at load time. See `examples/pipeline_builder/axe.py`. Every parameter is written, default or not, so a default changed in a later release no longer retunes a saved package; `save_axe(provenance=)` records what built the model and `[kernel_info]` the kernel ABI it was compiled against; a package that cannot be rebuilt names the axelera-rt release to install, and one from another release that does load logs a warning naming both releases. See [Model Formats](docs/reference/pipeline-builder/model-formats.md).
-- **Loading**: `op.load` takes an unpacked `.axm` directory, the only form the native runtime loads on Windows. An empty or corrupted `.axm`, typically a failed download, is detected and re-fetched.
-
-#### New task types and operators
-
-- **Face detection**: RetinaFace MobileNet-0.25 and ResNet-50 on WIDERFACE, with a native postamble and optional landmark output.
-- **Instance segmentation:** YOLACT ResNet-50 supported at its native 550x550.
-- **YOLOv5 and v7** are supported on runtime2, through the anchored YOLO postamble.
-- **Fast NMS**: `op.nms(algo='fast', top_k=N)`, a different suppression algorithm rather than an approximation, resulting in 1.6x against numpy at 17k-29k rows, 4.5x at 3200.
-- **Decoders for every shipped head**: `op.DecodeDetections`, `op.DecodeSegmentation`, `op.DecodeSsd`, `op.DecodeRetinaFace`, `op.AxPose(keypoint_stride=)`, `op.DecodeYolact`, and `op.DecodeSemanticSegmentation`, with `tensor_roles` to disambiguate aliasing tensor shapes.
-- **Lens and viewpoint correction**: `op.perspective()` and `op.barrel_correct()` in OpenCL with a CPU fallback.
-- **Tiling over raw rows**: an `op.tiled` body can end in rows instead of a result operator. `op.tiled(point_columns=pose.point_columns)` names the point columns of a wider row, `merge='adjacent'` works on 6-column detection rows, and `batch()` accepts 1-D detection rows as items. `merge='adjacent'` also rejoins instance masks a tile edge cut, where it used to raise.
-- **Cascades over raw arrays**: `op.to_boxes(columns=, format=)` describes rows you keep as numpy by their box, after `op.to_image_space()`; each becomes a `BoxedRow` with `.bbox` and `.row`, so `op.for_each` places what its body builds in the frame as it does for `op.ax_detection()` results, and `op.crop_roi()` with no argument cuts the item's own box.
-- **Fused preprocess kernel**. `ResizeClOperator` does color conversion, resize or letterbox, and normalize or quantize in one OpenCL pass; `AxResizeCl` folds resize and center-crop together.
-
-#### Video decode and sources
-
-- **Live sources keep the freshest frame**: A source that falls behind now drops stale queued frames rather than the newest arrival, so it catches back up in real time instead of falling permanently behind. `source.dropped` and `source.may_drop` report what happened.
-- **Playback pacing**: `create_source('path@fps')` or `'@auto'` plays a file at a chosen or natural rate.
-- **Iteration helpers**: `cv.iter_results`, `cv.frame_count`, `cv.is_single_image`, and `cv.Source` are public for writing your own source.
-
-#### Display and rendering
-
-- **Vulkan** is the default renderer (`--display {none,opencv,vulkan,console,iterm2,auto}`) with a single hardware-native copy.
-- **Low-latency preview**: `stream(frame_callback=, split_at=)` lets a display run ahead of inference for low-latency preview. `split_at` names an operator in your pipeline, and everything up to it runs on the thread driving the stream; `frame_callback` then receives that frame before inference is submitted.
-- **Windows**: Vulkan renders through a Win32 surface; the OpenCV renderer is offered, and a requested Vulkan renderer fails loudly rather than silently going offscreen.
-
-### YAML Pipelines
-
-- To align with new product names, `--board` (110m, 113m, 130p, 150p, 232p, 250p, auto, none, pcie, m2, europa) replaces `--metis`, which is kept as a deprecated alias. `config.Board`, `add_board_arg`, `get_board_type()`, `detect_board_type()`.
-- The asynchronous executor is now the default for batch-1 models and GStreamer queues shrink from 4 to 1.
-- `AXELERA_SLOG_LEVEL` (default `err`) controls the device system log verbosity; leaving it at the previous default resulted in limited throughput in some pipelines.
-- `AXELERA_ENABLE_AUTOMATIC_REPORTS=1` enables the crash reporter (`axdevice --report`). `--cl-platform` implies `--enable-opencl`.
-
-#### Demo scripts and examples
-
-| Example | Description |
-| --- | --- |
-| `examples/pipeline_builder/axe.py` | Save and reload a built pipeline as `.axe`. |
-| `examples/pipeline_builder/multipipeline_decoded_tee.py` | One decoded stream feeding several pipelines. |
-| `examples/pipeline_builder/multipipeline_multimodel.py` | Several models sharing one scheduler. |
-| `examples/pipeline_builder/perspective_yolo.py` | Perspective correction before detection. |
-| `examples/pipeline_builder/barrel_correct_yolo.py` | Lens (barrel) correction before detection. |
-
-New documentation: three AxScript tutorials (quickstart, Hugging Face API, custom weights), the `.axe` format reference, API pages for the postamble, profiler, bench and image-preprocess operators, a C++ axruntime reference, and an LLM and VLM guide. Removed: `examples/llm/llm_compile.py` and `llm_run.py`, replaced by `axzoo build` and the LLM recipes.
-
-### Model Compiler
-
-**Experimental: AxGraph**
-
-AxGraph is a graph-based compilation flow. Alongside the legacy axrelay path (ONNX or `.pt2` through `axelera.compiler.quantize/compile`), the SDK carries a second, graph-native toolchain that ingests `torch.export` programs (`.pt2`). It is made of the following packages which work as one pipeline:
-
-- Axelera Transformers (`axelera-transformers`) provides Axelera-ready transformer architectures and the Hugging Face Optimum integration, so a checkpoint such as Qwen3, Llama 3, LFM2 or SmolVLM is exported into a graph the rest of the flow understands, including KV-cache and multimodal wrappers.
-- The Model Optimizer (AxMO) (`axelera-model-optimizer`) takes that exported graph, annotates every operator against a per-generation operator database assigns each node to an engine, and quantizes it using post-training quantization techniques (incl. post-training calibration with SmoothQuant-style outlier removal).
-- The graph compiler (`axelera-graph-compiler`, MLIR-based) lowers the optimized torch graph through the Axelera Operator Library (AxOL) dialect, whose operators correspond to AxeleraScript kernels, applies graph-level optimizations, and hands AxeleraScript to the ALTO backend to produce the `.axm`.
-
-The flow is driven from the model zoo with `axzoo build --backend axgraph` and `axzoo eval`, and every recipe splits into a resumable `quantize()` and `compile_to_axm()` step.
-
-#### Alpha: AxeleraScript (AxScript)
-
-AxeleraScript (AxScript) is a Python-embedded, hardware-specific language for writing kernels and models for Axelera AI cores, and v1.9.0 is the first release in which it is a documented, supported authoring path. An AI core is a spatial pipeline of stream units (input feeders, the MVM and depthwise compute engines, the integer/activation arithmetic units and the store unit) connected by hardware FIFOs; AxScript exposes exactly an abstraction of that structure.
-
-A kernel is written as a Python function but it is parsed into the compiler's IR rather than executed: the language constructs and ordinary `for`/`if`/`with` syntax describe which unit does what and how data streams between them, while the compiler fills in tiling, DMA, synchronization and unit bypass unless the author takes control of them explicitly.
+**Model recipes.** Every zoo model comes with a recipe: one standalone Python file in `model_recipes/` that shows the whole path of that model on Metis or Europa. It quantizes and compiles the model, runs it end to end with Pipeline Builder, and measures its accuracy with that same pipeline. You no longer need to read the `axelera.app` code to find out how a model is built. Model recipes are good starting points for your own projects.
 
 New in this release:
 
-- The AxScript Language Guide which covers the language specification and programming model, the datapath and block contracts, and an index of error messages by symptom.
-- Support for multi-core programs.
-- Support for asynchronous scheduling.
-- Typed dtypes validated at construction (e.g., `int8`, `int8x64`).
-- A rejected-constructs list (`while`, `assert`, `A.parallel`) that turns silent miscompiles into parse errors and source-located diagnostics that point every error, including out-of-memory, at the offending statement.
-- Hardware-constraint validators.
+- **Choose a pipeline variant.** A recipe from `axzoo fork <model> --script` can now offer several pipeline variants (`VARIANTS`); pick one with `--variant`.
+- **Works from a wheel install.** The zoo wheel now carries `model_axscript/` and `model_recipes/shared/`, so demos and recipes can run without cloning the SDK release repository.
 
-AxScript is also the third build backend of the model zoo (`axzoo build --backend axscript`) and the foundation of the LLM/VLM toolkit (see below).
+#### [Beta] `axzoo`
 
-### Generative-model enablement
+`axzoo` [Beta] is the command-line tool that organizes the Model zoo. It finds, builds, runs and evaluates Model Zoo models. Apart from Zoo management, It can be used to quickly benchmark models, recreate model recipes with different pipeline options, or to keep your own models in the zoo config format. `axzoo build` needs only the compiler; `run`, `benchmark` and `eval` use Pipeline Builder. Reference: `docs/reference/tools/axzoo.md`.
 
-#### Alpha: AxScript LLM/VLM toolkit
+- **New build flags:** `axzoo build <model> --generation {OMEGA,EUROPA}` (OMEGA is Metis) and `--num-cores N` now work for vision models. LLM builds also take `--prefill-batch-size`, `--decode-batch-size` and `--cal-threads`.
+- **Faster iteration.** `run`, `benchmark` and `eval` reuse your last build instead of rebuilding.
+- **Chat with any LLM** in the browser or the terminal with `axzoo demo <model> [--ui web|terminal]` (install `axelera-zoo[demo]` for the browser; no `torch` needed), or ask one question with `axzoo run <model> "your prompt"` (`--stream`, `--interactive`). The browser page also runs Qwen3-VL on images and video. `axzoo demo` replaces `axllm`.
+- **Evaluate on part of a dataset.** `axzoo eval` now takes `--samples`, `--sample-range` and `--variant`.
+- **Evaluate vision-language models** on DocVQA, ChartQA, OCRBench and MMStar (install `axelera-zoo[vlm-eval]`).
+- **Choose what `axzoo report` measures.** Pick it with `--measure {all,perf,accuracy}`, and set `--context-size` (for example `--ctx 64k`), or `--no-fp32` to skip the FP32 reference.
+- **Hardware video decode on or off** for recipes, `axzoo run` and `axzoo benchmark`: `--enable-hardware-decoder` / `--disable-hardware-decoder`.
 
-- `model_axscript/` brings AxScript-based LLMs into the model zoo as a third `axzoo` backend, with its own command lines: `python -m model_axscript.llm {list,build,run,benchmark,eval} <tag>` and `python -m model_axscript.vision {list,build,run,benchmark} <tag>`. Vision scoring goes through `axzoo eval <card>`, where the metric lives.
-- **Hugging Face-style API**: `register_auto()` teaches the Auto classes our model type (`ax_causal_lm`), after which `AutoModelForCausalLM.from_pretrained(<artifact>)` uses transformers' own `generate`; `AutoModelForImageTextToText` does the same for VLMs. Engine primitives `Implementation.ingest_prompt` / `decode_step` / `compute_logits` are available directly, and there is a torch-free run path.
-- **Custom weights**: `--weights`, `--head` (segmentation/depth heads), `--calibration`, `--cal-device cuda` GPU calibration, keyed customer artifacts. Tutorials: `axscript-quickstart.md`, `axscript-llm-huggingface.md`, `axscript-custom-weights.md`.
-- **Multi-core chunked prefill** provides top performance by dividing compute across multiple AI cores
-- **Multi context lengths support** - 128, 256 and 512 join the existing 1024, 2048 and 4096.
-- Custom prompts for benchmarking, and `--interactive` on `model_axscript run` for an interactive session.
-- **Precompiled SLM Demo** models from previous releases marked as deprecated but still available to users.
+#### AxGraph [Beta] models
 
-### Runtime
+AxGraph, the new graph compiler, moves to Beta in v1.10 and 54 computer vision models are ready on it. You can build any of them with `axzoo build --backend axgraph`, and `axzoo list` shows the backends of each model. AxGraph will replace AxRelay when it reaches performance parity.
 
-- **Beta:** New Executor V2 introduced on the libaxldev job-ring stack supports two modes
-  - synchronous `run()` with optional double buffering
-  - asynchronous `run_async()` with separate device- and host-side buffer depths
-- `AXR_API_VERSION` 3.2 to **3.3**: `axr_device_l2_size()` / `DeviceInfo.l2_size`; enums are `typedef enum` so `axruntime.h` compiles in C mode again.
+- **Vision transformers (ViT, DINOv2): use AxGraph.** Build them with `--backend axgraph`. AxGraph models run in Pipeline Builder and give the best performance. And AxGraph keeps improving. AxScript vision models published in the Zoo in 1.9 are all moving to Axgraph going forward.
+- **54 models are ready on AxGraph:** 19 image classifiers (ResNet-18 to ResNet-152, MobileNetV2, MobileNetV4, EfficientNet-B1 to B4, ResNet-10t, SqueezeNet, ViT-S/B/L), YOLO26 object detection, oriented-box detection, pose, instance segmentation, semantic segmentation and depth models, YOLO11x, and DINOv2 segmentation and depth., including 16 ImageNet classifiers and 28 YOLO26 models.
+- **Multi-core sharding**: models can be compiled to use several cores (`--num-cores`) for lower latency. Pipeline Builder also supports this. Below is an example showing the performance impact of this setting. Using 4 cores, you get \~3x better latency, with a -20% throughput (FPS) drop as a tradeoff.
 
-### Tools
+**dinov2_seg_vitb14_ade20k_linear (Metis)**
 
-- `axdevice`: [new product names](https://axelera.ai/blog/same-amazing-products-updated-naming) and listing layout; `-d/--devices` filters the printed list; a clear error when no device is enumerated; fixes in `--report`.
-  - The listing layout changed to `Device N: <name> <model> <memory>[ <grade>] flver=... bcver=... clock=... mvm=...` (model before memory; the 113m shows its temperature grade `std` after the memory size).
+| `--backend axgraph` `--num-cores N` | Input resolution | End-to-end latency (ms) | End-to-end FPS |
+| --- | --- | --- | --- |
+| 1-core\* | 518 × 518 | 127.8 | 28.4 |
+| 4-core (sharded) | 518 × 518 | 44.1 (2.9× better) | 22.7 (−20.1%) |
 
-| Old display name | New display name | Axelera Product Name |
-| --- | --- | --- |
-| pcie-r2 | 130p | Axelera Edge 130p |
-| m2 | 110m | Axelera Embedded 110m |
-| std-temp m2-max | 113m (+ grade std) | Axelera Embedded 113m |
-| compute-board | 111c | Axelera Embedded 111c |
-| part of 4-metis-pcie | part of 150p | Axelera Server 150p |
-| pcie | pcie (unchanged) | Axelera Edge 130p Rev 1.1 |
+\*video frames dispatched to all cores, round-robin. Each core runs a single-core model
 
-- `axrunmodel`: new product names replace old ones (see above)
-- `axmodeltool`: `-g/--generation` and target inference from the ELF `hw_gen`; graph-model support in memory, tensor and kernel-version views.
-- `axmonitor`: Improved GUI appearance, Enhanced terminal-mode output with additional PCIe link information reporting: **PCIe link generation, width and maximum bandwidth** for Linux.
+**Performance today.** Through Pipeline Builder on the same host and card, AxGraph reaches a median 63% of AxRelay throughput over 44 CNN models, at the same accuracy (within 1.5 points).
 
-## Breaking Changes
+- YOLO26x depth estimation is 24% faster than AxRelay
+- ResNet-18 to ResNet-152 run at 91 to 94% of AxRelay. YOLO26 semantic segmentation is at parity.
+- YOLO26 instance segmentation (13 to 30%) and most YOLO26 object detection, pose and oriented-box models (21 to 70%) lag the most; for those, AxRelay gives the highest throughput in this release.
+- **Vision transformers are faster on AxGraph than on AxScript in v1.9.**
+  - DINOv2 segmentation L/14 (518x518px): 10.8 fps, up from 6.1 fps
+  - DINOv2 depth S/14 (518x518px): 79.6 fps up from 20.7 fps at 224x224 previously.
+  - ViT-L/16 (224x224px): 21.3 fps, up from 8.85 fps.
+  - Detailed performance numbers in [Model Zoo Explorer](https://docs.axelera.ai/model-zoo-explorer/).
 
-- **Board names re-branded.** Update scripts that parse `axdevice` output due to the change documented in [Tools](#tools).
-- **Minimum supported PCIe driver raised.** For Linux from 1.6.2 to **1.7.0** (1.7.15 recommended) and for Windows from 1.3.14 to **1.4.0** (1.4.1 recommended). Host user space, driver and device firmware must come from the same release (HDIF context-area ABI 1.0, `CMD_HW_GEN` removed).
-- `--metis` is deprecated in favor of `--board` in `axelera.app`; `config.Metis` is an alias of `config.Board`, `get/detect_metis_type` became `get/detect_board_type`, `override_metis=` is `override_board=` (no alias).
-- `op.nms` defaults changed: backend native (pass `backend='opencv'|'torch'` for the old behavior); oriented boxes default to `algo='fast'` (about 12 % fewer boxes; `algo='greedy'` restores); `xywhr` with `iou_metric='iou'` needs `backend='opencv'`; `max_boxes` semantics differ per algorithm.
-- **Postamble kernels require** `num_classes`; softmax auto-detection was removed (declare `ClassificationPostamble`); `SemanticSegmentationDecode` was removed; `DecodeDetections` raises when width and algo contradict.
-- **Pipeline Builder runtime defaults**: scheduler defaults (2 workers, 2 frames per core, asynchronous submission, batch 1 only on the async path) raise dmabuf residency about 4x; live-source `buffer_size` default 30 to 2; Vulkan is the default renderer in runtime2 and `axelera.runtime2` is required to render from `inference.py`; `Seq.optimized(None)` is deprecated; `save_axe` refuses optimized pipelines; `Perspective`/`BarrelCorrect` moved to `op.img_preprocess`.
-- **Pipeline Builder coordinates**: a result built inside an `op.for_each` body is frame-relative, so its `bbox` is normalized to the frame, not to the crop; `BBox._frame` and the crop-relative reading are gone. A predicate such as `op.filter(fn=lambda o: o.bbox.width > 0.5)` or a custom step calling `bbox.to_pixels(crop_w, crop_h)` inside a cascade now gets frame numbers with no error; express such a threshold as a fraction of the frame, or map the box into the crop yourself.
-- **Pipeline Builder crops of decoder frames**: `op.crop_roi`, `op.center_crop` and `op.tiled` cut an NV12, I420, NV16, Y42B or Y444 frame plane by plane and keep its format and colorimetry, instead of slicing the stacked planes. Where chroma is subsampled a `crop_roi` or tile box widens to even edges, by at most one pixel per edge; `center_crop` shifts by at most one pixel instead and refuses an odd size on such a frame, and a planar frame whose planes do not divide evenly is refused.
-- **Packaged pipelines (.axe) move to schema 2.0.** A package saved by this release does not load on axelera-rt 1.9 or earlier, which read only schema 1.0; a 1.0 package still loads. `save_axe()` refuses, naming the step and the parameter, what would not load back as the pipeline that was saved: a value TOML cannot hold; a class, enum, namedtuple or step defined in a script or inside a function, or a type that does not resolve back to itself; a constructor that cannot take a parameter back by keyword (stored under another name, positional-only, or taken as `*args`); a container parameter the container does not write; a value of the wrong declared type, such as `op.letterbox(640.0, 640)`; any step that rebuilds differently from how it was saved; an observer that no real step follows in the same sequence, `op.for_each` or `op.tiled` body (the last step of a body, the whole of a body or of the pipeline an `op.inference_rate` holds, a branch of an `op.par`), or one with a `save` name; a pipeline `.optimized()` rewrote, including a container it rebuilt; and a read-only package already at the path, which a save used to overwrite. An observer that a real step follows in the same body is still left out, now with a warning. A load that fails on an `OSError` or `MemoryError` raises it as it is, and one whose cause no release explains names both releases without telling you what to install. Loading a 2.x package refuses a field on an operator or postamble that the release does not read, a tag that names nothing or something of another kind, a postamble kernel named by a `"module:Name"` string, a parameter stated both as a value and as unset, and a damaged manifest. `IncompatibleAxeError` takes `(message, written_by, installed, *, remedy=True)` and exposes `written_by` and `installed`; `file_version`, `supported_version` and `message` are gone.
-- **`op.nms` has no `backend` parameter.** Suppression always runs the native kernel: `op.nms(backend=...)` raises `TypeError`, and a 2.x `.axe` that states `backend` fails to load with `IncompatibleAxeError`. The opencv and torch paths and exact rotated-rectangle IoU are gone, so `box_format='xywhr'` needs `iou_metric='probiou'`. This withdraws the advice above to pass `backend='opencv'|'torch'`.
-- **Pipeline Builder tensor-mode crops**: `op.crop_roi(indices=)` reads its columns as model pixels and maps them through the frame context's resize or letterbox; a frame that recorded neither now raises `ValueError`, as does a row with a non-finite value. It runs at the top level only: inside an `op.for_each` item or a `batch()` cascade it raises `ValueError`, because a raw row has no frame to place its crop in; describe the rows first (`op.to_image_space()`, then `op.to_boxes()` or `op.ax_detection()`) and cut each item with `op.crop_roi()`. Each `op.par` branch now starts from the resize or letterbox the `par` was given, and nothing after the `par` sees a branch's own. Put `op.to_image_space` in the same `par` branch as the preprocess it maps through. When a resize and a letterbox were both recorded, the one written last describes the model pixels.
-- **Pipeline Builder `op.to_image_space`**: `op.to_image_space` raises `ValueError` when its stage recorded no `op.resize` or `op.letterbox`. It used to return model pixels unchanged.
-- **Pipeline Builder tiling**: `op.gather` is no longer public, so `op.tiled(...)` is the only fan-in, and a saved pipeline that names `gather` no longer loads.
-- **Pipeline Builder `op.decode_lprnet` is `op.ctc_decode`.** `DecodeLPRNet` and its aliases `decode_lprnet` and `decode_lpr_net` are gone, and a saved pipeline that names them no longer loads. `op.ctc_decode` requires `blank_index` (the old default was `len(charset)`) and `class_axis` (1, 2, or `None` for `(B, T)` class ids that the model took the argmax of). It always collapses repeats and drops the blank. For a model with a second confidence output, put `op.pack(), op.itemgetter(0)` before it.
-- **Model Zoo CLI**: `--pipe` became `--engine {host,aipu}`; `--cores` became `--in-flight`; recipes require explicit `--build`, `--cal-device` and `CALIBRATION_DIR`; `axelera.zoo.passes` and zoo helpers were removed from the recipe surface; compiler TOMLs renamed per family
-- **Pipeline Builder `op.load` of a package (`.axe`) refuses model options.** `op.load('pipeline.axe', ...)` now raises `ValueError` when `core_allocation`, `device_config`, `using_preamble` or `using_postamble` is given, where it used to ignore them; passing `None` is still accepted, and a region of the wrong kind (a `Preamble` as `using_postamble`, say) now raises `TypeError`, before the package is opened. A package carries the options each of its models was loaded with, so a script that shares one `op.load(path, core_allocation=..., device_config=...)` call between `.axm` and `.axe` files must leave these options out for the `.axe`. To change them, state them on the `op.load` of the `.axm` and save the package again with `save_axe()`. To set board settings for one run without saving again, pass `device_config` to the scheduler (`scheduler.create(device_config=...)`), which overrides the one a model was loaded with.
-- **Pipeline Builder resize and letterbox on OpenCL keep a frame of unknown channel order unknown.** On the OpenCL path `op.resize` and `op.letterbox` returned a PACKED frame (a bare array, or a tile cut from one) tagged RGB; they now keep it PACKED, as the CPU path always did. A later `op.color_convert(src='bgr')` therefore swaps the channels on the OpenCL path too, where before it skipped the swap there, so the two paths now give the same output.
-- **libaxmonitor protocol** 1.3 to 1.6: `AxeHostMessage.class` renamed `msg_class` in the `.proto` (wire-compatible).
+**Move your AxScript vision models to AxGraph.** If you use a ViT or DINOv2 model from the v1.9 AxScript Model Zoo, build its AxGraph version with `--backend axgraph`. AxGraph compiles ONNX and `torch.export` models with generic operator support, and its performance will keep improving in the coming releases.
 
-## Fixed Issues Since v1.8.0
+#### Licences and weights
 
-- Fixed `axdevice -d/--devices` listing every device instead of the selected ones, and `axdevice --report` crashing on `num_cores`.
-- Fixed `axrunmodel` reporting false output mismatches
-- Fixed `axdevice --reboot` and communication errors after a cold boot (virtualisation area refresh), and the BC update failing instead of being skipped on boards without a board controller.
-- Fixed the Windows installer crash under certain regional settings and the Windows dynamic-memory ioctl.
-- Fixed Linux driver stability and robustness by resolving defects around device probe, removal, interrupt handling, asynchronous DMA, firmware tracing and PCIe link recovery
-- Fixed a quantization calibration defect that caused certain models to produce out-of-range zero points. Affected models now calibrate correctly and stay on device.
-- Fixed bilinear resize using `align_corners` which was exported with different coordinate semantics without warning. A warning is now raised so the model can be re-exported correctly.
-- Fixed the YOLO26 semantic-segmentation head running its output Resize on device
-- Fixed YAML pipeline defects: cascade caps negotiation, the YOLO26 decoder for 5 to 63 classes, `--tiled` crash on yolo26/yolov10, `resize_cl` letterbox padding and YUV tint, dmabuf fd ownership, OpenGL grid positions, YOLACT mask placement.
-- Fixed Model Zoo defects: `--optimize` dropped on eval, `show-config` crash, `--seq-len`/`--num-cal` silently ignored, device not released between report sizes
-- Fix memory leak for cascade pipelines by using YAML/GStreamer
-- Fixed `op.color_convert(src=...)` ignoring `src` for a PACKED `Image`, such as a tile that `op.tiled` cuts from a bare NumPy array; inside `op.tiled` such a body raised `Cannot determine input color format`. `src` now names the format of a PACKED `Image` as it does for a bare array.
-- Fixed `fusion_report()` naming a runtime2 enum or class parameter by its private module path; a runtime2 class, enum or namedtuple type is now named by its class name, as a runtime2 operator already was. Any other type, and a runtime2 class whose name two runtime2 modules define, keeps its full `module:QualName` address. So does a class that its name does not lead back to, such as an enum `op.load_classes` made or a class built inside a function; such an enum also lists its members, so two label files report apart. A member of such an enum names it by its address and a digest of its members, and a namedtuple of such a class by its address. A class, enum member or namedtuple inside another value is now tagged the same way rather than shown as text or a bare value, and a report made while a package is written is the one made in memory.
-- Fixed the Model Zoo weight-download error pointing to a publish step that a customer install does not have; it now tells you to point `AXZOO_ENDPOINT` at a location that holds the weight.
+- **Licences come with the weights.** Each downloaded weight comes with its licence file. Models whose weights we cannot redistribute ship with instructions to fetch them yourself: RetinaFace, YOLO-NAS, YOLOv4, OSNet, SBS50, FaceNet, UNet-FCN, YOLOX-X CrowdHuman and the YOLO26 Cityscapes models.
 
-## Known Issues and Limitations
+#### New Models Supported
 
-### Memory leak in GStreamer software video decode (gst-libav 1.24.2)
+##### LLMs and VLMs
 
-Unchanged from v1.8.0: pipelines that decode H.264 in software through GStreamer's `avdec_h264` (gst-libav 1.24.2 on Ubuntu 24.04) leak about 104 bytes per decoded frame per decoder. This is a gst-libav defect. Mitigation: upgrade gst-libav to 1.28.3 or later, prefer hardware decode, or restart long-running pipelines periodically.
+New generative AI models **[Alpha]**: Qwen3.8-27B; LFM3-1.7B and LFM3-VL-2B; Ministral 3 3B and 8B (VLM); Domyn Edge 4B.
 
-### New models supported
+- **Qwen3.8-27B supports speculative decoding** with Multi-Token Prediction (MTP) and reaches 16 tok/s with speculative decoding on a single Europa chip. It requires a 64GB Europa card.
+- **Qwen3.8-27B:** the multi-modal part of Qwen 3.8 is not enabled yet. Text only for now.
 
-- Running LLM, VLM and Vision Transformer models is not supported on Windows. It is supported on Linux only.
+##### ViTs (Vision Transformers)
+
+ViT models (vanilla ViT, dinov2 semantic segmentation and depth estimation, Small/Base/Large) now run with improved performance using AxGraph. There is no more reason to use the AxScript versions from 1.9.
+
+##### Performance
+
+Performance on Europa and Metis: see [Model Zoo Explorer](https://docs.axelera.ai/model-zoo-explorer/)
+
+##### YAML zoo models now in `axzoo`
+
+59 models from the YAML zoo now come with an `axzoo` recipe, built with AxRelay, so you can build, run, evaluate and measure them with `axzoo`. `axzoo list` then filter for backend AxRelay to see the list.
+
+### Model Compiler
+
+#### [Beta] AxGraph Compiler
+
+AxGraph, our MLIR-based graph compiler, moves to Beta. It takes a PyTorch model, a `torch.export` program (`.pt2`) or an ONNX file, quantizes it with a torchao PT2E quantizer, compiles the graph to AxeleraScript and produces a `.axm` that Pipeline Builder can load.
+
+**Input and build**
+
+- **Compile your own model.** Quantize with `axelera.graph_compiler.quantize`, compile with `axelera.graph_compiler.api.compile_single_graph(model, CompilerConfig(...), input_types)`.  
+See:
+  - `docs/user-guides/axgraph-quantization.md`
+  - `docs/tutorials/pipeline-builder/model-compilation.md`
+- **ONNX input.** An `.onnx` file is converted to a `torch.export` program by the graph compiler's ONNX importer (`axelera.graph_compiler.onnx_to_torch.convert_to_exported_program`). `.pt2` remains the preferred native format as it keeps more of the model structure. See `model_recipes/README.md#pytorch-model-onnx-or-pt2`
+- **Start from a ready recipe.** More than 50 vision models have a standalone AxGraph recipe in `model_recipes/` that quantizes the model, compiles it and runs it in Pipeline Builder.
+- **Europa builds.** The same recipe builds for Metis or Europa. Set `AXZOO_GENERATION=europa` when you run it; the recipe's `TARGETS` table passes the relevant compiler settings to `CompilerConfig`.  
+See `model_recipes/README.md#metis-and-europa`
+- **Quantize once, compile many times.** The quantized model is a standard `torch.export` program. You can save it with `torch.export.save` and re-compile without re-calibrating.  
+See `docs/user-guides/axgraph-quantization.md#save-the-quantized-model-and-compile-later`.
+
+**Quantization**
+
+- **torchao PT2E quantizer.** One call with `quantize_pt2e`, or the standard torchao calls `prepare_pt2e`, calibrate, `convert_pt2e`, then `finalize`.  
+See `docs/user-guides/axgraph-quantization.md`
+- **Your own quantization algorithm.** You can add code before `prepare_pt2e`, in calibration, or after `convert_pt2e` (for example bias correction or AdaRound-style rounding); `finalize` then fits the chip's lookup tables on your result. You can also choose the activation range estimator with `AxeleraQuantizerConfig(activation_observer=...)` (`minmax`, `percentile:P`, `mse`, `ema`).  
+See:
+  - `docs/tutorials/examples/axgraph-custom-quantization.md`
+  - `examples/axgraph_custom_quantization.py`.
+- **Quantization-aware training.** Fine-tune with fake-quantizers using torchao's `prepare_qat_pt2e` and `AxeleraQuantizer(config, is_qat=True)`. Training can run on a GPU.  
+See:
+  - `docs/tutorials/examples/axgraph-qat.md`
+  - `examples/axgraph_qat.py`.
+- **SmoothQuant** for activation outliers is off by default. To add it: `quantize_pt2e(..., smoothquant=SmoothQuantConfig(alpha=0.5))`.  
+See `docs/user-guides/axgraph-quantization.md`.
+- **GPU calibration.** `quantize_pt2e(..., device='cuda')` runs calibration on the GPU. Model recipes use the GPU when one is present and check final accuracy on CPU, which is the reference.  
+See `docs/user-guides/axgraph-quantization.md`.
+
+**Performance**
+
+- **[Experimental] Multi-core sharding.** AxGraph can compile a model for execution on multiple AI cores to reduce latency, at some cost to frame throughput. Set `num_cores` and `resources` on `CompilerConfig`. Pipeline Builder runs sharded models with no extra steps.
+
+  If running with the AxRuntime low-level API, read the model's core count with `axr_num_model_cores()` (Python: `Model.num_cores()`) and connect with at least that many sub-devices.
+
+  See `docs/tutorials/pipeline-builder/multi-core-sharding.md`.
+
+**Run and measure**
+
+- **Run in Pipeline Builder.** Load the `.axm` with `op.load`, like any compiled model, sharded or not. The compiler writes the execution plan Pipeline Builder needs by default (`emit_execution_plan=True`); set it explicitly in your build so it doesn't depend on that default. See `docs/user-guides/axgraph-quantization.md` (section "Run it with Pipeline Builder") and `docs/reference/pipeline-builder/model-formats.md`.
+
+**Documentation and tutorials**
+
+- New user guide: `docs/user-guides/axgraph-quantization.md`.
+- New tutorials:
+  - `docs/tutorials/examples/axgraph-custom-quantization.md`,
+  - `docs/tutorials/examples/axgraph-qat.md`
+  - `docs/tutorials/pipeline-builder/multi-core-sharding.md`.
+- New examples:
+  - `examples/axgraph_custom_quantization.py`
+  - `examples/axgraph_qat.py`.
+
+#### [Alpha] AxScript Compiler
+
+- **Change in tiled core operations**:
+  - Automatic tiling injection is deprecated and emits a `FutureWarning`.
+  - Library kernels tile explicitly.
+  - Affected ops: pool, prelu, softmax, dpu_cast, upsample_nearest2d, slice, expand, repeat and binary ops, with tiling in convolution, rope, split and PLA.
+  - This can be controlled with `--no-tiling-injection` / `AXELERA_NO_TILING_INJECTION`.
+- **Normalization kernels**: N-dim DPU-reduce RMSNorm/LayerNorm with Kahan summation, multi-core and fused int8 quantization.
+- **AxeleraScript validation is on by default**: a unified `ValidateScript` pass checks DMA, MatMul, DPU, ODR, DWPU, IAU, datapath, IMC, register writes and constant scopes. Argument types and register lifetimes are enforced.
+- **Error reporting**
+  - Original exceptions cross the FFI boundary (`TVM_BACKTRACE=1`).
+  - Memory overflows are reported at the source line, in MiB/KiB.
+  - DPU allocation errors name the bank or block.
+  - Large-input compiles no longer crash (512 MB compiler stack, adjustable with `AXELERA_COMPILER_STACK_SIZE_MB`, `AXELERA_COMPILER_RECURSION_LIMIT`).
+- **Compilation time**: the TVM wheel now ships its Cython FFI extension reducing compilation times.
+- **Execution Plan schema** (`axelera.compiler.execution_plan`, plan version 1.3), with the validator `python -m axelera.compiler.utils.validate_execution_plan`.
+- LLM-related:
+  - Continuous batching with per-row `seq_pos`.
+  - Per-cache-slot arguments.
+  - Batched SDPA mask.
+
+#### AxRelay
+
+**AxRelay**, the legacy compiler, will in the future be fully replaced by **AxGraph**, bringing significantly higher model & operator coverage, performance and accuracy. AxGraph will be production-ready in an upcoming release in Q1'27. Accordingly, AxRelay will be deprecated in Q1'27 and removed from the SDK in Q2'27.
+
+In this release:
+
+- `axelera-qtoolsv2` supports `torch` 2.14 and 2.15 and no longer depends on `torchvision` at runtime.
+- A Resize at the model output stays on the host.
+- 3-D MaxPool from dynamo export (LPRNet) and staged GlobalAvgPool for large inputs.
+- `axelera-onnx2torch` supports `onnx` up to 1.20.
 
 ### Pipeline Builder
 
-- `.optimized()` folds the model tail and the pipeline's decode into one kernel only for the tails listed under `tail_absorb` in [Optimization](docs/reference/pipeline-builder/optimization.md#tail_absorb). `UltralyticsYoloPostamble` with `boxes_and_scores=True` has no fused kernel, so its decode runs as written.
-- Asynchronous mode in Executor v2 is on by default, but its depth is not yet auto-tuned. The default suits larger models; on small, fast models the limitation is higher latency and for high number of streams higher buffer memory per stream.
-- OpenCL preprocess operators do not scale across host threads. The cause is in the driver and is unresolved; adding threads to an OpenCL-heavy preprocess does not add throughput.
+Pipeline Builder is ready for production use. It loads a compiled model (`.axm`), from a zoo recipe or from your own compilation, and runs an entire application around it: video decode, pre-processing, the model on the AI cores, post-processing, tracking and display. C/C++ APIs will follow in the next release.
 
-### Runtime, driver, firmware
+The **YAML pipeline flow** (including `deploy.py` for model deployment, `inference.py` and `InferenceStream` for running inference, YAML files for models and pipelines) is **deprecated** and will be removed in an upcoming release in Q1'27. It is succeeded by **Pipeline Builder** which is ready for production use, with same-or-better support vs the legacy YAML-based pipelines. You are encouraged to start migrating your applications to Pipeline Builder today.
 
-- `Fail to dma alloc 400000`: the driver needs a 4 MiB contiguous buffer per device; on fragmented hosts probe aborts and no `/dev/metis-*` node appears. Workaround: `echo 1 > /proc/sys/vm/compact_memory` and reload the module, or reboot.
-- Windows: `axl_get_dma_link_info` (PCIe link info) is not implemented; large pages need the lock-pages privilege, otherwise slower regular pages are used.
+Pipeline Builder fits into a modular workflow, along with the other tools in the SDK:
+
+- **Compiler**: turns your PyTorch or ONNX model into an `.axm`. It needs neither Pipeline Builder nor `axzoo`.
+- **Pipeline Builder**: runs the `.axm` inside your application. This is the recommended way to run a model.
+- **AxRuntime** (`axelera.runtime`): the low-level API under Pipeline Builder. It loads and runs an `.axm`, but you pad, quantize and dequantize the tensors and run the host steps yourself. Use it only when you need that control.
+- **Model recipes and `axzoo`**: worked examples and the zoo tool (see the Model Zoo section).
+
+The documentation maps each YAML step to its Pipeline Builder equivalent (`docs/reference/pipeline-builder/README.md`).
+
+**Why move to Pipeline Builder:**
+
+- **No GStreamer to install or debug.** Pipeline Builder does not depend on GStreamer and still streams video at full speed.
+- **Pythonic operators that run natively.** You compose a pipeline from operators that each do one named job (resize, run a model, decode boxes, track, tile) and connect them in Python, so cascades, tracking and custom steps are easy to add. The work runs in native kernels on the CPU, GPU and AI cores, and `.optimized()` fuses neighboring steps.
+- **The host steps around the model are done for you.** `op.load()` runs the plan the compiler stored in the `.axm`: quantize, pad, layout changes and the parts of the model that run on the host. You give it a frame and get results.
+- **Model performance at parity or better.** A model runs at the same end-to-end speed as in the now deprecated YAML flow, or faster.
+
+#### New Pipeline Builder features
+
+- **Find small objects in large images with tiling.** `op.tiled(body, size=, overlap=, merge=)` cuts each frame into overlapping tiles, runs the model on every tile and on the whole frame, and merges the results (`merge='suppress'`, `'adjacent'` or `'none'`). It works for detection, segmentation, pose, NMS-free models and oriented boxes, spreads the tiles over the AI cores, and runs under `stream()`. Tutorial: `docs/tutorials/pipeline-builder/tiling.md`.
+- **Run a heavy model on fewer frames.** `op.inference_rate(pipeline=, every=N)` or `target_fps=F` runs a model on a subset of frames and keeps its last result in between, for example a slow classifier behind a fast detector.
+- **Cascade over any detector output.** `op.to_boxes(columns=, format=)` turns a raw detection array into boxes, so a second model can run on the crops even when the first model has no built-in decoder.
+- **New building blocks**: read text and licence plates (`op.ctc_decode`), decode depth maps (`op.decode_depth_bins`), unwarp polar and fisheye images (`op.polar`), and turn segmentation output into a mask at frame size (`op.argmax`, `op.interpolate`, `op.warp_to_image_space`).
+- **Your own operators map results back correctly.** An operator that resizes or crops declares it with `op.FrameGeometry`, so boxes from later steps land in the right place on the frame.
+- **Replace the host steps in front of a model.** `op.load(file, using_preamble=Preamble(...))` runs your own kernel, a fused kernel or your own onnxruntime session options instead of the model's host pre-processing. `op.region_graph()` shows that host graph. Guide: `docs/reference/pipeline-builder/preamble.md`.
+- **Load any compiled model as it is.** `op.load` runs the plan the compiler stores in the `.axm` (quantize, dequantize, layout changes, padding and host programs). Models that return the same tensor at several outputs now load too.
+
+#### Faster pipelines with `.optimized()`
+
+- **Faster post-processing with no code change.** `.optimized()` folds a model's output stage, decoding and NMS into one native step for YOLO, NMS-free pose, oriented-box and segmentation models, SSD, YOLACT, classifiers (softmax and top-k) and semantic segmentation.
+- **Faster segmentation masks.** Upsampling and argmax now run in one pass.
+- **See what was optimized.** `fusion_report()` returns what `.optimized()` changed, as data you can check in a test. Guide: `docs/reference/pipeline-builder/optimization.md`.
+
+#### GPU pre-processing with Vulkan
+
+- **Pre-processing on any Vulkan GPU**, including GPUs with no OpenCL driver. Resize, letterbox, colour conversion, perspective, lens (barrel) correction and polar unwarp run on Vulkan with `vulkan=True`, or for a whole pipeline with `optimized(policy='vulkan')` or `--optimize vulkan`.
+- **The right device, picked automatically.** The default `auto` policy uses an OpenCL GPU when there is one, then a hardware Vulkan GPU, then the CPU. Software Vulkan (`lavapipe`) is used only when you ask for it.
+- **Nothing extra to install.** The wheels include the Vulkan back end, and `libvulkan.so.1` is bundled on Linux. The shader compiler glslang is not bundled: point `AX_GLSLANG`, `PATH` or `VULKAN_SDK` at it.
+- **Same accuracy on either GPU API.** Across 58 zoo models, Vulkan and OpenCL give identical accuracy.
+- **Fewer copies.** Decoded frames in `dma_buf` memory go to Vulkan without a copy, and the model's input buffer is written in place on Vulkan and OpenCL.
+- **See and choose the GPU.** The new `axclvkinfo` tool lists OpenCL platforms and Vulkan devices and shows which one the SDK will pick. `--cl-platform` picks an OpenCL platform by name: `cpu`, `auto`, `gpu`, or part of a name such as `rusticl`.
+
+#### Video sources
+
+- **Hardware video decode**: VA-API on Intel GPUs (with GPU de-tiling), Rockchip MPP, and Windows D3D11VA (when you ask for it). Turn it on with `hardware_decoder=True` in `create_source`, `stream`, `iter_results` and `benchmark_pipeline`, or with `AXELERA_VAAPI`. `cv.decode_path()` tells you which decoder runs. On Linux it needs a source build (see Known Issues). Guide: `docs/reference/pipeline-builder/hardware-decode.md`.
+- **Steady playback of recorded video.** `@auto` pacing now releases each frame at its own timestamp, so long files no longer drift.
+
+#### Display and rendering
+
+- **Draw with your own Vulkan code.** `VKContext` is now a supported API for applications that own their render loop. Import dma-bufs, IOSurfaces and D3D11 textures without a copy, and use your own SPIR-V pipelines, offscreen targets and command buffers. Runs on X11, Wayland and Windows, and on macOS from a source checkout (there is no macOS wheel). Tutorial: `docs/tutorials/driving-the-vulkan-renderer.md`.
+- **Build your application inside the SDK's windows.** Add your own drawables, layers and GLSL or SPIR-V pipelines to the renderer's frame. Lay out panes, resize and go full screen at runtime, follow display scaling, and handle pointer, scroll and key input with hit-testing. A window redraws only when something shown changes. The Vulkan renderer now does everything the OpenGL renderer does. Tutorial: `docs/tutorials/custom-vulkan-rendering.md`.
+- **Show results over video** with `axelera.runtime.display`. Tutorial: `docs/tutorials/pipeline-builder/display.md`.
+
+#### Tracking
+
+OC-SORT improves in `op.Tracker` and in the YAML tracker:
+
+- **Keep the same id after an object is hidden.** A track can carry an appearance embedding, so an object that comes back is matched by what it looks like. `emb_maturity_hits` and `alpha_young_emb` set how fast a new track's appearance settles.
+- **Keep object classes apart.** With `class_aware`, a car is never matched to a person. `class_groups` lets related classes share an identity, for example car, motorcycle, bus and truck.
+- **Know when two tracks were the same object.** When ID recovery finds that a new track is an old one, the result lists the ids it replaced (`merged_from`), so anything you stored under the old id can move to the new one.
+- **Stop short fragments from renaming long tracks.** `rec_track_min_hits` sets how often a track must be seen before it can be recovered; `rec_merge_keep_most_hits_id` keeps the id of the track seen more often.
+- `available_algorithms()` now also lists TrackTrack.
+
+#### Sharing the card and using several cores
+
+- **Share the card with other applications.** A pipeline now starts when another process already uses some AI cores, and closing a pipeline gives its cores to the next one. A device call that does not answer within 10 s raises an error instead of hanging your application.
+- **[Experimental] Multi-core sharding:** for lower latency (AxGraph models). A model compiled for N cores runs on N free cores on the same chip. Tutorial: `docs/tutorials/pipeline-builder/multi-core-sharding.md`.
+- **See how busy each core is.** `Scheduler.load()` returns the load of every core.
+- **Batch from inside a pipeline.** `batch()` now works from a step that runs on a scheduler worker.
+- How the scheduler picks devices and shares cores, with `stream()`, `batch()` and several streams: `docs/reference/pipeline-builder/running-pipelines.md`.
+
+#### Find your bottleneck
+
+- **See what crosses between host and device.** The benchmark report has a new Boundary section: the bytes that cross per frame, and the build setting that causes padded or float32 transfers.
+- **More from the operator profiler.** `OperatorProfiler(gil=True)` also shows time spent waiting for the Python lock, results come over rolling windows, and `Scheduler.attach_profiler()` attaches it to a running scheduler.
+- **See a whole run on a timeline** with Tracy, across Pipeline Builder and the YAML GStreamer path (source build, `AX_ENABLE_TRACY=ON`).  
+Tutorials:
+  - `docs/tutorials/tracy-profiling.md`
+  - `docs/tutorials/pipeline-builder/tracy-timeline.md`.
+
+#### Saved pipelines and other changes
+
+- **Saved pipelines (`.axe`) state what they need.** Format 2.0 writes every parameter, what the pipeline requires, where it came from and which kernels it uses, so a mismatch gives a clear error. Your own operators are recorded by `module:QualName`.
+- Host-only pipelines run on a machine with no Axelera driver.
+
+#### YAML pipelines (additions)
+
+- **Pre-processing on Vulkan GPUs.** All eight OpenCL pre-processing steps also run on Vulkan. `--enable-vulkan` / `--disable-vulkan` now fall back in order: OpenCL, then hardware Vulkan, then the CPU.
+- `--cl-platform` picks the OpenCL platform by name: `cpu`, `auto`, `gpu`, or part of a name such as `rusticl`.
+- **Less CPU work before the model.** The quantizing `resize_cl` also adds the AIPU padding, and AxInferenceNet `dmabuf_passthrough` writes the model input buffer in place.
+- **Device warnings on screen.** `--show-device-log` (on by default) shows unusual device log lines as warnings.
+- **Batched models run asynchronously.** The async executor batches frames of batched models. The async AxRuntime API (`axr_run_async_model_instance`, `ModelInstance.run_async`, `max_inflight`, `max_pending`) is now public; see `examples/axruntime/python/axruntime_async.py`.
+- Metis chip-down boards are supported.
+- `--multi-res-layout`, with click-to-select and click-to-swap, works on the Vulkan and OpenCV renderers as well as OpenGL.
+
+##### New demo scripts and examples
+
+| Example | Description |
+| --- | --- |
+| `examples/pipeline_builder/tiled_detection.py`, `tiled_detection_raw.py`, `tiled_pose_raw.py`, `tiled_segmentation.py`, `tiled_cascade.py` | Find small objects in large frames with tiling |
+| `examples/pipeline_builder/cascade_raw_tensors.py` | Run a second model on boxes from a raw detection array (`op.to_boxes`) |
+| `examples/pipeline_builder/detection_inference_rate.py` | Run a model on a subset of frames (`op.inference_rate`) |
+| `examples/axruntime/python/axruntime_async.py` | Run a model asynchronously with AxRuntime |
+| `examples/axgraph_custom_quantization.py`, `examples/axgraph_qat.py` | Quantize your own model for AxGraph, and fine-tune it with QAT |
+
+##### New tutorials
+
+| **Page** | **Topic** | **Location in release repo** |
+| --- | --- | --- |
+| Tiling Large Frames | Find small objects by running a detector on overlapping tiles | `docs/tutorials/pipeline-builder/tiling.md` |
+| Multi-Core Sharding (experimental) | Split one model over several AI cores to cut latency (AxGraph models) | `docs/tutorials/pipeline-builder/multi-core-sharding.md` |
+| Displaying Results | Draw pipeline results over video | `docs/tutorials/pipeline-builder/display.md` |
+| Profile a Pipeline with Tracy | Build with Tracy, capture a run and read the profile | `docs/tutorials/tracy-profiling.md` |
+| Read a pipeline on a Tracy timeline | Compare one pipeline run four ways on a timeline | `docs/tutorials/pipeline-builder/tracy-timeline.md` |
+| Pipeline optimization | What `.optimized()` fuses and how to check it | `docs/reference/pipeline-builder/optimization.md` |
+| Running Pipelines | Device choice, core sharing, `stream()`, `batch()` and several streams | `docs/reference/pipeline-builder/running-pipelines.md` |
+| Preambles | Run or replace the host steps in front of a model | `docs/reference/pipeline-builder/preamble.md` |
+| Hardware decode | Decode video on the GPU instead of the CPU | `docs/reference/pipeline-builder/hardware-decode.md` |
+| Driving the Vulkan renderer | Use the SDK's Vulkan context from your own render loop | `docs/tutorials/driving-the-vulkan-renderer.md` |
+| Custom Vulkan rendering | Draw your own content inside the SDK's windows | `docs/tutorials/custom-vulkan-rendering.md` |
+| NVIDIA Jetson Setup | Build a Jetson kernel the SDK can run on | `docs/user-guides/jetson-setup.md` |
+| Quantizing a model for AxGraph | Quantize a PyTorch model, with custom algorithms and quantization-aware training | `docs/user-guides/axgraph-quantization.md` |
+
+### Generative AI
+
+#### AxScript LLM/VLM toolkit
+
+- **New torch-free LLM API.** `CompiledCausalLM.from_pretrained(artifact).generate(...)` runs a compiled LLM without PyTorch. Only the Transformers tokenizer is needed. `generate(...)` accepts transformers-style arguments (max_new_tokens, temperature, top_p, top_k), and samples on numpy with no torch installed. This is useful for edge deployments.  
+Tutorial: `docs/tutorials/axscript/llm-huggingface.md`.
+- **Serve several requests at once.** A model can be built with a batch dimension. Continuous batching gives each request its own row slot and sequence position, and the output layer (`lm_head`) runs batched on the device. Batched decode is available for LFM2, LFM2.5, LFM3, Domyn Edge, Qwen3.8-27B, SmolVLM2, Qwen3-VL, LFM2.5-VL, LFM3-VL and Ministral 3.
+- **Faster generation with speculative decoding**, first on Qwen3.8-27B. Qwen3.8-27B drafts several tokens at a time with its own multi-token prediction (MTP) layer, and checks them in one pass. It is the first model in the SDK to do this. The output is identical to plain decoding. Speculative decoding runs at batch 1. A batched build (`--decode-batch-size` 4) decodes without it.
+- **Shorter time to first token with multi-core chunked prefill**. The prompt is split into chunks and processed on several cores. Qwen3-VL now prefills this way. The new LFM3 model prefills on 4 cores, and the new Qwen3.8-27B and Domyn Edge 4B models use all 8 cores of a Europa card.
+- **One command per model type.** VLMs have their own command, `python -m model_axscript.vlm`.
+- **New options**: set the batch sizes (`--batch-size`, `--prefill-batch-size`, `--decode-batch-size`), the prefill chunk length (`--chunk-len`), run the output layer on the device (`--device-lm-head`), set calibration threads (`--cal-threads`), and pass a prompt, stream the answer or turn on thinking mode (`--prompt`, `--stream`, `--think`).
+- **One chat tool.** `axzoo demo` replaces the `axllm` / `axelera-llm` chat, and `python -m axelera.zoo.demo.qwen3vl` replaces the Qwen3-VL page.
+- **LLMs now compile only through the AxScript path** (`model_axscript.llm`, `axzoo build --backend axscript`). LLM compilation via AxGraph and the `model_recipes/llm` scripts have been removed.
+
+### Runtime
+
+- **Executor v2 is the default** for every model. The previous version of the executor remains available with `AXR_TARGET=v1` or connection property `target=v1`. Executor v2 includes the following changes:
+  - Blocks instead of spinning in the synchronous path.
+  - Merges and batches device-to-host and host-to-device transfers.
+  - No staging buffers for dmabuf IO.
+  - Evicts job-descriptor memory when it runs out.
+- `AXR_API_VERSION` **3.3** to **3.7**:
+  - Execution Plan: `axr_model_execution_plan()`, header `axruntime/execution_plan.h`, Python `Model.execution_plan()`.
+  - Multi-graph models: `axr_get_model_graphs`, `axr_get_graph_tensors`, `axr_run_graph_model_instance`; Python `Model.graphs()`, `graph_inputs()`, `graph_outputs()`, `ModelInstance.run_graph()`.
+  - Board capabilities: `axr_device_board_capabilities()`, Python `BoardCapability`, `DeviceInfo.board_capabilities`; board type `AXR_BOARD_METIS_CHIPDOWN`.
+  - Miscellaneous:
+    - `axr_reset_model_instance()` / `ModelInstance.reset_state()`.
+    - `axr_list_devices_ex()` with `device_firmware_check` / `Context.list_devices(load_firmware=)`.
+    - `axr_driver_version()` / `axr_driver_name()`.
+    - `axr_num_model_cores()` / `Model.num_cores()`.
+
+### CLI and tools
+
+- `axdevice`:
+  - `--flash-update` can be used to update the flashed firmware (see also [Firmware](#firmware)):
+    - `--flash-force` rewrites even if already at the target version.
+    - `--flash-two-stage` (Metis) stops so you can power-cycle by hand. This can be used to update only the Metis firmware without updating the board controller firmware; use with caution.
+    - `-y`, `--target {europa,metis}` and `-d` are supported.
+  - Prints the loaded driver version and warns when the driver is older than the minimum or a PCIe link is narrower or slower than the device can use.
+  - MVM limit is hidden from the default listing; `--get-mvm-limitation` is new (1xx product line only). A `power-limit=` field is shown on the 113m and 232p.
+  - Firmware is loaded only on the devices selected with `-d`.
+  - `axdevice driver` handles the module rename and prints a switch hint.
+- `axmonitor`:
+  - Standalone by default (`--source local`); `axsystemserver` is legacy (`--source zmq`).
+  - Web UI (`--ui web`, `--web-port`, default 8080); `--ui auto|gui|console|web`.
+  - Monitors every device by default.
+  - Thermal events, also recorded in `--export jsonl`.
+- `axdownloadmodel`:
+  - `--all` continues past failures and exits 1 with a summary.
+  - On a checksum mismatch, the manifest is re-read once before failing.
+- `axdownloadmedia`: new `@perf` category.
+- `axddr`: added Europa support (see [Europa section](#power-thermal-and-monitoring)).
+- `axcompile` is the compiler CLI (Command Line Interface) for AxRelay. There is no equivalent CLI tool for AxGraph. Please use AxGraph in Python. See `model_recipes/`.
+
+## Breaking Changes
+
+1. **The Driver package has been renamed.** Linux `metis-dkms` became `axelera-driver-dkms`, the module `metis` became `axelera_aipu`, and the sysfs class `/sys/class/axelera_aipu`. Windows `MetisOmega` became `AxeleraDriver`. While the change is backwards compatible (SDK v1.9 or earlier will work with the new driver), changes may be needed in your scripts for installation and module loading due to the different package name.
+2. **Europa firmware update is mandatory** on Axelera Edge 232p boards. Without it, runtime reload and `axdevice --reboot` fail. See [Firmware](#firmware).
+3. **AxModel 6.0.** Models compiled with v1.10 do not load on a v1.9 runtime. Model-level inputs/outputs on a multi-graph model raise `ValueError` (C API: `AXR_ERROR_INVALID_ARGUMENT`). AxGraph `.axm` archives carry `execution_plan.json` instead of `manifest.json`.
+4. **Device naming.** libaxldev and the docs use the dash form (`metis-0-2c-0`). The colon-delimited form copied from previous releases no longer selects a device.
+5. **`axdevice` output has changed.** The per-core clock and `mvm=` fields are gone, `power-limit=` is new, `bcver` is omitted without a board controller, and the driver version is printed. Scripts that parse `axdevice` output must be reviewed.
+6. **`axmonitor` defaults to `--source local`.** Users of `axsystemserver` must pass `--source zmq`.
+7. `axdevice interactive_flash_update` / `interactive_flash_upgrade` are deprecated; use `axdevice --flash-update` instead. See [Firmware](#firmware).
+8. **Pipeline Builder**
+    - **Cascade results are in frame coordinates.** Results from a second model inside `op.for_each` now use the coordinates of the original frame, and the `BBox._frame*` attributes are removed. Remove any `in_frame_of()` call on those results, or the boxes move twice. Size filters inside a cascade now measure in the frame.
+    - **Saved pipelines** (`.axe` 2.0) from v1.10 do not load on v1.9 or earlier. Re-save a pipeline that contains your own operators. `IncompatibleAxeError` drops `file_version`, `supported_version` and `message`; read `written_by` and `installed` instead. `op.load('x.axe', ...)` refuses `core_allocation`, `device_config`, `using_preamble` and `using_postamble`, and `using_postamble=` accepts only a `Postamble`.
+    - **Licence plate decoding**: `DecodeLPRNet` / `decode_lprnet` are removed; use `op.ctc_decode(blank_index=, class_axis=)`. `op.gather` is no longer public. `op.decode_semantic_segmentation` is deprecated: use `op.argmax(axis=1)` with `op.warp_to_image_space`.
+    - **NMS**: `op.nms` has no `backend` option; the OpenCV and torch paths and the exact rotated IoU are gone. Oriented boxes (`box_format='xywhr'`) need `iou_metric='probiou'`.
+    - **Missing geometry is an error.** `op.crop_roi(indices=)` and `op.to_image_space` raise when no resize or letterbox was recorded.
+    - **Small output differences from v1.9**: quantization rounds half to even; YUV colour conversion follows OpenCV (up to 93 levels at sharp colour edges); CPU `pillow_bilinear` uses Pillow; GRAY to RGBA writes alpha 255. Crops of decoded video frames are planar, so boxes widen to even edges by at most 1 pixel, and `center_crop` refuses an odd size on subsampled frames.
+    - **Buffers**: inputs must be contiguous arrays in native byte order, and outputs cannot be strided or read-only.
+9. **YAML pipelines**
+    - `inference.py --disable-opencl` alone now falls back to Vulkan; add `--disable-vulkan` for a CPU run. `--enable-opencl` / `--enable-vulkan` fail if that back end cannot run.
+    - `--show-device-log` is on by default.
+    - `half_pixel_centers` is now kept through pre-processing fusion, which changes the output of ten pipelines (TF SSD, TF2 ResNet-50 and some cascades).
+    - Bicubic calibration is removed from 11 `timm` models, so deploying them again changes the quantized model.
+10. **Model Zoo**
+    - **LLMs build *only* with `axzoo build --backend axscript` (`model_axscript.llm`).** Removed: the AxGraph LLM backend, `LlmBuildConfig`, `LlmCalibrationConfig`, the `model_recipes/llm` scripts, and `axzoo benchmark --workload` / `--seq-len`.
+    - **AxScript vision models (ViT, DINOv2) are deprecated.** Build them with `--backend axgraph`. The AxGraph versions have better performance both single-core and with 4-core sharding.
+    - **Evaluation extras changed**: install `axelera-zoo[llm]` for LLM and `axelera-zoo[vlm-eval]` for VLM evaluation. `[eval]`, `[lm-eval]`, `[llm-eval]`, `[evalsuite]` and `[no-evalsuite]` are removed. A recipe's `--eval` needs `axelera-evalsuite` and now defaults to `--optimize auto`.
+    - **AxGraph CNN builds use the new quantizer**: `model.ptgraph` is now `model.quantized.pt2`, override keys for the old quantizer are refused, and the calibration batch must be 1.
+    - **VLMs** moved to `python -m model_axscript.vlm`; `python -m model_axscript` alone exits with an error.
+    - **Custom weights**: a model built with `--weights` goes to a directory keyed by the checkpoint, so run and evaluate it with the same `--weights`.
+    - **Rebuilt models can score differently from v1.9**: LLMs no longer calibrate on Alpaca, AxGraph CNNs use a new quantizer, and some reference numbers have changed.
+    - **YOLO26 Cityscapes models** no longer download their weights: Cityscapes is for non-commercial use only. Follow the model's instructions to fetch them.
+11. **`axelera-llm` and `axllm` are removed**: use `axzoo demo`. `python -m axelera.llm.demo_qwen3vl` is now `python -m axelera.zoo.demo.qwen3vl`. The YAML small-language-model cards that `axllm` ran are removed; Phi-3-mini and Velvet-2B have no replacement in this release.
+12. **libaxruntime**
+    - Only `axr_*` symbols are exported.
+    - `AXR_BOARD_MAX` went from 8 to 9 (Python `BoardType.unknown` from 8 to 9).
+    - `axr_read_device_configuration` omits keys the device does not support.
+    - The `IAX_AXELERA_RUNTIME_SKIP_SO` escape hatch is removed.
+
+## Fixed Issues Since v1.9.0
+
+- Fixed a dmabuf leak of tens of GB when loading large models.
+- Fused OpenCL/Vulkan resize wrote a wrong AIPU input border (zero point quantized twice) in v1.9.0.
+- A channel-uniform normalize fold left channels 1 and 2 un-normalized on fused paths.
+- D-FINE-N / DEIM scored about 0 mAP on the chip (strided NCHW view sent as NHWC). An onnxruntime Pad_Fusion bug in their preambles is also worked around.
+- Ultralytics postamble on non-square inputs scaled y and height wrongly (e.g. yolox_x_crowdhuman 800x1440).
+- `crop_rotated_roi` rotated by twice the angle.
+- Postamble bindings did not validate tensors (SSD with more than 6 anchors wrote past arrays).
+- `decode_scores` gave wrong class ids for classes 128 and above.
+- `save=` silently did nothing on 14 operator classes.
+- Fixed Metis probe hang after a warm reboot: the link came up but the chip behind BAR2 was not running; probe now resets and retries.
+- Fixed a kernel panic on 150p hosts with an upstream PCIe switch on reboot or `axdevice --refresh`.
+- Fixed stale job-ring completions on context reuse, which could return an output buffer before it was written.
+- Fixed the v2 executor sharing one IO pool across lanes in double-buffer and async mode, so frames overwrote each other.
+- Fixed `axrunmodel` allocating non-int8 inputs as int8, and hard-coding 4 cores.
+- Fixed the power limit being re-applied on every configure call on Axelera Embedded 113m.
+- Fixed a busy device being indistinguishable from a broken one, and a leaked per-process sub-device cursor refusing valid requests.
+- Fixed crashes when `libaxruntime` shared a process with OpenVINO / upstream Level Zero.
+- Fixed `--pcie-rescan` failing in containers because of a udev race.
+- Windows:
+  - MSI subscriptions were dropped across processes.
+  - DMA was stuck on channel 0.
+  - Large transfers completed early under DMA remapping.
+  - The driver failed to start on a headless Windows Server 2025.
+  - HLK failure.
+  - Environment variables were ignored by libaxldev.
+  - `axlogdevice` did not exit on Ctrl-C.
+  - `axcmd --hwgen` index was wrong.
+  - PNG decode in runtime2 failed.
+- Pipeline Builder:
+  - `batch()` inside a running pipeline hung.
+  - `stream()` held finished frames up to 3 s.
+  - A cascade's second model was stuck on 1 core.
+  - `@auto` pacing drifted.
+  - A source left open at exit aborted Python.
+  - OpenCL kernels fell back to the CPU on the Intel CPU runtime.
+  - Devices without image support could not build kernels.
+  - OpenCL context use-after-free.
+  - Work-group sizing broke on Rusticl / Raspberry Pi.
+  - A SIMD channel-pad bug made device input depend on the host CPU.
+  - Optimizing the head of a cascade and then the whole pipeline could give the second model's crops the unconverted frame.
+  - `op.letterbox` failed on single-channel (GRAY) images.
+  - At some sizes letterboxed content sat one pixel off its recorded position on the OpenCL and Vulkan kernels, so boxes mapped back landed about one model pixel off.
+  - The `axelera-runtime2` wheel put a second copy of its library and headers at the top of `site-packages` (`lib64/` and `include/`; `bin/`, `lib/` and `include/` on Windows).
+- Display:
+  - `Surface.render()` could wait forever for a closed source, a failed draw or the `none` renderer, and on OpenCV and console could return an earlier frame.
+  - `App.run()` returned at once when a `start_thread` worker had not yet created its first window or surface, so that surface never drew.
+  - In multi-stream windows, labels ran over neighboring panes, and OpenCV left black columns between panes.
+  - A Vulkan window stalled while it built text at a new size.
+  - On Windows, the renderer could run a `glslang` script from the application's working directory.
+  - The Run Inference in Python tutorial (step 5) and `examples/render_to_video.py` failed on the Vulkan and OpenCV renderers.
+- YAML pipelines / AxInferenceNet:
+  - `inference.py` hung on Ctrl-C, and the window closed at once on a single image.
+  - Segfaults on batched multi-stream models at end of input, at exit, and at end of stream on slow models.
+  - `loop=true` deadlock and rewind stalls.
+  - Events lost for in-flight frames.
+  - The ImageNet path re-downloaded the train split every run, and a stray `.ipynb_checkpoints` directory shifted every label by one.
+- OC-SORT: the process exited after about `max_id` tracks for classes other than 0 or with ID recovery; a merge lost maturity; the `ocsort` alias failed.
+- Embedded GPUs:
+  - Jetson Orin lost Vulkan after about 20 teardowns.
+  - Every Vulkan pipeline failed on the first frame on i.MX95 Mali-G310.
+  - Mali-G610 renderer and NV12 plane issues.
+- Model Zoo:
+  - The fp32 reference was scored in bf16 under transformers 5.
+  - SmolVLM2 evaluation failures.
+  - Llama host RoPE.
+  - Classifiers now resize with Pillow bilinear.
+  - Padded-row KV cache and Qwen3.8 DeltaNet state.
+- Compiler:
+  - Large-input SIGSEGV / RecursionError.
+  - IFD right-edge padding read 0.
+  - Fused mul-add used two bank-B registers.
+  - Multi-core matmul race.
+  - Token-injection races.
+  - `RemoveRedundantMvmPrgSyncs` assertion.
+  - Several L1 overflows.
+  - Quadratic compile times.
+
+## Known Issues and Limitations
+
+### IMPORTANT - Memory leak in GStreamer software video decode (`gst-libav` 1.24.2)
+
+Unchanged from v1.9.0:
+
+- Pipelines that decode H.264 in software through GStreamer's `avdec_h264` leak about 104 bytes per decoded frame per decoder (`gst-libav` 1.24.2 on Ubuntu 24.04).
+- Mitigation: upgrade `gst-libav` to 1.28.3 or later, prefer hardware decode, or restart long-running pipelines periodically.
+
+### Europa
+
+- **Europa is supported for pre-production use only**; production deployments are not supported in v1.10.0.
+- Only one process can use a card at a time for LLM workloads.
+- The low-level axruntime Python examples in `examples/axruntime/python/` default to `--aipu-cores 4`, the size of a Metis chip. On Europa, pass `--aipu-cores 8` to use the whole chip.
+
+### Model Zoo
+
+- All LLMs and VLMs in the model Zoo are **Alpha**. LLM and VLM full accuracy testing is in progress. The numbers will be published and models qualified for production when it is done.
+
+### Pipeline Builder
+
+- **Batched builds are not available in Pipeline Builder.** Models that the YAML flow runs as batch-2 or batch-4 builds (for example ResNet-50) are faster there today. A few small models limited by the host (for example LPRNet and MobileNets) are also slower in Pipeline Builder. You can still use YAML pipelines to run them.
+- **Hardware video decode is not in the Linux wheel.** The wheel's FFmpeg has no VA-API, so the wheel decodes video on the CPU whatever you choose. Build from source for VA-API or MPP. D3D11VA on the Windows wheel is not verified.
+- VA-API is tested only on Intel integrated GPUs with the iHD driver. A 1080p stream holds about 130 file handles, so the 8th stream fails with the default `ulimit -n 1024`.
+- Zero-copy into OpenCL is off with Intel GPU drivers older than 26.14; stock Ubuntu 24.04 ships 23.43.
+- Asking for Vulkan where it cannot run raises an error instead of falling back. The Vulkan shader compiler (glslang) is not bundled. On Mali-G610 every Vulkan output is copied.
+- Tiling: `merge='adjacent'` is experimental, small tiles with `merge='suppress'` can count an object twice, and tracking inside a tile is not supported.
+- A model spread over several cores skips a device where another process holds a core.
+- In `batch()`, a finished model keeps its cores until you close its pipeline.
+- Tracy needs a source build (v0.14.0), and `gpu_timing=True` adds about 0.39 ms per OpenCL call.
+- OpenCL pre-processing does not speed up with more host threads (carried over from v1.9).
+- Optimize the complete pipeline once. Optimizing it in parts can run some steps on a slower path, or use a different color conversion kernel whose pixel values can differ by one level. `collect_declines()` reports it; see `docs/reference/pipeline-builder/optimization.md`.
+
+### Compiler
+
+- Automatic tiling injection will be removed in a future release.
+- AVERAGE/SUM pooling with `ceil_mode` and non-integer upsampling are refused.
+
+### Runtime, driver & firmware
+
+- `--flash-two-stage` is Metis-only, and `--flash-force` does not cover the board controller. The only downgrade path is the Linux-only `interactive_flash_downgrade` and Linux-only `axdevice --flash-downgrade`.
+- `Fail to dma alloc 400000`: the driver needs a 4 MiB contiguous host buffer per device (carried over).
+  - Workaround: `echo 1 > /proc/sys/vm/compact_memory` and reload the module, or reboot.
 
 ### Other
 
-- Metis Compute Board video output rendering is choppy (1 to 2 FPS). This impacts rendering to display only; inference performance is not impacted.
-- MobileNetV3 may yield degraded accuracy on some combinations of hosts and cards.
-- Device monitoring with AxMonitor is not supported on single-MSI hosts (for example Arduino Portenta X8 Mini).
+- Performance variability on certain hosts: inference-only fps drops of up to 5 to 10 % on `yolox-x-crowdhuman-onnx` and `yolo11l-obb-dotav1-onnx` compared to v1.5 (carried over from v1.9).
 
-## System Requirement
+## System Requirements
 
 ### Development Environment
 
@@ -416,17 +781,21 @@ For model compiling purposes, these are the host requirements:
 | Requirement | Detail |
 | --- | --- |
 | OS | Linux Ubuntu 22.04, Ubuntu 24.04, Docker (on Windows or Linux), Windows + WSL/Ubuntu |
-| CPU architecture | ARM64, x86, x86_64 |
+| CPU architecture | ARM64, x86_64 |
 | Recommended CPU | Intel Core-i5 or equivalent |
 | Minimum System Memory | 16 GB (large models may require swap partition) |
-| Recommended System Memory | 32 GB [1] |
-| Python | 3.10 to 3.13 |
-
-[1] The hardware requirements above are adequate for compilation of the models in our Model Zoo with the exception of Qwen3-VL-8B-Instruct which requires more than 32 GB System Memory. Larger models may require a larger system memory and/or a more powerful CPU.
+| Recommended System Memory | 32 GB (64 GB or more and a CUDA GPU recommended for LLM calibration) |
+| Python | 3.10 to 3.14 |
 
 ### Runtime Environment
 
-This release is expected to work with Intel (x86), AMD (x86) and Arm64 host CPUs on Linux, and natively on Windows for the runtime and the Pipeline Builder (`axelera-runtime2`). See [here](https://docs.axelera.ai/docs/hardware/metis/common/validated-host-systems) for a list of validated host systems for Axelera Metis AI Accelerator Cards.
+The runtime environment is expected to work on the following platforms:
+
+- x86 hosts (Intel and AMD platforms) running Linux or Windows 11.
+- Arm64 hosts running Linux.
+- Riscv64 hosts running Linux.
+
+See [validated host systems](https://docs.axelera.ai/docs/hardware/metis/common/validated-host-systems) for the list of validated hosts.
 
 ## Further Support
 

@@ -37,6 +37,8 @@ if __name__ == "__main__":
     config.add_display_arguments(parser)
     args = parser.parse_args()
     hwcaps = config.HardwareCaps.from_parsed_args(args)
+    if first_device_name().startswith('europa'):
+        sys.exit('low_level_pipeline.py is not supported on Europa in this release.')
     framework = config.env.framework
     examples_dir = Path(__file__).parent.resolve()
     framework_dir = examples_dir.parent

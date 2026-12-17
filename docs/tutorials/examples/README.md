@@ -44,6 +44,18 @@ make examples
 examples/bin/axinferencenet_example
 ```
 
+> The C++ AxInferenceNet examples (`examples/axinferencenet/`) and `examples/low_level_pipeline.py` do not run on Europa
+> in this release: they exit with a "not supported on Europa" message. On Europa, use the other Python examples.
+
+To build one C++ example on its own with `cmake` instead of `make examples`, first add the folder that holds
+`axruntime.pc` to `PKG_CONFIG_PATH`. The quick-start environment does not set it. Give the folder, not the `.pc` file:
+
+```bash
+export PKG_CONFIG_PATH=$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')/axelera/lib/pkgconfig:$PKG_CONFIG_PATH
+cmake -S examples/axruntime -B examples/axruntime/build
+cmake --build examples/axruntime/build
+```
+
 ## See also
 
 - [First Inference](../../user-guides/first-inference.md) — guided walkthrough of your first model run

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -208,6 +209,16 @@ render_detections(const std::vector<Detection> &detections, cv::Mat &buffer,
 int
 main(int argc, char **argv)
 {
+  // These examples do not run on Europa in this release (input-channel mismatch).
+  {
+    auto ctx = axr::to_ptr(axr_create_context());
+    axrDeviceInfo *devices = nullptr;
+    if (axr_list_devices(ctx.get(), &devices) != 0
+        && axr_hw_generation_from_board_type(devices[0].board_type) == AXR_HW_GENERATION_EUROPA) {
+      std::cerr << argv[0] << " is not supported on Europa in this release; use the Python examples.\n";
+      return 1;
+    }
+  }
   Ax::Logger logger;
   const auto [model_properties, labels, input] = parse_args(argc, argv);
 

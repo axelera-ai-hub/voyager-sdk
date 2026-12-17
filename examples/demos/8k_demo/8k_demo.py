@@ -2,7 +2,12 @@
 # Copyright Axelera AI, 2025
 
 import os
+import sys
 import time
+
+if __name__ == '__main__':
+    # Application Framework is not a package, so add it to the path to import it
+    sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '../../..')))
 
 from axelera.app import config, display, inf_tracers
 from axelera.app.stream import create_inference_stream

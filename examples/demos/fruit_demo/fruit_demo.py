@@ -15,7 +15,12 @@
 #   * how to use the inference.py argparser with a default network
 #
 import os
+import sys
 import time
+
+if __name__ == '__main__':
+    # Application Framework is not a package, so add it to the path to import it
+    sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '../../..')))
 
 from axelera.app import config, display, inf_tracers, logging_utils
 from axelera.app.stream import create_inference_stream

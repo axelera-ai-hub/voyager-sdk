@@ -8,9 +8,14 @@ pipeline is running.
 '''
 
 import itertools
+import os
 import sys
 import threading
 import time
+
+if __name__ == '__main__':
+    # Application Framework is not a package, so add it to the path to import it
+    sys.path.append(os.path.dirname(os.path.dirname(__file__)))
 
 from axelera.app import config, inf_tracers, logging_utils
 from axelera.app.display import App
