@@ -30,6 +30,7 @@ def _ncore(manifest: types.Manifest, ncores: int) -> types.Manifest:
     return dataclasses.replace(manifest, input_shapes=[inp], output_shapes=[out])
 
 
+# mirror: a model card; _load_highlevel skips it where the model cards do not ship
 SQ_IN_YAML = 'ax_models/model_cards/torchvision/classification/squeezenet1.0-imagenet-onnx.yaml'
 SQ_MANIFEST = types.Manifest(
     'sq',
@@ -44,7 +45,9 @@ SQ_MANIFEST = types.Manifest(
 )
 SQ_MANIFEST4 = _ncore(SQ_MANIFEST, 4)
 
+# mirror: a model card; _load_highlevel skips it where the model cards do not ship
 RN34_IN_YAML = 'ax_models/model_cards/torchvision/classification/resnet34-imagenet-onnx.yaml'
+# mirror: a model card; _load_highlevel skips it where the model cards do not ship
 RN50_IN_YAML = 'ax_models/model_cards/torchvision/classification/resnet50-imagenet-onnx.yaml'
 RN_MANIFEST = types.Manifest(
     'sq',
@@ -73,6 +76,7 @@ GRAY_RES2NET_MANIFEST = types.Manifest(
     model_lib_file='model.json',
 )
 
+# mirror: a model card; _load_highlevel skips it where the model cards do not ship
 YOLOV5S_V5_IN_YAML = 'ax_models/model_cards/yolo/object_detection/yolov5s-relu-coco-onnx.yaml'
 YOLOV5S_V5_MANIFEST = types.Manifest(
     'yolo',
@@ -97,6 +101,7 @@ YOLOV5S_V5_MANIFEST = types.Manifest(
     preprocess_graph='tests/assets/focus_preprocess_graph.onnx',
 )
 
+# mirror: a model card; _load_highlevel skips it where the model cards do not ship
 YOLOV5S_V7_IN_YAML = 'ax_models/model_cards/yolo/object_detection/yolov5s-v7-coco-onnx.yaml'
 YOLOV5S_V7_MANIFEST = types.Manifest(
     'yolo',
@@ -120,10 +125,13 @@ YOLOV5S_V7_MANIFEST = types.Manifest(
     postprocess_graph='lib_export/post_process.onnx',
 )
 
+# mirror: a model card; _load_highlevel skips it where the model cards do not ship
 YOLOV5S_V7_IN_YAML = 'ax_models/model_cards/yolo/object_detection/yolov5m-v7-coco-onnx.yaml'
 YOLO_TRACKER_RN_IN_YAML = 'ax_models/reference/cascade/with_tracker/yolov5m-tracker-resnet50.yaml'
 
+# mirror: a model card; _load_highlevel skips it where the model cards do not ship
 RETINAFACE_IN_YAML = 'ax_models/model_cards/torch/retinaface-resnet50-widerface-onnx.yaml'
+# mirror: a model card; _load_highlevel skips it where the model cards do not ship
 FACENET_IN_YAML = 'ax_models/model_cards/torch/facenet-lfw.yaml'
 RETINAFACE_TRACKER_FACENET_IN_YAML = (
     'ax_models/reference/cascade/with_tracker/face-recognition-with-vote.yaml'
@@ -286,6 +294,7 @@ YOLOV8N_MANIFEST = types.Manifest(
     postprocess_graph='lib_export/post_process.onnx',
 )
 
+# mirror: a model card; _load_highlevel skips it where the model cards do not ship
 YOLO26N_IN_YAML = 'ax_models/model_cards/yolo/object_detection/yolo26n-coco-onnx.yaml'
 YOLO26N_MANIFEST = types.Manifest(
     'yolo26n-coco-onnx',
@@ -501,6 +510,9 @@ def _create_output_info_from_manifest(manifest, task_info):
 def _load_highlevel(requested_cores: int, path: str, *manifests, low_latency=False):
     if len(manifests) == 1 and isinstance(manifests[0], (list, tuple)):
         manifests = manifests[0]
+    # mirror: the model cards do not ship, so their cases skip in the mirror
+    if path.startswith('ax_models/model_cards/') and not os.path.isdir('ax_models/model_cards'):
+        pytest.skip('the model cards do not ship')
     nn = network.parse_network_from_path(path)
     pconfig = config.PipelineConfig(
         pipe_type='gst', aipu_cores=requested_cores, low_latency=low_latency
@@ -1034,3 +1046,41 @@ def test_gst_pipeline_builder(
     #     if 'Failed to create element of type' in str(e):
     #         pytest.skip('axstreamer plugins not installed')
     #     raise
+
+
+def test_cpu_axnet_converts_a_frame_another_task_left_in_its_format(tmp_path):
+    #  The second task converts the frame to BGRA for itself. The third wants RGB, the
+    #  pipeline's input format, so nothing upstream converts it back: its .axnet must.
+    #  Edit the card as text: a YAML round trip turns its empty operators into nulls.
+    card = Path(YOLOV8POSE_YOLOV8N_IN_YAML).read_text()
+    second = card[card.index('  - secondary_detections:') : card.index('\noperators:')]
+    model = card[card.index('  yolov8n-coco-onnx:') : card.index('\ndatasets:')]
+    bgr_second = second.replace('model_name: yolov8n-coco-onnx', 'model_name: yolov8n-bgr')
+    bgr_second = bgr_second.replace(
+        '        source: roi\n', '        source: roi\n        color_format: BGR\n'
+    )
+    bgr_model = model.replace('yolov8n-coco-onnx:', 'yolov8n-bgr:')
+    bgr_model = bgr_model.replace('input_color_format: RGB', 'input_color_format: BGR')
+    third = second.replace('secondary_detections', 'tertiary_detections')
+    card = card.replace(second, bgr_second + third).replace(model, model + bgr_model)
+    path = tmp_path / 'three-tasks.yaml'
+    path.write_text(card)
+    nn = _load_highlevel(1, str(path), YOLOV8POSE_MANIFEST, YOLOV8N_MANIFEST, YOLOV8N_MANIFEST)
+    pipein = _create_pipein(
+        1,
+        config.SystemConfig(hardware_caps=NONE, allow_hardware_codec=False),
+        config.PipelineConfig(pipe_type='gst'),
+    )
+    with patch.object(platform, 'processor', return_value='x86_64'):
+        pipeline = _generate_pipeline(nn, pipein, hardware_caps=NONE)
+
+    nets = [n for n, e in enumerate(pipeline) if e['instance'] == 'axinferencenet']
+    assert len(nets) == 3
+    before_second = [e.get('options') for e in pipeline[nets[0] + 1 : nets[1]]]
+    before_third = [e.get('options') for e in pipeline[nets[1] + 1 : nets[2]]]
+    assert 'format:bgra' in before_second
+    assert not any(o and o.startswith('format:') for o in before_third)
+    third_net = pipeline[nets[2]]
+    assert third_net['preprocess0_lib'] == 'libtransform_roicrop.so'
+    assert third_net['preprocess1_lib'] == 'libtransform_colorconvert.so'
+    assert third_net['preprocess1_options'] == 'format:rgba'

@@ -916,6 +916,25 @@ def test_convert_color_invalid_format():
         operators.ConvertColor(format='INVALID2FORMAT')
 
 
+def test_convert_color_input_in_axinferencenet_with_vaapi_uses_axtransform():
+    caps = config.HardwareCaps(
+        vaapi=config.HardwareEnable.enable,
+        opencl=config.HardwareEnable.disable,
+        vulkan=config.HardwareEnable.disable,
+    )
+    gst = gst_builder.builder(caps, None, 16, 'auto')
+    gst.start_axinference()
+    operators.ConvertColorInput(format='rgb').build_gst(gst, '')
+    gst.finish_axinference()
+    assert list(gst) == [
+        {
+            'instance': 'axinferencenet',
+            'preprocess0_lib': 'libtransform_colorconvert.so',
+            'preprocess0_options': 'format:rgba',
+        }
+    ]
+
+
 class TestNormalizeCombineNormalizations:
     """Test suite for the combine_normalizations method of the Normalize operator."""
 

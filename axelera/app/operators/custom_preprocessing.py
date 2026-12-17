@@ -275,7 +275,10 @@ class ConvertColorInput(PreprocessOperator):
         self._enforce_member_type('format')
 
     def build_gst(self, gst: gst_builder.Builder, stream_idx: str):
-        vaapi = gst.getconfig() is not None and gst.getconfig().vaapi
+        # VA-API emits GStreamer elements, which cannot go inside an axinferencenet
+        vaapi = (
+            gst.getconfig() is not None and gst.getconfig().vaapi and not gst.building_axinference
+        )
         opencl = gst.getconfig() is not None and gst.getconfig().cl_operators
         insert_color_convert(gst, self.format, vaapi, opencl)
 

@@ -32,13 +32,15 @@
     dmabuf_inputs: true
     dmabuf_outputs: true
     num_children: 2
-    preprocess0_lib: libtransform_resize.so
-    preprocess0_options: width:640;height:640;padding:114;to_tensor:1;letterbox:1;scale_up:1
-    preprocess1_lib: libinplace_normalize.so
-    preprocess1_options: mean:0.;std:1.;simd:avx2;quant_scale:0.003919653594493866;quant_zeropoint:-128
-    preprocess1_mode: write
-    preprocess2_lib: libtransform_padding.so
-    preprocess2_options: padding:0,0,1,1,1,15,0,0;fill:-128
+    preprocess0_lib: libtransform_colorconvert.so
+    preprocess0_options: format:rgba
+    preprocess1_lib: libtransform_resize.so
+    preprocess1_options: width:640;height:640;padding:114;to_tensor:1;letterbox:1;scale_up:1
+    preprocess2_lib: libinplace_normalize.so
+    preprocess2_options: mean:0.;std:1.;simd:avx2;quant_scale:0.003919653594493866;quant_zeropoint:-128
+    preprocess2_mode: write
+    preprocess3_lib: libtransform_padding.so
+    preprocess3_options: padding:0,0,1,1,1,15,0,0;fill:-128
     postprocess0_lib: libdecode_yolov8.so
     postprocess0_options: meta_key:{{task_name0}};confidence_threshold:0.25;scales:0.055154770612716675,0.05989416316151619,0.06476129591464996,0.10392487794160843,0.17826798558235168,0.16040770709514618,0.04365239664912224,0.057816002517938614,0.066075898706913;padding:0,0,0,0,0,0,0,0|0,0,0,0,0,0,0,0|0,0,0,0,0,0,0,0|0,0,0,0,0,0,0,63|0,0,0,0,0,0,0,63|0,0,0,0,0,0,0,63|0,0,0,0,0,0,0,13|0,0,0,0,0,0,0,13|0,0,0,0,0,0,0,13;zero_points:-65,-65,-56,109,109,107,12,7,15;classes:1;kpts_shape:17,3;dfl_size:16;model_width:640;model_height:640;scale_up:1;decoder_name:CocoBodyKeypointsMeta;
     postprocess0_mode: read
@@ -59,13 +61,15 @@
     meta: "{{task_name0}}_adapted_as_input_for_{{task_name1}}"
     preprocess0_lib: libtransform_roicrop.so
     preprocess0_options: meta_key:{{task_name0}}_adapted_as_input_for_{{task_name1}}
-    preprocess1_lib: libtransform_resize.so
-    preprocess1_options: width:640;height:640;padding:114;to_tensor:1;letterbox:1;scale_up:1
-    preprocess2_lib: libinplace_normalize.so
-    preprocess2_options: mean:0.;std:1.;simd:avx2;quant_scale:0.003919653594493866;quant_zeropoint:-128
-    preprocess2_mode: write
-    preprocess3_lib: libtransform_padding.so
-    preprocess3_options: padding:0,0,1,1,1,15,0,0;fill:-128
+    preprocess1_lib: libtransform_colorconvert.so
+    preprocess1_options: format:rgba
+    preprocess2_lib: libtransform_resize.so
+    preprocess2_options: width:640;height:640;padding:114;to_tensor:1;letterbox:1;scale_up:1
+    preprocess3_lib: libinplace_normalize.so
+    preprocess3_options: mean:0.;std:1.;simd:avx2;quant_scale:0.003919653594493866;quant_zeropoint:-128
+    preprocess3_mode: write
+    preprocess4_lib: libtransform_padding.so
+    preprocess4_options: padding:0,0,1,1,1,15,0,0;fill:-128
     postprocess0_lib: libdecode_yolov8.so
     postprocess0_options: meta_key:{{task_name1}};master_meta:{{task_name0}};association_meta:{{task_name0}}_adapted_as_input_for_{{task_name1}};classes:80;confidence_threshold:0.25;scales:0.08838965743780136,0.07353860884904861,0.07168316841125488,0.10592737793922424,0.15443256497383118,0.18016019463539124;padding:0,0,0,0,0,0,0,0|0,0,0,0,0,0,0,0|0,0,0,0,0,0,0,0|0,0,0,0,0,0,0,48|0,0,0,0,0,0,0,48|0,0,0,0,0,0,0,48;zero_points:-60,-57,-44,127,117,104;topk:30000;multiclass:0;classlabels_file:/path/to/sometempfile.txt;model_width:640;model_height:640;scale_up:1;letterbox:1
     postprocess0_mode: read

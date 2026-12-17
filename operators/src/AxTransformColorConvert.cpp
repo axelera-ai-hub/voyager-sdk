@@ -1,4 +1,5 @@
 // Copyright Axelera AI, 2024
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 #include "AxDataInterface.h"
@@ -12,6 +13,9 @@
 
 struct cc_ocv_properties {
   AxVideoFormat format{ AxVideoFormat::UNDEFINED };
+  //  The copy repeats on every frame of a stream, so say so once per format
+  mutable std::once_flag warned_nv12_not_contiguous;
+  mutable std::once_flag warned_i420_not_contiguous;
 };
 
 extern "C" const std::unordered_set<std::string> &
@@ -161,7 +165,8 @@ merge_y444_to_bgr(const AxVideoInterface &in_video)
 }
 
 cv::Mat
-make_contiguous_if_needed(const AxVideoInterface &in_video, Ax::Logger &logger)
+make_contiguous_if_needed(const AxVideoInterface &in_video,
+    const cc_ocv_properties &prop, Ax::Logger &logger)
 {
   if (in_video.info.format == AxVideoFormat::NV12) {
     if (in_video.offsets.size() != 2 || in_video.strides.size() != 2) {
@@ -176,8 +181,10 @@ make_contiguous_if_needed(const AxVideoInterface &in_video, Ax::Logger &logger)
             (uint8_t *) in_video.data + in_video.offsets[1], in_video.strides[1] },
       };
       cv::Mat contiguous;
-      logger(AX_WARN) << "Performance issue: Concatenating non contiguous NV12 planes"
-                      << std::endl;
+      std::call_once(prop.warned_nv12_not_contiguous, [&logger] {
+        logger(AX_WARN) << "Performance issue: Concatenating non contiguous NV12 planes"
+                        << std::endl;
+      });
       cv::vconcat(planes, contiguous);
       return contiguous;
     } else {
@@ -196,19 +203,25 @@ make_contiguous_if_needed(const AxVideoInterface &in_video, Ax::Logger &logger)
     }
     if (in_video.offsets[1] != in_video.strides[0] * in_video.info.height
         || in_video.offsets[2] != in_video.strides[0] * in_video.info.height * 5 / 4) {
-      //  Here we need to make the image contiguous
-      std::vector<cv::Mat> planes{
-        { cv::Size(in_video.info.width, in_video.info.height), CV_8UC1,
-            (uint8_t *) in_video.data + in_video.offsets[0], in_video.strides[0] },
-        { cv::Size(in_video.info.width / 2, in_video.info.height / 2), CV_8UC1,
-            (uint8_t *) in_video.data + in_video.offsets[1], in_video.strides[1] },
-        { cv::Size(in_video.info.width / 2, in_video.info.height / 2), CV_8UC1,
-            (uint8_t *) in_video.data + in_video.offsets[2], in_video.strides[2] },
-      };
-      cv::Mat contiguous;
-      logger(AX_WARN) << "Performance issue: Concatenating non contiguous I420 planes"
-                      << std::endl;
-      cv::vconcat(planes, contiguous);
+      //  Here we need to make the image contiguous. The chroma planes are half
+      //  the width of Y, so vconcat cannot join them: copy each plane in turn.
+      const auto width = in_video.info.width;
+      const auto height = in_video.info.height;
+      cv::Mat contiguous(height * 3 / 2, width, CV_8UC1);
+      std::call_once(prop.warned_i420_not_contiguous, [&logger] {
+        logger(AX_WARN) << "Performance issue: Concatenating non contiguous I420 planes"
+                        << std::endl;
+      });
+      auto *base = static_cast<uint8_t *>(in_video.data);
+      cv::Mat(height, width, CV_8UC1, base + in_video.offsets[0], in_video.strides[0])
+          .copyTo(contiguous.rowRange(0, height));
+      auto *dst = contiguous.ptr(height);
+      for (auto plane = 1; plane != 3; ++plane) {
+        cv::Mat(height / 2, width / 2, CV_8UC1, base + in_video.offsets[plane],
+            in_video.strides[plane])
+            .copyTo(cv::Mat(height / 2, width / 2, CV_8UC1, dst));
+        dst += (height / 2) * (width / 2);
+      }
       return contiguous;
     } else {
       return cv::Mat(cv::Size(in_video.info.width, in_video.info.height * 3 / 2),
@@ -289,7 +302,7 @@ transform(const AxDataInterface &input, const AxDataInterface &output,
   } else if (in_video.info.format == AxVideoFormat::NV12
              || in_video.info.format == AxVideoFormat::I420) {
 
-    input_mat = make_contiguous_if_needed(in_video, logger);
+    input_mat = make_contiguous_if_needed(in_video, *prop, logger);
   } else if (in_video.info.format == AxVideoFormat::Y42B) {
     input_mat = pack_y42b_to_yuyv(in_video);
   } else if (in_video.info.format == AxVideoFormat::Y444) {

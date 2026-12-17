@@ -201,7 +201,16 @@ def compile_pipelines(
                 task.preprocess[:0] = task.input.image_processing_on_roi
                 task.input.image_processing_on_roi = []
 
-        if task.preprocess and hwcaps.cl_operators:
+        # Always, so the .axnet takes any input format; on the CPU path the frame
+        # was already converted upstream and this one passes through. Not after a
+        # CPU tile crop: it would make the crop copy each tile, and only the
+        # Python pipeline makes tiles.
+        cpu_tiled = (
+            not hwcaps.cl_operators
+            and any(s.has_tiling for s in srcs)
+            and isinstance(task.input, operators.Input)
+        )
+        if task.preprocess and not cpu_tiled:
             task.preprocess.insert(0, ConvertColorInput(task.input.color_format))
         transforms.run_all_transformers(task.preprocess, hardware_caps=hwcaps)
 
