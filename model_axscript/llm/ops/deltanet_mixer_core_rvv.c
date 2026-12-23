@@ -39,16 +39,18 @@ extern void dcache_invalidate_buffer(const void *addr, size_t size);
 static inline float
 ax_dot_m1(const float *x, const float *y, uint64_t n)
 {
-  size_t vl = __riscv_vsetvl_e32m1(n);
-  vfloat32m1_t acc = __riscv_vfmv_v_f_f32m1(0.0f, vl);
+  if (n == 0)
+    return 0.0f;
+  size_t vl0 = __riscv_vsetvl_e32m1(n);
+  vfloat32m1_t acc = __riscv_vfmv_v_f_f32m1(0.0f, vl0);
   for (uint64_t j = 0; j < n;) {
-    vl = __riscv_vsetvl_e32m1(n - j);
-    acc = __riscv_vfmacc_vv_f32m1(acc, __riscv_vle32_v_f32m1(x + j, vl),
+    size_t vl = __riscv_vsetvl_e32m1(n - j);
+    acc = __riscv_vfmacc_vv_f32m1_tu(acc, __riscv_vle32_v_f32m1(x + j, vl),
         __riscv_vle32_v_f32m1(y + j, vl), vl);
     j += vl;
   }
   return __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m1_f32m1(
-      acc, __riscv_vfmv_v_f_f32m1(0.0f, 1), __riscv_vsetvl_e32m1(n)));
+      acc, __riscv_vfmv_v_f_f32m1(0.0f, 1), vl0));
 }
 
 static int

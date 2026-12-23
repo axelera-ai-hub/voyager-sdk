@@ -121,16 +121,16 @@ rvv_deltanet_step(cfunc_ctx_t *ctx)
     // q . k, the only horizontal reduce here: one queue drain per head.
     float qk;
     {
-      size_t vl = __riscv_vsetvl_e32m1(dk);
-      vfloat32m1_t acc = __riscv_vfmv_v_f_f32m1(0.0f, vl);
+      size_t vl0 = __riscv_vsetvl_e32m1(dk);
+      vfloat32m1_t acc = __riscv_vfmv_v_f_f32m1(0.0f, vl0);
       for (uint64_t j = 0; j < dk;) {
-        vl = __riscv_vsetvl_e32m1(dk - j);
-        acc = __riscv_vfmacc_vv_f32m1(acc, __riscv_vle32_v_f32m1(qh + j, vl),
+        size_t vl = __riscv_vsetvl_e32m1(dk - j);
+        acc = __riscv_vfmacc_vv_f32m1_tu(acc, __riscv_vle32_v_f32m1(qh + j, vl),
             __riscv_vle32_v_f32m1(kh + j, vl), vl);
         j += vl;
       }
       qk = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m1_f32m1(
-          acc, __riscv_vfmv_v_f_f32m1(0.0f, 1), __riscv_vsetvl_e32m1(dk)));
+          acc, __riscv_vfmv_v_f_f32m1(0.0f, 1), vl0));
     }
 
     for (uint64_t c = 0; c < dv;) {
