@@ -374,3 +374,161 @@ class TestMultiCallExpansion:
         test_input = np.random.randn(1, 3, 4, 4).astype(np.float32)
         results = sess.run(None, {"input": test_input})
         assert results[0].shape == (1, 3, 1, 1)
+
+    def test_formal_output_consumed_by_later_node_in_function_body(self, tmp_path):
+        """A formal output read by another node in the same function must be remapped."""
+        X = helper.make_tensor_value_info("in_x", TensorProto.FLOAT, [1, 4])
+        Y1 = helper.make_tensor_value_info("out_1", TensorProto.FLOAT, [1, 4])
+        Y2 = helper.make_tensor_value_info("out_2", TensorProto.FLOAT, [1, 4])
+
+        func = helper.make_function(
+            domain="custom_host_onnx_functions",
+            fname="ReluAndSigmoid",
+            inputs=["fx"],
+            outputs=["fy1", "fy2"],
+            nodes=[
+                helper.make_node("Relu", ["fx"], ["fy1"]),
+                helper.make_node("Sigmoid", ["fy1"], ["fy2"]),
+            ],
+            opset_imports=[helper.make_opsetid("", 17)],
+        )
+        call = helper.make_node(
+            "ReluAndSigmoid",
+            inputs=["in_x"],
+            outputs=["out_1", "out_2"],
+            domain="custom_host_onnx_functions",
+        )
+        model = helper.make_model(
+            helper.make_graph([call], "two_out_graph", [X], [Y1, Y2]),
+            opset_imports=[
+                helper.make_opsetid("", 17),
+                helper.make_opsetid("custom_host_onnx_functions", 1),
+            ],
+            functions=[func],
+        )
+        onnx_path = tmp_path / "postprocess_graph.onnx"
+        onnx.save(model, str(onnx_path))
+
+        manifest = MagicMock()
+        manifest.preprocess_graph = None
+        manifest.postprocess_graph = "postprocess_graph.onnx"
+
+        expand_onnx_functions(manifest, tmp_path)
+
+        expanded = onnx.load(str(onnx_path))
+        onnx.checker.check_model(expanded)
+        sess = ort.InferenceSession(str(onnx_path))
+        arr = np.array([[-1.0, 0.0, 1.0, 2.0]], dtype=np.float32)
+        out1, out2 = sess.run(None, {"in_x": arr})
+        expected1 = np.maximum(arr, 0.0)
+        expected2 = 1.0 / (1.0 + np.exp(-expected1))
+        np.testing.assert_allclose(out1, expected1, rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(out2, expected2, rtol=1e-5, atol=1e-6)
+
+    def test_unbound_optional_ref_attr_is_omitted(self, tmp_path):
+        """Optional ref_attr_name absent from call site and defaults must be dropped."""
+        X = helper.make_tensor_value_info("in_x", TensorProto.FLOAT, [1, 4])
+        Y = helper.make_tensor_value_info("out_y", TensorProto.FLOAT, [1, 4])
+
+        ref_attr = onnx.AttributeProto(
+            name="axis", ref_attr_name="soft_axis", type=onnx.AttributeProto.INT
+        )
+        sm_node = helper.make_node("Softmax", ["fx"], ["fy"])
+        sm_node.attribute.append(ref_attr)
+        func = helper.make_function(
+            domain="custom_host_onnx_functions",
+            fname="OptSoftmax",
+            inputs=["fx"],
+            outputs=["fy"],
+            nodes=[sm_node],
+            opset_imports=[helper.make_opsetid("", 17)],
+            attributes=["soft_axis"],
+        )
+        call = helper.make_node(
+            "OptSoftmax",
+            inputs=["in_x"],
+            outputs=["out_y"],
+            domain="custom_host_onnx_functions",
+        )
+        model = helper.make_model(
+            helper.make_graph([call], "opt_attr_graph", [X], [Y]),
+            opset_imports=[
+                helper.make_opsetid("", 17),
+                helper.make_opsetid("custom_host_onnx_functions", 1),
+            ],
+            functions=[func],
+        )
+        onnx_path = tmp_path / "postprocess_graph.onnx"
+        onnx.save(model, str(onnx_path))
+
+        manifest = MagicMock()
+        manifest.preprocess_graph = None
+        manifest.postprocess_graph = "postprocess_graph.onnx"
+
+        expand_onnx_functions(manifest, tmp_path)
+
+        expanded = onnx.load(str(onnx_path))
+        onnx.checker.check_model(expanded)
+        assert all(not a.ref_attr_name for n in expanded.graph.node for a in n.attribute)
+        assert len(expanded.graph.node[0].attribute) == 0
+
+    def test_nested_function_calls_expand_recursively(self, tmp_path):
+        """A custom function calling another custom function expands fully."""
+        X = helper.make_tensor_value_info("in_x", TensorProto.FLOAT, [1, 4])
+        Y = helper.make_tensor_value_info("out_y", TensorProto.FLOAT, [1, 4])
+
+        inner = helper.make_function(
+            domain="custom_host_onnx_functions",
+            fname="InnerRelu",
+            inputs=["a"],
+            outputs=["b"],
+            nodes=[helper.make_node("Relu", ["a"], ["b"])],
+            opset_imports=[helper.make_opsetid("", 17)],
+        )
+        outer = helper.make_function(
+            domain="custom_host_onnx_functions",
+            fname="OuterReluSig",
+            inputs=["x"],
+            outputs=["y"],
+            nodes=[
+                helper.make_node(
+                    "InnerRelu", ["x"], ["h"], domain="custom_host_onnx_functions"
+                ),
+                helper.make_node("Sigmoid", ["h"], ["y"]),
+            ],
+            opset_imports=[
+                helper.make_opsetid("", 17),
+                helper.make_opsetid("custom_host_onnx_functions", 1),
+            ],
+        )
+        call = helper.make_node(
+            "OuterReluSig",
+            inputs=["in_x"],
+            outputs=["out_y"],
+            domain="custom_host_onnx_functions",
+        )
+        model = helper.make_model(
+            helper.make_graph([call], "nested_graph", [X], [Y]),
+            opset_imports=[
+                helper.make_opsetid("", 17),
+                helper.make_opsetid("custom_host_onnx_functions", 1),
+            ],
+            functions=[inner, outer],
+        )
+        onnx_path = tmp_path / "postprocess_graph.onnx"
+        onnx.save(model, str(onnx_path))
+
+        manifest = MagicMock()
+        manifest.preprocess_graph = None
+        manifest.postprocess_graph = "postprocess_graph.onnx"
+
+        expand_onnx_functions(manifest, tmp_path)
+
+        expanded = onnx.load(str(onnx_path))
+        onnx.checker.check_model(expanded)
+        assert [n.op_type for n in expanded.graph.node] == ["Relu", "Sigmoid"]
+        sess = ort.InferenceSession(str(onnx_path))
+        arr = np.array([[-2.0, 0.0, 1.0, 3.0]], dtype=np.float32)
+        (out,) = sess.run(None, {"in_x": arr})
+        expected = 1.0 / (1.0 + np.exp(-np.maximum(arr, 0.0)))
+        np.testing.assert_allclose(out, expected, rtol=1e-5, atol=1e-6)
