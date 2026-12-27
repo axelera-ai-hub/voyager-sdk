@@ -63,6 +63,8 @@ def _expand_single_function_call(
         for i, inp in enumerate(expanded.input):
             if inp in input_map:
                 expanded.input[i] = input_map[inp]
+            elif inp in output_map:
+                expanded.input[i] = output_map[inp]
             elif inp in intermediate_map:
                 expanded.input[i] = intermediate_map[inp]
 
@@ -72,20 +74,21 @@ def _expand_single_function_call(
             elif out in intermediate_map:
                 expanded.output[i] = intermediate_map[out]
 
-        # Resolve ref_attr_name references to concrete attribute values
+        # Resolve ref_attr_name references to concrete attribute values;
+        # per the ONNX Function spec, unbound optional ref attributes are omitted.
         new_attrs = []
         for attr in expanded.attribute:
-            if attr.ref_attr_name and attr.ref_attr_name in attr_map:
-                resolved = copy.deepcopy(attr_map[attr.ref_attr_name])
-                resolved.name = attr.name
-                resolved.ClearField('ref_attr_name')
-                new_attrs.append(resolved)
+            if attr.ref_attr_name:
+                if attr.ref_attr_name in attr_map:
+                    resolved = copy.deepcopy(attr_map[attr.ref_attr_name])
+                    resolved.name = attr.name
+                    resolved.ClearField('ref_attr_name')
+                    new_attrs.append(resolved)
             else:
                 new_attrs.append(attr)
         del expanded.attribute[:]
         expanded.attribute.extend(new_attrs)
 
-        expanded.domain = ''
         expanded_nodes.append(expanded)
 
     return expanded_nodes
@@ -110,28 +113,38 @@ def expand_onnx_functions(manifest: types.Manifest, output_path: Path) -> None:
             key: _get_function_intermediates(func) for key, func in func_map.items()
         }
 
-        new_nodes = []
+        current_nodes = list(model.graph.node)
         call_count: dict[tuple[str, str], int] = defaultdict(int)
-        for node in model.graph.node:
-            key = (node.domain, node.op_type)
-            if key in func_map:
-                func = func_map[key]
-                call_idx = call_count[key]
-                call_count[key] += 1
-                expanded = _expand_single_function_call(
-                    func,
-                    node,
-                    call_idx,
-                    intermediates_map[key],
-                )
-                new_nodes.extend(expanded)
-            else:
-                new_nodes.append(node)
+        max_depth = len(func_map) + 1
+        for _ in range(max_depth):
+            expanded_any = False
+            next_nodes: list[onnx.NodeProto] = []
+            for node in current_nodes:
+                key = (node.domain, node.op_type)
+                if key in func_map:
+                    func = func_map[key]
+                    call_idx = call_count[key]
+                    call_count[key] += 1
+                    next_nodes.extend(
+                        _expand_single_function_call(
+                            func,
+                            node,
+                            call_idx,
+                            intermediates_map[key],
+                        )
+                    )
+                    expanded_any = True
+                else:
+                    next_nodes.append(node)
+            current_nodes = next_nodes
+            if not expanded_any:
+                break
 
         del model.graph.node[:]
-        model.graph.node.extend(new_nodes)
+        model.graph.node.extend(current_nodes)
         del model.functions[:]
-        custom_domains = {d for d, _ in func_map}
+        remaining_domains = {n.domain for n in model.graph.node}
+        custom_domains = {d for d, _ in func_map} - remaining_domains
         opsets = [o for o in model.opset_import if o.domain not in custom_domains]
         del model.opset_import[:]
         model.opset_import.extend(opsets)
